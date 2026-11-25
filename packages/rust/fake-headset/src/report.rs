@@ -2,8 +2,8 @@
 //! quality gates are judged on. Serialises to the JSON the command line writes.
 
 use openloop_protocol::{
-    AudioFormat, AudioPacket, ClientTime, DeviceProfile, Haptics, PROTOCOL_VERSION, ServerHello,
-    VideoFrame,
+    AudioFormat, AudioPacket, ClientTime, DeviceProfile, Haptics, LibraryApp, PROTOCOL_VERSION,
+    ServerHello, VideoFrame,
 };
 use serde::Serialize;
 
@@ -168,6 +168,39 @@ pub struct ActionEvent {
     pub action: String,
 }
 
+/// The app library as the Mac last listed it, and what came with it.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct LibraryReport {
+    /// `Library` messages received.
+    pub lists: u64,
+    /// The latest list.
+    pub apps: Vec<LibraryEntry>,
+    pub icons: Vec<IconEvent>,
+    pub notices: Vec<NoticeEvent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LibraryEntry {
+    pub id: u32,
+    pub name: String,
+    pub running: bool,
+    pub in_front: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct IconEvent {
+    pub at_s: f64,
+    pub id: u32,
+    pub size: u16,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NoticeEvent {
+    pub at_s: f64,
+    pub id: u32,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct PingReport {
     pub answered: u64,
@@ -192,7 +225,9 @@ pub struct Report {
     pub stream_ended_at_s: Vec<f64>,
     pub haptics: Vec<HapticsEvent>,
     pub audio: AudioReport,
+    pub library: LibraryReport,
     pub tracking_sent: u64,
+    pub client_stats_sent: u64,
     pub clock_pings: PingReport,
     /// Cues and calls the session acted on, in order.
     pub actions: Vec<ActionEvent>,
@@ -227,7 +262,9 @@ pub struct Recorder {
     open_requests: Vec<(usize, u64, i64)>,
     stream_ended_at_s: Vec<f64>,
     haptics: Vec<HapticsEvent>,
+    library: LibraryReport,
     tracking_sent: u64,
+    client_stats_sent: u64,
     pings: u64,
     ping_turnarounds: Vec<f64>,
     actions: Vec<ActionEvent>,
@@ -262,7 +299,9 @@ impl Recorder {
             open_requests: Vec::new(),
             stream_ended_at_s: Vec::new(),
             haptics: Vec::new(),
+            library: LibraryReport::default(),
             tracking_sent: 0,
+            client_stats_sent: 0,
             pings: 0,
             ping_turnarounds: Vec::new(),
             actions: Vec::new(),
@@ -364,6 +403,39 @@ impl Recorder {
         self.video.end(at_s);
     }
 
+    pub fn library(&mut self, _at: i64, apps: &[LibraryApp]) {
+        self.library.lists += 1;
+        self.library.apps = apps
+            .iter()
+            .map(|a| LibraryEntry {
+                id: a.id,
+                name: a.name.clone(),
+                running: a.running,
+                in_front: a.in_front,
+            })
+            .collect();
+    }
+
+    /// An icon must follow a list naming it.
+    pub fn app_icon(&mut self, at: i64, id: u32, size: u16, bytes: usize) {
+        if !self.library.apps.iter().any(|a| a.id == id) {
+            self.error(at, format!("an icon for app {id}, which no library lists"));
+        }
+        if bytes != usize::from(size) * usize::from(size) * 4 {
+            self.error(
+                at,
+                format!("app {id}'s {size} px icon carries {bytes} bytes"),
+            );
+        }
+        let at_s = self.seconds(at);
+        self.library.icons.push(IconEvent { at_s, id, size });
+    }
+
+    pub fn app_notice(&mut self, at: i64, id: u32, text: String) {
+        let at_s = self.seconds(at);
+        self.library.notices.push(NoticeEvent { at_s, id, text });
+    }
+
     pub fn haptics(&mut self, at: i64, h: &Haptics) {
         let mut problems = Vec::new();
         if h.hand > 1 {
@@ -417,6 +489,10 @@ impl Recorder {
         self.tracking_sent += 1;
     }
 
+    pub fn client_stats_sent(&mut self) {
+        self.client_stats_sent += 1;
+    }
+
     pub fn action(&mut self, at: i64, action: String) {
         let at_s = self.seconds(at);
         self.actions.push(ActionEvent { at_s, action });
@@ -441,7 +517,9 @@ impl Recorder {
             stream_ended_at_s: self.stream_ended_at_s.clone(),
             haptics: self.haptics.clone(),
             audio: self.audio.report(),
+            library: self.library.clone(),
             tracking_sent: self.tracking_sent,
+            client_stats_sent: self.client_stats_sent,
             clock_pings: PingReport {
                 answered: self.pings,
                 turnaround_us: Stats::of(&self.ping_turnarounds),

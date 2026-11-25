@@ -6,18 +6,18 @@ use std::thread;
 use std::time::Duration;
 
 use openloop_protocol::{
-    AudioFormat, AudioHeader, ControllerState, DeviceProfile, Message, PROTOCOL_VERSION,
-    ServerHello, Tracking, VideoHeader, View,
+    AudioFormat, AudioHeader, ClientStats, ControllerState, DeviceProfile, Message,
+    PROTOCOL_VERSION, ServerHello, Tracking, VideoHeader, View,
 };
 
-use crate::link::{Link, Transport};
+use crate::link::{Link, Route, Traffic, Transport};
 use crate::pose::{self, Rigid};
 use crate::time::{ClockSync, now_ns};
 
 /// Predicted Mac-to-photon time for a frame released now: compose and encode, the USB hop,
-/// decode and the headset's own frame. A frame's display time and an audio packet's presentation
-/// time are both this long after the Mac-side instant they belong to. Tuned against
-/// measurements in R2 S4 and R6.
+/// decode and the headset's own frame. An audio packet's presentation time is this long after its
+/// capture; a frame's display time starts this long after its deadline and then follows what the
+/// headset measures (`latency::DisplayLatency`). Tuned against measurements in R2 S4 and R6.
 pub const PIPELINE_LATENCY_NS: i64 = 40_000_000;
 
 /// Extrapolation beyond this is guesswork; poses are held instead.
@@ -84,7 +84,11 @@ impl Tracked {
 pub struct HeadsetState {
     pub profile: Option<DeviceProfile>,
     pub tracked: Tracked,
+    /// When the latest tracking sample arrived, Mac clock.
+    pub tracking_received_ns: i64,
     pub clock: ClockSync,
+    /// The client's latest statistics and when they arrived, Mac clock.
+    pub client_stats: Option<(ClientStats, i64)>,
     /// Increments on every system recenter the headset reports.
     pub recenters: u64,
     pub keyframe_requested: bool,
@@ -92,6 +96,8 @@ pub struct HeadsetState {
     pub video_size: Option<(u32, u32)>,
     /// The audio stream the client was last told about.
     pub audio: Option<AudioFormat>,
+    /// How the current link came in.
+    pub route: Option<Route>,
     /// A link is up and its client said hello.
     greeted: bool,
     /// OpenLoop's menu holds input focus on the headset. Cleared with the link, so a lost headset
@@ -151,9 +157,20 @@ pub enum Change {
     },
     Tracking,
     Clock,
+    /// [`HeadsetState::client_stats`] was replaced.
+    ClientStats,
     Recenter,
     KeyframeRequest,
     Focus,
+    /// The wearer asked to start library app `id` (docs/ARCHITECTURE.md § App library). The
+    /// observer hands it off: it is told on the link thread.
+    Launch {
+        id: u32,
+    },
+    /// The wearer asked to stop library app `id`.
+    Stop {
+        id: u32,
+    },
 }
 
 /// Told about every change on the link thread, with the state still locked, so it sees each one
@@ -196,6 +213,7 @@ impl Headset {
         thread::Builder::new()
             .name("openloop-accept".into())
             .spawn(move || {
+                let route = transport.route();
                 while let Ok(link) = transport.accept() {
                     let Some(headset) = weak.upgrade() else {
                         return;
@@ -205,7 +223,7 @@ impl Headset {
                     let link: Arc<dyn Link> = Arc::from(link);
                     thread::Builder::new()
                         .name("openloop-link".into())
-                        .spawn(move || headset.serve(link))
+                        .spawn(move || headset.serve(link, route))
                         .expect("spawning a link thread");
                 }
             })
@@ -218,6 +236,11 @@ impl Headset {
 
     fn current(&self) -> Option<Arc<dyn Link>> {
         self.link.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The current link's traffic; every link counts from zero.
+    pub fn traffic(&self) -> Option<Arc<Traffic>> {
+        self.current().and_then(|link| link.traffic())
     }
 
     /// Sends to the current headset; dropped when none is connected.
@@ -282,7 +305,7 @@ impl Headset {
         }
     }
 
-    fn serve(self: &Arc<Self>, link: Arc<dyn Link>) {
+    fn serve(self: &Arc<Self>, link: Arc<dyn Link>, route: Route) {
         if let Some(old) = self
             .link
             .lock()
@@ -294,6 +317,7 @@ impl Headset {
         {
             let mut state = self.state();
             state.retire();
+            state.route = Some(route);
             self.notify(&state, Change::Linked);
         }
 
@@ -363,7 +387,12 @@ impl Headset {
                     sample: Some((*tracking, at)),
                     live: true,
                 };
+                state.tracking_received_ns = now;
                 Change::Tracking
+            }
+            Message::ClientStats(stats) => {
+                state.client_stats = Some((stats, now));
+                Change::ClientStats
             }
             Message::ClockPing { mac_ns } => {
                 drop(state);
@@ -385,13 +414,18 @@ impl Headset {
                 state.focus_lost = !focused;
                 Change::Focus
             }
+            Message::LaunchApp { id } => Change::Launch { id },
+            Message::StopApp { id } => Change::Stop { id },
             Message::ServerHello(_)
             | Message::VideoFrame(_)
             | Message::Haptics(_)
             | Message::StreamEnded
             | Message::AudioStart(_)
             | Message::Audio(_)
-            | Message::AudioStop { .. } => return,
+            | Message::AudioStop { .. }
+            | Message::Library(_)
+            | Message::AppIcon { .. }
+            | Message::AppNotice { .. } => return,
         };
         self.notify(&state, change);
     }
@@ -449,6 +483,7 @@ mod tests {
         state.recenters = 3;
         state.focus_lost = true;
         state.greeted = true;
+        state.route = Some(Route::UsbNetwork);
         assert!(
             state.tracked.head_at(50_000_000).translation.x > 1.0,
             "live links extrapolate"
@@ -457,6 +492,7 @@ mod tests {
         state.retire();
         assert!(!state.connected());
         assert!(!state.greeted());
+        assert_eq!(state.route, None, "the route belongs to the link");
         assert_eq!(
             state.tracked.head_at(50_000_000),
             Rigid::from_pose(&head),

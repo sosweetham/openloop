@@ -14,6 +14,7 @@ pub fn now_ns() -> i64 {
 #[derive(Default)]
 pub struct ClockSync {
     best: Option<(i64, i64)>, // (round trip, client - mac)
+    last_round_trip: Option<i64>,
     samples: u32,
 }
 
@@ -23,6 +24,7 @@ impl ClockSync {
     pub fn observe(&mut self, mac_sent: i64, client_at: i64, mac_received: i64) {
         let round_trip = (mac_received - mac_sent).max(0);
         let offset = client_at - (mac_sent + round_trip / 2);
+        self.last_round_trip = Some(round_trip);
         // Periodically accept a fresh sample so drift between the clocks is followed.
         self.samples += 1;
         let refresh = self.samples.is_multiple_of(64);
@@ -43,6 +45,11 @@ impl ClockSync {
     /// The round trip the current offset came from: the offset is good to half of it.
     pub fn round_trip_ns(&self) -> Option<i64> {
         self.best.map(|(round_trip, _)| round_trip)
+    }
+
+    /// The latest ping's round trip, whether or not the mapping took it.
+    pub fn last_round_trip_ns(&self) -> Option<i64> {
+        self.last_round_trip
     }
 
     pub fn to_mac(&self, client_ns: i64) -> i64 {
@@ -70,5 +77,12 @@ mod tests {
         sync.observe(200, 1000 + 205, 210); // fast
         assert_eq!(sync.to_mac(1500), 500);
         assert_eq!(sync.to_client(500), 1500);
+        sync.observe(300, 1000 + 350, 400);
+        assert_eq!(
+            sync.round_trip_ns(),
+            Some(10),
+            "the fastest round trip still maps"
+        );
+        assert_eq!(sync.last_round_trip_ns(), Some(100));
     }
 }

@@ -456,7 +456,6 @@ pub unsafe extern "C" fn xr_wait_frame(
         }
         s.frame.lock().unwrap_or_else(|e| e.into_inner()).waited = true;
 
-        // openloopd times the app's sound by the same latency, so picture and sound stay together.
         state.predictedDisplayTime = deadline + s.link.latency_ns();
         state.predictedDisplayPeriod = period;
         state.shouldRender = s.is_visible() as u32;

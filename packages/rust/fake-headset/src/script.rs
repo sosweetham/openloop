@@ -56,6 +56,10 @@ pub enum Action {
     Focus(bool),
     /// Stops reading the link, so the Mac's sends back up as they would behind a stalled headset.
     PauseReading(Duration),
+    /// Asks the Mac to start library app `0`, as the headset's menu does.
+    Launch(u32),
+    /// Asks the Mac to stop library app `0`.
+    Stop(u32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -271,8 +275,9 @@ impl HandInput {
 
 /// Parses a cue as `SECONDS:ACTION`, the command line's form. Actions: `recenter`, `keyframe`,
 /// `focus`, `unfocus`, `pause:MS`, `press:HAND:BUTTON[:MS]`, `trigger:HAND:VALUE`,
-/// `squeeze:HAND:VALUE`, `stick:HAND:X:Y`; HAND is `left` or `right`, BUTTON one of `primary`,
-/// `secondary`, `thumbstick`, `menu`, `trigger`, `squeeze`, `thumbrest`.
+/// `squeeze:HAND:VALUE`, `stick:HAND:X:Y`, `launch:APP`, `stop:APP` (APP is a library app's
+/// number); HAND is `left` or `right`, BUTTON one of `primary`, `secondary`, `thumbstick`,
+/// `menu`, `trigger`, `squeeze`, `thumbrest`.
 pub fn parse_cue(text: &str) -> Result<Cue, String> {
     let bad = || format!("cue {text:?} is not SECONDS:ACTION (see --help)");
     let mut parts = text.split(':');
@@ -295,6 +300,8 @@ pub fn parse_cue(text: &str) -> Result<Cue, String> {
         ["focus"] => Some(Action::Focus(true)),
         ["unfocus"] => Some(Action::Focus(false)),
         ["pause", ms] => millis(ms).map(Action::PauseReading),
+        ["launch", id] => id.parse().ok().map(Action::Launch),
+        ["stop", id] => id.parse().ok().map(Action::Stop),
         ["press", h, b, rest @ ..] if rest.len() <= 1 => {
             let hold = rest
                 .first()
@@ -448,6 +455,8 @@ mod tests {
             Action::PauseReading(Duration::from_millis(500))
         );
         assert_eq!(cue("4:unfocus").action, Action::Focus(false));
+        assert_eq!(cue("5:launch:2").action, Action::Launch(2));
+        assert_eq!(cue("6:stop:2").action, Action::Stop(2));
         assert_eq!(cue("4:keyframe").action, Action::RequestKeyframe);
         for bad in [
             "",

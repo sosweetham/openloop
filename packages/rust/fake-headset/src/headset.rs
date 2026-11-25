@@ -4,14 +4,14 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use openloop_protocol::{
-    ClientHello, DecodeError, DeviceProfile, Message, PROTOCOL_VERSION, StreamDecoder, Tracking,
-    encode_framed,
+    ClientHello, ClientStats, ClientTime, DecodeError, DeviceProfile, Message, PROTOCOL_VERSION,
+    StreamDecoder, Tracking, encode_framed,
 };
 
 use crate::clock::{ClockModel, HeadsetClock, monotonic_ns};
@@ -59,6 +59,9 @@ pub struct Config {
     /// window carries a time in the wrong clock domain. It allows the lateness of frames that
     /// waited out a stalled link, and the default clock offset lies far outside it.
     pub display_lead_window_ns: (i64, i64),
+    /// How often to send [`ClientStats`], as the Quest client does about once a second; `None`
+    /// sends none, as a client from before them.
+    pub client_stats_every: Option<Duration>,
 }
 
 impl Config {
@@ -72,6 +75,7 @@ impl Config {
             keyframe_request_on_stream_start: true,
             tracking_lead: Duration::from_millis(22),
             display_lead_window_ns: (-5_000_000_000, 500_000_000),
+            client_stats_every: Some(Duration::from_secs(1)),
         }
     }
 
@@ -198,6 +202,10 @@ struct Shared {
     /// CLOCK_MONOTONIC until which the link is not read.
     paused_until: AtomicI64,
     stop: AtomicBool,
+    /// Counted for [`ClientStats`] since the last one was sent.
+    frames_received: AtomicU64,
+    bytes_received: AtomicU64,
+    tracking_sent: AtomicU64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -222,6 +230,9 @@ impl Shared {
             inputs: Mutex::new([HandInput::default(); 2]),
             paused_until: AtomicI64::new(i64::MIN),
             stop: AtomicBool::new(false),
+            frames_received: AtomicU64::new(0),
+            bytes_received: AtomicU64::new(0),
+            tracking_sent: AtomicU64::new(0),
             config,
         }
     }
@@ -326,6 +337,7 @@ impl Shared {
                 Err(e) => return format!("reading failed: {e}"),
             };
             let arrival = monotonic_ns();
+            self.bytes_received.fetch_add(n as u64, Ordering::Relaxed);
             decoder.push(&buffer[..n]);
             loop {
                 match decoder.next_message() {
@@ -363,6 +375,7 @@ impl Shared {
                 }
             }
             Message::VideoFrame(frame) => {
+                self.frames_received.fetch_add(1, Ordering::Relaxed);
                 lock(&self.recorder).video_frame(arrival, self.clock.at(arrival), &frame);
             }
             Message::Haptics(h) => lock(&self.recorder).haptics(arrival, &h),
@@ -372,12 +385,21 @@ impl Shared {
                 lock(&self.recorder).audio_packet(arrival, self.clock.at(arrival), &packet);
             }
             Message::AudioStop { stream } => lock(&self.recorder).audio_stop(arrival, stream),
+            // The Mac's app library is for the wearer; the scripted headset launches nothing.
+            Message::Library(apps) => lock(&self.recorder).library(arrival, &apps),
+            Message::AppIcon { id, size, rgba } => {
+                lock(&self.recorder).app_icon(arrival, id, size, rgba.len());
+            }
+            Message::AppNotice { id, text } => lock(&self.recorder).app_notice(arrival, id, text),
             other @ (Message::ClientHello(_)
+            | Message::LaunchApp { .. }
+            | Message::StopApp { .. }
             | Message::Tracking(_)
             | Message::ClockPong { .. }
             | Message::Recenter
             | Message::KeyframeRequest
-            | Message::InputFocus { .. }) => lock(&self.recorder).error(
+            | Message::InputFocus { .. }
+            | Message::ClientStats(_)) => lock(&self.recorder).error(
                 arrival,
                 format!("the Mac sent {}, which only a headset sends", name(&other)),
             ),
@@ -432,6 +454,12 @@ impl Shared {
             Action::Focus(focused) => {
                 self.send(&Message::InputFocus { focused });
             }
+            Action::Launch(id) => {
+                self.send(&Message::LaunchApp { id });
+            }
+            Action::Stop(id) => {
+                self.send(&Message::StopApp { id });
+            }
             Action::PauseReading(duration) => {
                 let until = now.saturating_add(duration.as_nanos().min(i64::MAX as u128) as i64);
                 self.paused_until.fetch_max(until, Ordering::AcqRel);
@@ -447,6 +475,7 @@ impl Shared {
         cues.sort_by_key(|c| c.at);
         let mut cues = cues.into_iter().peekable();
         let mut deadline = monotonic_ns();
+        let mut stats_from = deadline;
         while !self.stopped() {
             let now = monotonic_ns();
             let t = self.seconds(now);
@@ -454,6 +483,12 @@ impl Shared {
                 self.act(cue.action, KeyframeReason::Scripted);
             }
             self.send_tracking(now);
+            if let Some(every) = self.config.client_stats_every
+                && now - stats_from >= every.as_nanos() as i64
+            {
+                self.send_client_stats(now - stats_from);
+                stats_from = now;
+            }
             deadline += period;
             if deadline < now - 2 * period {
                 deadline = now + period;
@@ -481,7 +516,41 @@ impl Shared {
             controllers,
         };
         if self.send(&Message::Tracking(Box::new(tracking))) {
+            self.tracking_sent.fetch_add(1, Ordering::Relaxed);
             lock(&self.recorder).tracking_sent();
+        }
+    }
+
+    /// What a Quest would report over `interval_ns`: every frame received is decoded and shown
+    /// in time, and the display loop runs at the profile's rate.
+    fn send_client_stats(&self, interval_ns: i64) {
+        let take = |counter: &AtomicU64| counter.swap(0, Ordering::Relaxed);
+        let frames = take(&self.frames_received) as u32;
+        let period_ms = 1e3 / self.config.profile.refresh_rate.max(1.0);
+        let stats = ClientStats {
+            at: ClientTime(self.clock.now().0),
+            interval_ns,
+            frames_received: frames,
+            frames_decoded: frames,
+            frames_displayed: frames,
+            decode_ms_mean: 3.0,
+            decode_ms_max: 4.0,
+            lateness_ms_mean: -period_ms,
+            lateness_ms_max: 0.0,
+            decode_queue_max: u32::from(frames > 0),
+            bytes_received: take(&self.bytes_received),
+            render_frames: take(&self.tracking_sent) as u32,
+            display_period_ms: period_ms,
+            frame_interval_ms_mean: period_ms,
+            frame_interval_ms_max: period_ms,
+            battery_percent: 80,
+            charging: 0,
+            thermal_status: 0,
+            route: 1,
+            ..ClientStats::default()
+        };
+        if self.send(&Message::ClientStats(stats)) {
+            lock(&self.recorder).client_stats_sent();
         }
     }
 }
@@ -502,5 +571,11 @@ fn name(message: &Message) -> &'static str {
         Message::AudioStart(_) => "AudioStart",
         Message::Audio(_) => "Audio",
         Message::AudioStop { .. } => "AudioStop",
+        Message::Library(_) => "Library",
+        Message::AppIcon { .. } => "AppIcon",
+        Message::LaunchApp { .. } => "LaunchApp",
+        Message::StopApp { .. } => "StopApp",
+        Message::AppNotice { .. } => "AppNotice",
+        Message::ClientStats(_) => "ClientStats",
     }
 }

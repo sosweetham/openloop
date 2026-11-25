@@ -75,9 +75,67 @@ impl Histogram {
     }
 }
 
+/// The count, mean and maximum of the durations recorded since the last [`Window::take`], for
+/// telemetry sampled at a fixed rate. Recording is wait-free.
+#[derive(Default)]
+pub struct Window {
+    count: AtomicU64,
+    sum_ns: AtomicU64,
+    max_ns: AtomicU64,
+}
+
+/// What a [`Window`] held when it was taken.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Taken {
+    pub count: u64,
+    /// `None` when nothing was recorded.
+    pub mean_ms: Option<f64>,
+    pub max_ms: Option<f64>,
+}
+
+impl Window {
+    /// A negative duration counts as zero.
+    pub fn record(&self, ns: i64) {
+        let ns = ns.max(0) as u64;
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_ns.fetch_add(ns, Ordering::Relaxed);
+        self.max_ns.fetch_max(ns, Ordering::Relaxed);
+    }
+
+    /// Empties the window. A record that races the take lands whole in this window or the
+    /// next, but its count and its time may land in different ones.
+    pub fn take(&self) -> Taken {
+        let count = self.count.swap(0, Ordering::Relaxed);
+        let sum = self.sum_ns.swap(0, Ordering::Relaxed);
+        let max = self.max_ns.swap(0, Ordering::Relaxed);
+        if count == 0 {
+            return Taken::default();
+        }
+        Taken {
+            count,
+            mean_ms: Some(sum as f64 / count as f64 / 1e6),
+            max_ms: Some(max as f64 / 1e6),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_reports_and_forgets_what_it_held() {
+        let w = Window::default();
+        assert_eq!(w.take(), Taken::default());
+        w.record(2_000_000);
+        w.record(4_000_000);
+        w.record(-1);
+        let taken = w.take();
+        assert_eq!(taken.count, 3);
+        assert_eq!(taken.mean_ms, Some(2.0));
+        assert_eq!(taken.max_ms, Some(4.0));
+        assert_eq!(w.take().count, 0, "a take starts the next window");
+    }
 
     #[test]
     fn quantiles_land_in_the_bin_of_the_sample() {

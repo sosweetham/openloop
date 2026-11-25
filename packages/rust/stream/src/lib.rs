@@ -6,6 +6,7 @@ pub mod compositor;
 #[cfg(target_os = "macos")]
 pub mod encoder;
 pub mod headset;
+pub mod latency;
 pub mod link;
 pub mod pose;
 #[cfg(target_os = "macos")]
@@ -15,4 +16,7 @@ pub mod time;
 pub mod video;
 
 pub use headset::{Change, Headset, HeadsetState, Observer, PIPELINE_LATENCY_NS, Tracked};
-pub use link::{Link, Transport, UsbTransport};
+pub use latency::DisplayLatency;
+pub use link::{
+    Carried, Interfaces, Link, NcmTransport, Route, Scoped, Traffic, Transport, UsbTransport,
+};

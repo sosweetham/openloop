@@ -327,8 +327,8 @@ impl SessionLink {
         .filter(|&period| (1..=1_000_000_000).contains(&period))
     }
 
-    /// How long after `xrWaitFrame`'s deadline a frame is displayed: `openloopd`'s figure, which
-    /// it also delays the app's sound by.
+    /// How long after `xrWaitFrame`'s deadline a frame is displayed: `openloopd`'s figure, learnt
+    /// from the headset's lateness reports (docs/ARCHITECTURE.md § Time).
     pub fn latency_ns(&self) -> i64 {
         match self {
             SessionLink::InProcess(_) => None,
