@@ -142,6 +142,24 @@ pub struct Haptics {
     pub frequency: f32,
 }
 
+/// One app the Mac can start for the headset (docs/ARCHITECTURE.md § App library).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LibraryApp {
+    /// The Mac's number for the app on this link; [`Message::AppIcon`], [`Message::LaunchApp`]
+    /// and [`Message::StopApp`] name it by this.
+    pub id: u32,
+    pub name: String,
+    /// It runs on the Mac.
+    pub running: bool,
+    /// Its video is what the headset shows.
+    pub in_front: bool,
+}
+
+/// The most apps one [`Message::Library`] lists.
+pub const MAX_LIBRARY_APPS: usize = 256;
+/// An app's icon is at most this many pixels on a side.
+pub const MAX_ICON_SIZE: u16 = 256;
+
 /// The most frames one [`AudioPacket`] carries (10 ms at 48 kHz), so a receiver can hold any
 /// packet in storage sized once.
 pub const MAX_AUDIO_FRAMES: usize = 480;
@@ -187,6 +205,70 @@ impl AudioPacket {
     }
 }
 
+/// What only the headset can count, for the Mac's telemetry (docs/ARCHITECTURE.md § Telemetry).
+/// Counts and means cover the `interval_ns` that ends at `at`. A `u8` field the client cannot
+/// read is [`ClientStats::UNKNOWN`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClientStats {
+    pub at: ClientTime,
+    pub interval_ns: i64,
+    /// Video frames that arrived from the Mac.
+    pub frames_received: u32,
+    /// Pictures the decoder produced.
+    pub frames_decoded: u32,
+    /// Pictures a display frame showed for the first time.
+    pub frames_displayed: u32,
+    /// Frames dropped before decoding: a backlog cut, or frames ahead of the keyframe the
+    /// decoder waits for.
+    pub frames_skipped: u32,
+    /// Pictures first shown more than half a display period after the display time they were
+    /// rendered for.
+    pub frames_late: u32,
+    /// From queueing an access unit to its decoded picture.
+    pub decode_ms_mean: f32,
+    pub decode_ms_max: f32,
+    /// Display time of the frame that first showed each picture minus the display time it was
+    /// rendered for; negative is early.
+    pub lateness_ms_mean: f32,
+    pub lateness_ms_max: f32,
+    /// Most frames waiting for the decoder at once.
+    pub decode_queue_max: u32,
+    /// Bytes read from the link.
+    pub bytes_received: u64,
+    /// Display frames the client's OpenXR loop ran.
+    pub render_frames: u32,
+    /// `XrFrameState::predictedDisplayPeriod`.
+    pub display_period_ms: f32,
+    /// Between successive predicted display times.
+    pub frame_interval_ms_mean: f32,
+    pub frame_interval_ms_max: f32,
+    /// Display frames more than 1.5 periods after the one before: frames the loop missed.
+    pub frames_missed: u32,
+    /// Audio packets the player took from its ring.
+    pub audio_packets: u32,
+    /// Audio packets that arrived after all their frames were due.
+    pub audio_late: u32,
+    pub audio_lost: u32,
+    /// Fades for audio that was missing when it was due.
+    pub audio_dropouts: u32,
+    /// The audio output's own underruns.
+    pub audio_underruns: u32,
+    /// How far the newest received audio is ahead of what plays.
+    pub audio_buffered_ms: f32,
+    /// 0 to 100.
+    pub battery_percent: u8,
+    /// 1 while charging, 0 while not.
+    pub charging: u8,
+    /// Android's `PowerManager.THERMAL_STATUS_*`: 0 none, 1 light ... 6 shutdown.
+    pub thermal_status: u8,
+    /// How the link runs: 0 none, 1 adb, 2 USB networking.
+    pub route: u8,
+}
+
+impl ClientStats {
+    pub const UNKNOWN: u8 = u8::MAX;
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
     ClientHello(ClientHello),
@@ -223,4 +305,30 @@ pub enum Message {
     AudioStop {
         stream: u16,
     },
+    /// Mac → client: the apps the Mac can start, sent once the client is greeted and again on any
+    /// change; it replaces the list before it.
+    Library(Vec<LibraryApp>),
+    /// Mac → client: the icon of library app `id`, `size` × `size` pixels of straight-alpha RGBA8,
+    /// rows top first; sent once per app per link, after a [`Message::Library`] lists it.
+    AppIcon {
+        id: u32,
+        size: u16,
+        rgba: Vec<u8>,
+    },
+    /// Client → Mac: start library app `id` on the Mac.
+    LaunchApp {
+        id: u32,
+    },
+    /// Client → Mac: stop library app `id`.
+    StopApp {
+        id: u32,
+    },
+    /// Mac → client: what became of a launch or stop of `id` that did not go as asked, for the
+    /// wearer to read.
+    AppNotice {
+        id: u32,
+        text: String,
+    },
+    /// Client → Mac, about once a second.
+    ClientStats(ClientStats),
 }

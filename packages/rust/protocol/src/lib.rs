@@ -22,5 +22,6 @@ pub use message::*;
 /// version, and a client streams only after a [`ServerHello`] of its own.
 pub const PROTOCOL_VERSION: u16 = 2;
 
-/// The Mac listens here on loopback; over USB the headset reaches it through `adb reverse`.
+/// The Mac listens here; over USB the headset reaches it through `adb reverse` on loopback, or
+/// on the Mac's own address on the headset's USB network.
 pub const USB_PORT: u16 = 47800;

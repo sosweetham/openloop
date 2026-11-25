@@ -28,6 +28,12 @@ mod kind {
     pub const AUDIO_START: u8 = 12;
     pub const AUDIO: u8 = 13;
     pub const AUDIO_STOP: u8 = 14;
+    pub const LIBRARY: u8 = 15;
+    pub const APP_ICON: u8 = 16;
+    pub const LAUNCH_APP: u8 = 17;
+    pub const STOP_APP: u8 = 18;
+    pub const APP_NOTICE: u8 = 19;
+    pub const CLIENT_STATS: u8 = 20;
 }
 
 /// Appends `message` as `[kind][payload]`, the unit a datagram link would send.
@@ -128,6 +134,23 @@ pub fn decode(bytes: &[u8]) -> Result<Option<Message>, DecodeError> {
         kind::AUDIO_START => Message::AudioStart(r.audio_format()?),
         kind::AUDIO => Message::Audio(r.audio()?.to_packet()),
         kind::AUDIO_STOP => Message::AudioStop { stream: r.u16()? },
+        kind::LIBRARY => Message::Library(r.library()?),
+        kind::APP_ICON => {
+            let id = r.u32()?;
+            let size = r.u16()?;
+            if size == 0 || size > MAX_ICON_SIZE {
+                return Err(DecodeError::Malformed);
+            }
+            let rgba = r.take(usize::from(size) * usize::from(size) * 4)?.to_vec();
+            Message::AppIcon { id, size, rgba }
+        }
+        kind::LAUNCH_APP => Message::LaunchApp { id: r.u32()? },
+        kind::STOP_APP => Message::StopApp { id: r.u32()? },
+        kind::APP_NOTICE => Message::AppNotice {
+            id: r.u32()?,
+            text: r.str()?,
+        },
+        kind::CLIENT_STATS => Message::ClientStats(r.client_stats()?),
         _ => return Ok(None),
     }))
 }
@@ -307,6 +330,87 @@ impl Writer<'_> {
                 self.u8(kind::AUDIO_STOP);
                 self.u16(*stream);
             }
+            Message::Library(apps) => {
+                self.u8(kind::LIBRARY);
+                let apps = &apps[..apps.len().min(MAX_LIBRARY_APPS)];
+                self.u16(apps.len() as u16);
+                for app in apps {
+                    self.u32(app.id);
+                    self.str(&app.name);
+                    self.bool(app.running);
+                    self.bool(app.in_front);
+                }
+            }
+            Message::AppIcon { id, size, rgba } => {
+                self.u8(kind::APP_ICON);
+                self.u32(*id);
+                self.u16(*size);
+                // A short buffer is padded transparent, a long one cut, so the payload always
+                // has the length `size` promises.
+                let want = usize::from(*size) * usize::from(*size) * 4;
+                let have = rgba.len().min(want);
+                self.0.extend_from_slice(&rgba[..have]);
+                self.0.resize(self.0.len() + (want - have), 0);
+            }
+            Message::LaunchApp { id } => {
+                self.u8(kind::LAUNCH_APP);
+                self.u32(*id);
+            }
+            Message::StopApp { id } => {
+                self.u8(kind::STOP_APP);
+                self.u32(*id);
+            }
+            Message::AppNotice { id, text } => {
+                self.u8(kind::APP_NOTICE);
+                self.u32(*id);
+                self.str(text);
+            }
+            Message::ClientStats(s) => {
+                self.u8(kind::CLIENT_STATS);
+                self.i64(s.at.0);
+                self.i64(s.interval_ns);
+                for count in [
+                    s.frames_received,
+                    s.frames_decoded,
+                    s.frames_displayed,
+                    s.frames_skipped,
+                    s.frames_late,
+                ] {
+                    self.u32(count);
+                }
+                for ms in [
+                    s.decode_ms_mean,
+                    s.decode_ms_max,
+                    s.lateness_ms_mean,
+                    s.lateness_ms_max,
+                ] {
+                    self.f32(ms);
+                }
+                self.u32(s.decode_queue_max);
+                self.u64(s.bytes_received);
+                self.u32(s.render_frames);
+                for ms in [
+                    s.display_period_ms,
+                    s.frame_interval_ms_mean,
+                    s.frame_interval_ms_max,
+                ] {
+                    self.f32(ms);
+                }
+                for count in [
+                    s.frames_missed,
+                    s.audio_packets,
+                    s.audio_late,
+                    s.audio_lost,
+                    s.audio_dropouts,
+                    s.audio_underruns,
+                ] {
+                    self.u32(count);
+                }
+                self.f32(s.audio_buffered_ms);
+                for byte in [s.battery_percent, s.charging, s.thermal_status, s.route] {
+                    self.u8(byte);
+                }
+            }
         }
     }
     fn u8(&mut self, v: u8) {
@@ -442,6 +546,22 @@ impl<'a> Reader<'a> {
         let len = self.u32()? as usize;
         String::from_utf8(self.take(len)?.to_vec()).map_err(|_| DecodeError::InvalidString)
     }
+    fn library(&mut self) -> Result<Vec<LibraryApp>, DecodeError> {
+        let count = usize::from(self.u16()?);
+        if count > MAX_LIBRARY_APPS {
+            return Err(DecodeError::Malformed);
+        }
+        let mut apps = Vec::with_capacity(count);
+        for _ in 0..count {
+            apps.push(LibraryApp {
+                id: self.u32()?,
+                name: self.str()?,
+                running: self.bool()?,
+                in_front: self.bool()?,
+            });
+        }
+        Ok(apps)
+    }
     fn f32s<const N: usize>(&mut self) -> Result<[f32; N], DecodeError> {
         let mut out = [0.0; N];
         for v in &mut out {
@@ -485,6 +605,38 @@ impl<'a> Reader<'a> {
             trigger: self.f32()?,
             squeeze: self.f32()?,
             thumbstick: self.f32s()?,
+        })
+    }
+    fn client_stats(&mut self) -> Result<ClientStats, DecodeError> {
+        Ok(ClientStats {
+            at: ClientTime(self.i64()?),
+            interval_ns: self.i64()?,
+            frames_received: self.u32()?,
+            frames_decoded: self.u32()?,
+            frames_displayed: self.u32()?,
+            frames_skipped: self.u32()?,
+            frames_late: self.u32()?,
+            decode_ms_mean: self.f32()?,
+            decode_ms_max: self.f32()?,
+            lateness_ms_mean: self.f32()?,
+            lateness_ms_max: self.f32()?,
+            decode_queue_max: self.u32()?,
+            bytes_received: self.u64()?,
+            render_frames: self.u32()?,
+            display_period_ms: self.f32()?,
+            frame_interval_ms_mean: self.f32()?,
+            frame_interval_ms_max: self.f32()?,
+            frames_missed: self.u32()?,
+            audio_packets: self.u32()?,
+            audio_late: self.u32()?,
+            audio_lost: self.u32()?,
+            audio_dropouts: self.u32()?,
+            audio_underruns: self.u32()?,
+            audio_buffered_ms: self.f32()?,
+            battery_percent: self.u8()?,
+            charging: self.u8()?,
+            thermal_status: self.u8()?,
+            route: self.u8()?,
         })
     }
     fn audio_format(&mut self) -> Result<AudioFormat, DecodeError> {
@@ -620,7 +772,66 @@ mod tests {
             Message::AudioStart(FORMAT),
             Message::Audio(audio_packet()),
             Message::AudioStop { stream: 3 },
+            Message::Library(vec![
+                LibraryApp {
+                    id: 1,
+                    name: "Kenbu".into(),
+                    running: true,
+                    in_front: true,
+                },
+                LibraryApp {
+                    id: 2,
+                    name: "hello_xr".into(),
+                    running: false,
+                    in_front: false,
+                },
+            ]),
+            Message::AppIcon {
+                id: 1,
+                size: 2,
+                rgba: (0..16).collect(),
+            },
+            Message::LaunchApp { id: 2 },
+            Message::StopApp { id: 1 },
+            Message::AppNotice {
+                id: 2,
+                text: "hello_xr could not start: no such file".into(),
+            },
+            Message::ClientStats(client_stats()),
         ]
+    }
+
+    fn client_stats() -> ClientStats {
+        ClientStats {
+            at: ClientTime(-77),
+            interval_ns: 1_000_000_000,
+            frames_received: 90,
+            frames_decoded: 89,
+            frames_displayed: 88,
+            frames_skipped: 1,
+            frames_late: 2,
+            decode_ms_mean: 4.5,
+            decode_ms_max: 9.25,
+            lateness_ms_mean: -3.0,
+            lateness_ms_max: 11.0,
+            decode_queue_max: 3,
+            bytes_received: 0x0102_0304_0506,
+            render_frames: 90,
+            display_period_ms: 11.111,
+            frame_interval_ms_mean: 11.2,
+            frame_interval_ms_max: 22.4,
+            frames_missed: 1,
+            audio_packets: 200,
+            audio_late: 4,
+            audio_lost: 5,
+            audio_dropouts: 6,
+            audio_underruns: 7,
+            audio_buffered_ms: 41.5,
+            battery_percent: 87,
+            charging: 1,
+            thermal_status: ClientStats::UNKNOWN,
+            route: 2,
+        }
     }
 
     fn framed(messages: &[Message]) -> Vec<u8> {
@@ -662,7 +873,30 @@ mod tests {
     #[test]
     fn every_kind_keeps_its_number() {
         let kinds: Vec<u8> = samples().iter().map(|m| encoded(m)[0]).collect();
-        assert_eq!(kinds, (1..=14).collect::<Vec<u8>>());
+        assert_eq!(kinds, (1..=20).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn client_stats_keep_their_wire_layout() {
+        let bytes = encoded(&Message::ClientStats(client_stats()));
+        assert_eq!(bytes[0], kind::CLIENT_STATS);
+        assert_eq!(
+            bytes.len(),
+            1 + 8 + 8 + 5 * 4 + 4 * 4 + 4 + 8 + 4 + 3 * 4 + 6 * 4 + 4 + 4
+        );
+        assert_eq!(bytes[1..9], (-77i64).to_le_bytes());
+        assert_eq!(bytes[bytes.len() - 4..], [87, 1, 0xff, 2], "the bytes last");
+        // Fields a later client appends are ignored.
+        let mut longer = bytes.clone();
+        longer.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(
+            decode(&longer),
+            Ok(Some(Message::ClientStats(client_stats())))
+        );
+        assert_eq!(
+            decode(&bytes[..bytes.len() - 1]),
+            Err(DecodeError::Truncated)
+        );
     }
 
     #[test]
@@ -705,6 +939,35 @@ mod tests {
             [0x80, 0xbb, 0, 0, 2],
             "rate and channels last"
         );
+    }
+
+    #[test]
+    fn an_icon_always_carries_the_pixels_its_size_promises() {
+        let short = Message::AppIcon {
+            id: 3,
+            size: 2,
+            rgba: vec![255; 4],
+        };
+        let padded: Vec<u8> = [255; 4].into_iter().chain([0; 12]).collect();
+        assert_eq!(
+            decode(&encoded(&short)),
+            Ok(Some(Message::AppIcon {
+                id: 3,
+                size: 2,
+                rgba: padded
+            }))
+        );
+        let mut huge = encoded(&Message::LaunchApp { id: 0 });
+        huge[0] = kind::APP_ICON;
+        huge.extend_from_slice(&(MAX_ICON_SIZE + 1).to_le_bytes());
+        assert_eq!(decode(&huge), Err(DecodeError::Malformed));
+    }
+
+    #[test]
+    fn a_library_longer_than_the_limit_is_malformed() {
+        let mut bytes = vec![kind::LIBRARY];
+        bytes.extend_from_slice(&((MAX_LIBRARY_APPS + 1) as u16).to_le_bytes());
+        assert_eq!(decode(&bytes), Err(DecodeError::Malformed));
     }
 
     #[test]
