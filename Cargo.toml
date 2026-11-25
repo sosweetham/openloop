@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["packages/rust/*", "apps/quest", "apps/openloopd"]
-default-members = ["packages/rust/*", "apps/openloopd"]
+members = ["packages/rust/*", "apps/quest", "apps/openloopd", "apps/openloop-app/src-tauri"]
+default-members = ["packages/rust/*", "apps/quest", "apps/openloopd"]
 
 [workspace.package]
 version = "0.1.0"

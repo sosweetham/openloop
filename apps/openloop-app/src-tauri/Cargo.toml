@@ -1,0 +1,29 @@
+[package]
+name = "openloop-app"
+description = "The OpenLoop desktop app: openloopd's status and settings, in a window and a tray icon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "openloop-app"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.7", features = [] }
+
+[dependencies]
+base64 = "0.23"
+openloop-control = { path = "../../../packages/rust/control" }
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2.12", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2.8"
+
+[dev-dependencies]
+flate2 = "1"
+serde_json = "1"
+
+[lints]
+workspace = true

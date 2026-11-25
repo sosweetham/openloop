@@ -6,8 +6,13 @@ OpenLoop's source tree and in its builds. For each item it gives the licence, an
 item offers a choice, the licence OpenLoop uses it under.
 
 No OpenLoop binaries are distributed yet. The crate list in section 2 was made from `Cargo.lock`
-on 2026-11-18; regenerate it whenever `Cargo.lock` changes, and ship this file with any binary
-release.
+on 2026-11-18, with openloopd's PNG decoder added on 2026-11-23, and the desktop app's lists on
+2026-11-23. openloopd's telemetry (2026-11-23) uses `flate2` and `glam` directly; both were
+already in its build, so it adds no crate. The desktop app's Telemetry page (2026-11-23) adds the
+npm packages `layercake` and five of D3's; the mock openloopd's `flate2` is a development
+dependency and ships in nothing. The desktop app's Settings page is built from this file, so its lists and credits are
+these; regenerate them whenever `Cargo.lock` or `apps/openloop-app/pnpm-lock.yaml`
+changes, and ship this file with any binary release.
 
 ## 1. In this repository
 
@@ -39,6 +44,7 @@ copyright line below is "the above copyright notice".
 
 | Crate | Version | In | Offered | Used under | Copyright / authors |
 |---|---|---|---|---|---|
+| adler2 | 2.0.1 | macOS | 0BSD OR MIT OR Apache-2.0 | MIT | Copyright (C) Jonas Schievink |
 | aho-corasick | 1.1.5 | Quest | Unlicense OR MIT | MIT | Copyright (c) 2015 Andrew Gallant |
 | allocator-api2 | 0.2.21 | Quest | MIT OR Apache-2.0 | MIT | the authors: Zakarum ¹ |
 | android_log-sys | 0.3.2 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016 The android_log_sys Developers |
@@ -48,12 +54,15 @@ copyright line below is "the above copyright notice".
 | bitflags | 2.13.2 | macOS+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
 | block2 | 0.6.2 | macOS | MIT | MIT | the authors: Mads Marquart ¹ |
 | bytes | 1.12.1 | Quest | MIT | MIT | Copyright (c) 2018 Carl Lerche |
-| cfg-if | 1.0.5 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 Alex Crichton |
+| cfg-if | 1.0.5 | macOS+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 Alex Crichton |
 | combine | 4.6.9 | Quest | MIT | MIT | Copyright (c) 2015 Markus Westerlind |
 | core_maths | 0.1.1 | Quest | MIT | MIT | Copyright (c) 2024 Robert Bastian |
+| crc32fast | 1.5.5 | macOS | MIT OR Apache-2.0 | MIT | Copyright (c) 2018 Sam Rijs, Alex Crichton and contributors |
 | dispatch2 | 0.3.1 | macOS | Zlib OR Apache-2.0 OR MIT | MIT | the authors: Mads Marquart; Mary ¹ |
 | env_filter | 0.1.4 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) Individual contributors |
 | equivalent | 1.0.3 | Quest | Apache-2.0 OR MIT | MIT | the equivalent authors ¹ |
+| fdeflate | 0.3.7 | macOS | MIT OR Apache-2.0 | MIT | the authors: The image-rs Developers ¹ |
+| flate2 | 1.1.11 | macOS | MIT OR Apache-2.0 | MIT | Copyright (c) 2014-2026 Alex Crichton |
 | foldhash | 0.1.5 | Quest | Zlib | Zlib | Copyright (c) 2024 Orson Peters |
 | fontdue | 0.9.5 | Quest | MIT OR Apache-2.0 OR Zlib | MIT | Copyright (c) 2019 Joe C (mooman219) |
 | glam | 0.34.3 | macOS+Quest | MIT OR Apache-2.0 | MIT | Copyright 2020 Cameron Hart |
@@ -70,6 +79,8 @@ copyright line below is "the above copyright notice".
 | libm | 0.2.16 | Quest | MIT | MIT | Copyright (c) 2018 Jorge Aparicio; Copyright © 2005-2020 Rich Felker, et al.; musl and FreeBSD msun authors (see libm notice below) |
 | log | 0.4.35 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
 | memchr | 2.8.3 | macOS+Quest | Unlicense OR MIT | MIT | Copyright (c) 2015 Andrew Gallant |
+| miniz_oxide | 0.8.9 | macOS | MIT OR Zlib OR Apache-2.0 | MIT | Copyright 2013-2014 RAD Game Tools and Valve Software |
+| miniz_oxide | 0.9.1 | macOS | MIT OR Zlib OR Apache-2.0 | MIT | Copyright 2013-2014 RAD Game Tools and Valve Software |
 | ndk | 0.9.0 | Quest | MIT OR Apache-2.0 | MIT | the authors: The Rust Mobile contributors ¹ |
 | ndk-context | 0.1.1 | Quest | MIT OR Apache-2.0 | MIT | the authors: The Rust Windowing contributors ¹ |
 | ndk-sys | 0.6.0+11769913 | Quest | MIT OR Apache-2.0 | MIT | the authors: The Rust Windowing contributors ¹ |
@@ -88,12 +99,15 @@ copyright line below is "the above copyright notice".
 | objc2-video-toolbox | 0.3.2 | macOS | Zlib OR Apache-2.0 OR MIT | MIT | the objc2-video-toolbox authors ¹ |
 | openxr | 0.22.0 | Quest | MIT OR Apache-2.0 | MIT | the authors: Benjamin Saunders ¹ |
 | openxr-sys | 0.14.0 | Quest | MIT OR Apache-2.0 | MIT | the authors: Benjamin Saunders ¹ |
+| png | 0.18.1 | macOS | MIT OR Apache-2.0 | MIT | Copyright (c) 2015 nwin |
 | raw-window-handle | 0.6.2 | Quest | MIT OR Apache-2.0 OR Zlib | MIT | Copyright (c) 2019-2020 Osspial |
 | regex | 1.13.1 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
 | regex-automata | 0.4.18 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
 | regex-syntax | 0.8.11 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
+| serde | 1.0.229 | macOS | MIT OR Apache-2.0 | MIT | the authors: Erick Tryzelaar; David Tolnay ¹ |
 | serde_core | 1.0.229 | macOS | MIT OR Apache-2.0 | MIT | the authors: Erick Tryzelaar; David Tolnay ¹ |
 | serde_json | 1.0.154 | macOS | MIT OR Apache-2.0 | MIT | the serde_json authors ¹ |
+| simd-adler32 | 0.3.10 | macOS | MIT | MIT | Copyright (c) 2021 Marvin Countryman |
 | simd_cesu8 | 1.2.0 | Quest | Apache-2.0 OR MIT | MIT | the authors: Sean C. Roach ¹ |
 | simdutf8 | 0.1.5 | Quest | MIT OR Apache-2.0 | MIT | the authors: Hans Kratz ¹ |
 | thiserror | 1.0.69 | Quest | MIT OR Apache-2.0 | MIT | the authors: David Tolnay ¹ |
@@ -111,6 +125,207 @@ copyright line below is "the above copyright notice".
 
 Every Rust binary also contains the Rust standard library: Copyright (c) The Rust Project
 Developers, MIT OR Apache-2.0, used under MIT.
+
+### The desktop app (OpenLoop.app)
+
+The desktop app (`apps/openloop-app`) is a separate binary built with Tauri. These are the crates
+linked into it on macOS (`cargo tree -p openloop-app -e normal,no-proc-macro --target
+aarch64-apple-darwin`); crates that run only at build time are not listed. The columns and the
+footnote ¹ are as in the table above.
+
+| Crate | Version | Offered | Used under | Copyright / authors |
+|---|---|---|---|---|
+| adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | MIT | Copyright (C) Jonas Schievink |
+| aho-corasick | 1.1.5 | Unlicense OR MIT | MIT | Copyright (c) 2015 Andrew Gallant |
+| alloc-no-stdlib | 3.0.0 | BSD-3-Clause | BSD-3-Clause | Copyright (c) 2016 Dropbox, Inc |
+| alloc-stdlib | 0.3.0 | BSD-3-Clause | BSD-3-Clause | the authors: Daniel Reiter Horn ¹ |
+| anyhow | 1.0.104 | MIT OR Apache-2.0 | MIT | the authors: David Tolnay ¹ |
+| base64 | 0.23.1 | MIT OR Apache-2.0 | MIT | Copyright (c) 2025 Alice Maz, Marshall Pierce |
+| bitflags | 2.13.2 | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
+| block2 | 0.6.2 | MIT | MIT | the authors: Mads Marquart ¹ |
+| brotli | 9.1.3 | BSD-3-Clause AND MIT | BSD-3-Clause AND MIT | Copyright (c) 2016 Dropbox, Inc; Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors |
+| brotli-decompressor | 6.3.2 | BSD-3-Clause/MIT | MIT | Copyright (c) 2016 Dropbox, Inc |
+| bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | MIT | Copyright (c) 2019 Daniel "Lokathor" Gee |
+| byteorder-lite | 0.1.0 | Unlicense OR MIT | MIT | Copyright (c) 2015 Andrew Gallant |
+| bytes | 1.12.1 | MIT | MIT | Copyright (c) 2018 Carl Lerche |
+| cfb | 0.14.0 | MIT | MIT | Copyright (c) 2017 Matthew D. Steele |
+| cfg-if | 1.0.5 | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 Alex Crichton |
+| cookie | 0.18.2 | MIT OR Apache-2.0 | MIT | Copyright (c) 2017 Sergio Benitez |
+| core-foundation | 0.10.1 | MIT OR Apache-2.0 | MIT | Copyright (c) 2012-2013 Mozilla Foundation |
+| core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 | MIT | Copyright (c) 2012-2013 Mozilla Foundation |
+| core-graphics | 0.25.0 | MIT OR Apache-2.0 | MIT | Copyright (c) 2012-2013 Mozilla Foundation |
+| core-graphics-types | 0.2.0 | MIT OR Apache-2.0 | MIT | Copyright (c) 2012-2013 Mozilla Foundation |
+| crc32fast | 1.5.5 | MIT OR Apache-2.0 | MIT | Copyright (c) 2018 Sam Rijs, Alex Crichton and contributors |
+| crossbeam-channel | 0.5.17 | MIT OR Apache-2.0 | MIT | Copyright (c) 2019 The Crossbeam Project Developers |
+| crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 | MIT | Copyright (c) 2019 The Crossbeam Project Developers |
+| ctor | 1.0.14 | Apache-2.0 OR MIT | MIT | the authors: Matt Mastracci ¹ |
+| deranged | 0.5.9 | MIT OR Apache-2.0 | MIT | Copyright (c) 2024 Jacob Pratt et al |
+| dirs | 7.0.0 | MIT OR Apache-2.0 | MIT | Copyright (c) 2018-2019 dirs-rs contributors |
+| dirs-sys | 0.5.0 | MIT OR Apache-2.0 | MIT | Copyright (c) 2018-2019 dirs-rs contributors |
+| dispatch2 | 0.3.1 | Zlib OR Apache-2.0 OR MIT | MIT | the authors: Mads Marquart; Mary ¹ |
+| dpi | 0.1.2 | Apache-2.0 AND MIT | Apache-2.0 AND MIT | the dpi authors ¹ |
+| dunce | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 | Apache-2.0 | the authors: Kornel ¹ |
+| embed_plist | 1.2.2 | MIT OR Apache-2.0 | MIT | Copyright (c) 2020 Nikolai Vazquez |
+| equivalent | 1.0.3 | Apache-2.0 OR MIT | MIT | the equivalent authors ¹ |
+| erased-serde | 0.4.11 | MIT OR Apache-2.0 | MIT | the authors: David Tolnay ¹ |
+| fdeflate | 0.3.7 | MIT OR Apache-2.0 | MIT | the authors: The image-rs Developers ¹ |
+| flate2 | 1.1.11 | MIT OR Apache-2.0 | MIT | Copyright (c) 2014-2026 Alex Crichton |
+| fnv | 1.0.7 | Apache-2.0 / MIT | MIT | Copyright (c) 2017 Contributors |
+| foreign-types | 0.5.0 | MIT/Apache-2.0 | MIT | Copyright (c) 2017 The foreign-types Developers |
+| foreign-types-shared | 0.3.1 | MIT/Apache-2.0 | MIT | Copyright (c) 2017 The foreign-types Developers |
+| form_urlencoded | 1.2.3 | MIT OR Apache-2.0 | MIT | Copyright (c) 2013-2016 The rust-url developers |
+| getrandom | 0.3.4 | MIT OR Apache-2.0 | MIT | Copyright (c) 2018-2025 The rust-random Project Developers |
+| glob | 0.3.4 | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
+| hashbrown | 0.17.1 | MIT OR Apache-2.0 | MIT | Copyright (c) 2016 Amanieu d'Antras |
+| http | 1.5.0 | MIT OR Apache-2.0 | MIT | Copyright (c) 2017 http-rs authors |
+| icu_collections | 2.4.0 | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc |
+| icu_locale_core | 2.4.0 | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc |
+| icu_normalizer | 2.4.0 | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc |
+| icu_normalizer_data | 2.4.0 | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc |
+| icu_properties | 2.4.0 | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc |
+| icu_properties_data | 2.4.0 | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc |
+| icu_provider | 2.4.0 | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc |
+| idna | 1.1.0 | MIT OR Apache-2.0 | MIT | Copyright (c) 2013-2025 The rust-url developers |
+| idna_adapter | 1.2.2 | Apache-2.0 OR MIT | MIT | Copyright (c) The rust-url developers |
+| image | 0.25.10 | MIT OR Apache-2.0 | MIT | the authors: The image-rs Developers ¹ |
+| indexmap | 2.14.2 | Apache-2.0 OR MIT | MIT | the indexmap authors ¹ |
+| infer | 0.22.0 | MIT | MIT | Copyright (c) 2019 Bojan |
+| itoa | 1.0.19 | MIT OR Apache-2.0 | MIT | the authors: David Tolnay ¹ |
+| json-patch | 4.2.0 | MIT/Apache-2.0 | MIT | Copyright (c) 2017 Ivan Dubrov |
+| jsonptr | 0.7.1 | MIT OR Apache-2.0 | MIT | Copyright (c) 2022 Chance Dinkins |
+| keyboard-types | 0.8.3 | MIT OR Apache-2.0 | MIT | Copyright (c) 2017 Pyfisch |
+| libc | 0.2.191 | MIT OR Apache-2.0 | MIT | Copyright (c) The Rust Project Developers |
+| litemap | 0.8.3 | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc |
+| log | 0.4.35 | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
+| memchr | 2.8.3 | Unlicense OR MIT | MIT | Copyright (c) 2015 Andrew Gallant |
+| mime | 0.3.18 | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 Sean McArthur |
+| miniz_oxide | 0.8.9 | MIT OR Zlib OR Apache-2.0 | MIT | Copyright 2013-2014 RAD Game Tools and Valve Software |
+| miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 | MIT | Copyright 2013-2014 RAD Game Tools and Valve Software |
+| moxcms | 0.8.1 | BSD-3-Clause OR Apache-2.0 | Apache-2.0 | the authors: Radzivon Bartoshyk ¹ |
+| muda | 0.20.0 | Apache-2.0 OR MIT | MIT | Copyright (c) 2022-2022 Tauri Programme within The Commons Conservancy |
+| num-conv | 0.2.2 | MIT OR Apache-2.0 | MIT | Copyright (c) Jacob Pratt |
+| num-traits | 0.2.19 | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
+| objc2 | 0.6.5 | MIT | MIT | the authors: Mads Marquart ¹ |
+| objc2-app-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT | MIT | the objc2-app-kit authors ¹ |
+| objc2-core-foundation | 0.3.2 | Zlib OR Apache-2.0 OR MIT | MIT | the objc2-core-foundation authors ¹ |
+| objc2-core-graphics | 0.3.2 | Zlib OR Apache-2.0 OR MIT | MIT | the objc2-core-graphics authors ¹ |
+| objc2-encode | 4.1.0 | MIT | MIT | the authors: Mads Marquart ¹ |
+| objc2-exception-helper | 0.1.1 | Zlib OR Apache-2.0 OR MIT | MIT | the authors: Mads Marquart ¹ |
+| objc2-foundation | 0.3.2 | MIT | MIT | the objc2-foundation authors ¹ |
+| objc2-quartz-core | 0.3.2 | Zlib OR Apache-2.0 OR MIT | MIT | the objc2-quartz-core authors ¹ |
+| objc2-web-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT | MIT | the objc2-web-kit authors ¹ |
+| once_cell | 1.21.4 | MIT OR Apache-2.0 | MIT | the authors: Aleksey Kladov ¹ |
+| option-ext | 0.2.0 | MPL-2.0 | MPL-2.0 | the authors: Simon Ochsenreither ¹ |
+| percent-encoding | 2.3.2 | MIT OR Apache-2.0 | MIT | Copyright (c) 2013-2025 The rust-url developers |
+| phf | 0.13.1 | MIT | MIT | Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi |
+| phf_shared | 0.13.1 | MIT | MIT | Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi |
+| pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | MIT | the pin-project-lite authors ¹ |
+| plist | 1.10.4 | MIT | MIT | Copyright (c) 2015 Edward Barnard |
+| png | 0.18.1 | MIT OR Apache-2.0 | MIT | Copyright (c) 2015 nwin |
+| potential_utf | 0.1.6 | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc |
+| powerfmt | 0.2.1 | MIT OR Apache-2.0 | MIT | Copyright (c) 2023 Jacob Pratt et al |
+| pxfm | 0.1.30 | BSD-3-Clause OR Apache-2.0 | Apache-2.0 | the authors: Radzivon Bartoshyk ¹ |
+| quick-xml | 0.42.0 | MIT | MIT | Copyright (c) 2016 Johann Tuffe |
+| raw-window-handle | 0.6.2 | MIT OR Apache-2.0 OR Zlib | MIT | Copyright (c) 2019 Osspial |
+| regex | 1.13.1 | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
+| regex-automata | 0.4.18 | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
+| regex-syntax | 0.8.11 | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
+| rfd | 0.17.2 | MIT | MIT | Copyright (c) 2022 Bartłomiej Maryńczak |
+| same-file | 1.0.6 | Unlicense/MIT | MIT | Copyright (c) 2017 Andrew Gallant |
+| semver | 1.0.28 | MIT OR Apache-2.0 | MIT | the authors: David Tolnay ¹ |
+| serde | 1.0.229 | MIT OR Apache-2.0 | MIT | the authors: Erick Tryzelaar; David Tolnay ¹ |
+| serde_core | 1.0.229 | MIT OR Apache-2.0 | MIT | the authors: Erick Tryzelaar; David Tolnay ¹ |
+| serde_json | 1.0.154 | MIT OR Apache-2.0 | MIT | the serde_json authors ¹ |
+| serde_spanned | 1.1.3 | MIT OR Apache-2.0 | MIT | Copyright (c) Individual contributors |
+| serde_with | 3.25.0 | MIT OR Apache-2.0 | MIT | the authors: Jonas Bushart; Marcin Kaźmierczak ¹ |
+| serde-untagged | 0.1.9 | MIT OR Apache-2.0 | MIT | the authors: David Tolnay ¹ |
+| serialize-to-javascript | 0.1.2 | MIT OR Apache-2.0 | MIT | Copyright (c) 2021 Chip Reed |
+| simd-adler32 | 0.3.10 | MIT | MIT | Copyright (c) 2021 Marvin Countryman |
+| siphasher | 1.0.4 | MIT OR Apache-2.0 | MIT | Copyright 2012-2016 The Rust Project Developers |
+| smallvec | 1.16.5 | MIT OR Apache-2.0 | MIT | Copyright (c) 2018 The Servo Project Developers |
+| stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 | MIT | Copyright (c) 2017 Robert Grosse |
+| tao | 0.37.3 | Apache-2.0 | Apache-2.0 | the authors: Tauri Programme within The Commons Conservancy; The winit contributors ¹ |
+| tauri | 2.12.7 | Apache-2.0 OR MIT | MIT | Copyright (c) 2017 - Present Tauri Apps Contributors |
+| tauri-plugin-dialog | 2.8.4 | Apache-2.0 OR MIT | MIT | Copyright (c) 2017 - Present Tauri Apps Contributors |
+| tauri-plugin-fs | 2.7.1 | Apache-2.0 OR MIT | MIT | Copyright (c) 2017 - Present Tauri Apps Contributors |
+| tauri-runtime | 2.12.4 | Apache-2.0 OR MIT | MIT | Copyright (c) 2017 - Present Tauri Apps Contributors |
+| tauri-runtime-wry | 2.12.5 | Apache-2.0 OR MIT | MIT | Copyright (c) 2017 - Present Tauri Apps Contributors |
+| tauri-utils | 2.10.4 | Apache-2.0 OR MIT | MIT | Copyright (c) 2017 - Present Tauri Apps Contributors |
+| thiserror | 2.0.21 | MIT OR Apache-2.0 | MIT | the authors: David Tolnay ¹ |
+| time | 0.3.55 | MIT OR Apache-2.0 | MIT | Copyright (c) Jacob Pratt et al |
+| time-core | 0.1.9 | MIT OR Apache-2.0 | MIT | Copyright (c) Jacob Pratt et al |
+| tinystr | 0.8.5 | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc |
+| tokio | 1.54.1 | MIT | MIT | Copyright (c) Tokio Contributors |
+| toml | 1.2.2+spec-1.1.0 | MIT OR Apache-2.0 | MIT | Copyright (c) Individual contributors |
+| toml_datetime | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 | MIT | Copyright (c) Individual contributors |
+| toml_parser | 1.1.6+spec-1.1.0 | MIT OR Apache-2.0 | MIT | Copyright (c) Individual contributors |
+| toml_writer | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 | MIT | Copyright (c) Individual contributors |
+| tray-icon | 0.25.1 | MIT OR Apache-2.0 | MIT | Copyright (c) 2022-2022 Tauri Programme within The Commons Conservancy |
+| typeid | 1.0.3 | MIT OR Apache-2.0 | MIT | the authors: David Tolnay ¹ |
+| url | 2.5.9 | MIT OR Apache-2.0 | MIT | Copyright (c) 2013-2025 The rust-url developers |
+| urlpattern | 0.6.0 | MIT | MIT | Copyright (c) 2021 the Deno authors |
+| utf_types | 1.0.0 | Apache-2.0 OR MIT | MIT | Copyright Mozilla Foundation |
+| utf8_iter | 1.1.0 | Apache-2.0 OR MIT | MIT | Copyright Mozilla Foundation |
+| uuid | 1.29.3 | Apache-2.0 OR MIT | MIT | Copyright (c) 2014 The Rust Project Developers |
+| walkdir | 2.5.0 | Unlicense/MIT | MIT | Copyright (c) 2015 Andrew Gallant |
+| web-time | 1.1.0 | MIT OR Apache-2.0 | MIT | Copyright (c) 2023 dAxpeDDa |
+| window-vibrancy | 0.8.1 | Apache-2.0 OR MIT | MIT | Copyright (c) 2020-2022 Tauri Programme within The Commons Conservancy |
+| winnow | 1.0.5 | MIT | MIT | the winnow authors ¹ |
+| writeable | 0.6.4 | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc |
+| wry | 0.57.3 | Apache-2.0 OR MIT | MIT | Copyright (c) 2020-2023 Ngo Iok Ui & Tauri Programme within The Commons Conservancy |
+| yoke | 0.8.4 | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc |
+| zerofrom | 0.1.8 | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc |
+| zerotrie | 0.2.5 | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc |
+| zerovec | 0.11.9 | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc |
+| zmij | 1.0.23 | MIT | MIT | the authors: David Tolnay ¹ |
+
+- `brotli` is under BSD-3-Clause and MIT together, and `alloc-no-stdlib` and `alloc-stdlib`
+  under BSD-3-Clause (text in section 4.9).
+- `option-ext` is under the Mozilla Public License 2.0, the only file-level copyleft licence in
+  any OpenLoop binary (section 4.10). Tauri links it through `dirs`. It is used unmodified.
+- The `icu_*`, `litemap`, `potential_utf`, `tinystr`, `writeable`, `yoke`, `zerofrom`,
+  `zerotrie` and `zerovec` crates are under the Unicode License v3 (section 4.6).
+
+The app's window also runs JavaScript bundled from these npm packages
+(`apps/openloop-app/pnpm-lock.yaml`); the other packages there are build tools and do not ship:
+
+| Package | Version | Offered | Used under | Copyright |
+|---|---|---|---|---|
+| svelte | 5.59.1 | MIT | MIT | Copyright (c) 2016-2025 Svelte Contributors |
+| clsx | 2.1.1 | MIT | MIT | Copyright (c) Luke Edwards <luke.edwards05@gmail.com> (lukeed.com) |
+| @tauri-apps/api | 2.12.5 | Apache-2.0 OR MIT | MIT | Copyright (c) 2017 - Present Tauri Apps Contributors |
+| @threlte/core | 8.7.0 | MIT | MIT | Copyright (c) 2022 Grischa Erbe |
+| three | 0.187.0 | MIT | MIT | Copyright © 2010-2026 three.js authors |
+| @lucide/svelte | 1.70.0 | ISC | ISC AND MIT | Copyright (c) 2026 Lucide Icons and Contributors; Copyright (c) 2013-present Cole Bemis |
+| layercake | 11.0.0 | MIT | MIT | Copyright (c) 2024 Michael Keller |
+| d3-array | 3.2.5 | ISC | ISC | Copyright 2010-2026 Mike Bostock |
+| d3-color | 3.1.1 | ISC | ISC | Copyright 2010-2026 Mike Bostock |
+| d3-format | 3.1.3 | ISC | ISC | Copyright 2010-2026 Mike Bostock |
+| d3-interpolate | 3.0.2 | ISC | ISC | Copyright 2010-2026 Mike Bostock |
+| d3-scale | 4.0.3 | ISC | ISC | Copyright 2010-2026 Mike Bostock |
+
+- `three` includes meshoptimizer's decoder (`examples/jsm/libs/meshopt_decoder.module.js`),
+  Copyright (C) 2016-2026 Arseny Kapoulkine, MIT.
+- `@lucide/svelte` is under ISC (text in section 4.3, with Lucide's copyright line above); the
+  icons it derives from the Feather project, `chevron-right`, `monitor` and `moon` among
+  those the app draws, are under MIT, Copyright (c) 2013-present Cole Bemis.
+- `layercake` lays out the Telemetry page's charts; the five `d3-*` packages are the parts of D3
+  it brings in (scales, and what they use), under ISC (text in section 4.3).
+- The window is set in the system's own fonts; the app bundles none.
+
+### The desktop app's 3D headset
+
+`apps/openloop-app/src/assets/models/quest3.glb` is made by `scripts/app-model.sh` from the 3D
+model "Oculus Quest 3" by AVILOV, under the Creative Commons Attribution 4.0 International licence
+(https://creativecommons.org/licenses/by/4.0/). It was modified: simplified to about 40,000
+triangles, its textures resized and recompressed as WebP, and its geometry compressed with
+meshopt. The app also shows its headset and controllers apart, each turned by its live pose, on
+the Telemetry page. The credit its licence asks for:
+
+> This work is based on "Oculus Quest 3" (https://sketchfab.com/3d-models/oculus-quest-3-f4b794fc21784cd2a78392af05e0b597) by AVILOV (https://sketchfab.com/avilov) licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)
+
+The app shows the same credit on its Settings page. "Meta Quest" is Meta's trademark (section 5);
+the model is a likeness of the headset, not Meta's artwork.
 
 ## 3. Khronos OpenXR loader in the Quest app
 
@@ -158,7 +373,7 @@ whose exception waives the notice requirements for object code.
 
 The full text is in `LICENSE-APACHE` at the root of this repository.
 
-### 4.3 ISC (libloading 0.8.9 and 0.9.1)
+### 4.3 ISC (libloading 0.8.9 and 0.9.1, @lucide/svelte, d3-array, d3-color, d3-format, d3-interpolate, d3-scale)
 
     Copyright © 2015, Simonas Kazlauskas
 
@@ -272,6 +487,41 @@ Some routines come from the CORE-MATH project and are under MIT, file by file.
 
 jsoncpp is used under the MIT licence (section 4.1). Its authors disclaim copyright where
 that is recognised, and the software is then in the public domain.
+
+### 4.9 BSD-3-Clause (alloc-no-stdlib, alloc-stdlib, brotli)
+
+    Copyright (c) 2016 Dropbox, Inc.
+    All rights reserved.
+
+    Redistribution and use in source and binary forms, with or without modification, are
+    permitted provided that the following conditions are met:
+
+    1. Redistributions of source code must retain the above copyright notice, this list of
+       conditions and the following disclaimer.
+
+    2. Redistributions in binary form must reproduce the above copyright notice, this list
+       of conditions and the following disclaimer in the documentation and/or other
+       materials provided with the distribution.
+
+    3. Neither the name of the copyright holder nor the names of its contributors may be
+       used to endorse or promote products derived from this software without specific
+       prior written permission.
+
+    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
+    EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+    MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL
+    THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+    SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT
+    OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+    INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+    STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
+    THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+### 4.10 Mozilla Public License 2.0 (option-ext)
+
+`option-ext` 0.2.0 is under the Mozilla Public License 2.0, whose text is at
+https://mozilla.org/MPL/2.0/. Its source code is available from crates.io
+(https://crates.io/crates/option-ext/0.2.0) and is used unmodified.
 
 ## 5. Trademarks
 

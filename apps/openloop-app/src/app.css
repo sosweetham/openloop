@@ -1,0 +1,293 @@
+:root {
+  color-scheme: light dark;
+  /* Ink on paper: near-colourless surfaces, so the colour that is spent means something. Light is a
+     faintly warm page, dark is pencil-grey slate. */
+  --bg: oklch(0.972 0.006 85);
+  --group: oklch(0.989 0.005 85);
+  --sidebar: oklch(0.955 0.007 85);
+  --text: oklch(0.26 0.015 70);
+  --secondary: oklch(0.5 0.018 70);
+  --separator: oklch(0.26 0.015 70 / 0.1);
+  --control: oklch(0.26 0.015 70 / 0.065);
+  --control-active: oklch(0.995 0.004 85);
+  --nav-active: oklch(0.52 0.14 265 / 0.1);
+  --accent: oklch(0.52 0.14 265);
+  --on-accent: oklch(0.99 0.004 85);
+  --green: oklch(0.52 0.13 150);
+  --orange: oklch(0.58 0.13 60);
+  --red: oklch(0.55 0.19 27);
+  --tint-green: oklch(0.62 0.15 150 / 0.14);
+  --tint-orange: oklch(0.75 0.15 70 / 0.2);
+  --tint-red: oklch(0.6 0.2 27 / 0.12);
+  --tint-accent: oklch(0.52 0.14 265 / 0.11);
+  /* The headset model's glow, by how the headset is linked. */
+  --link-adb: var(--accent);
+  --link-usb: oklch(0.56 0.1 195);
+  --shadow: 0 1px 2px oklch(0.26 0.015 70 / 0.06);
+  /* Telemetry chart series, in this fixed order. The first three stay apart for every pair under
+     colour-blindness and hold 3:1 on --group; the fourth is told apart only from its neighbours,
+     so charts dash it as well. */
+  --series-1: oklch(0.575 0.163 255.5);
+  --series-2: oklch(0.61 0.171 41);
+  --series-3: oklch(0.563 0.116 162.9);
+  --series-4: oklch(0.559 0.192 301.5);
+  --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --radius: 10px;
+}
+
+/* Dark: the system's choice unless Settings chose Light, and always when it chose Dark
+   (src/lib/theme.svelte.ts sets data-theme on <html>). The two blocks hold the same tokens. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: oklch(0.215 0.008 260);
+    --group: oklch(0.245 0.008 260);
+    --sidebar: oklch(0.195 0.008 260);
+    --text: oklch(0.905 0.006 250);
+    --secondary: oklch(0.7 0.01 255);
+    --separator: oklch(0.905 0.006 250 / 0.1);
+    --control: oklch(0.905 0.006 250 / 0.08);
+    --control-active: oklch(0.36 0.01 260);
+    --nav-active: oklch(0.62 0.14 265 / 0.16);
+    --accent: oklch(0.65 0.14 265);
+    --on-accent: oklch(0.16 0.01 80);
+    --green: oklch(0.74 0.15 150);
+    --orange: oklch(0.78 0.14 70);
+    --red: oklch(0.7 0.17 27);
+    --tint-green: oklch(0.74 0.15 150 / 0.15);
+    --tint-orange: oklch(0.78 0.14 70 / 0.15);
+    --tint-red: oklch(0.7 0.17 27 / 0.15);
+    --tint-accent: oklch(0.65 0.14 265 / 0.18);
+    --link-usb: oklch(0.72 0.1 195);
+    --shadow: 0 1px 2px oklch(0 0 0 / 0.25);
+    --series-1: oklch(0.657 0.149 254.6);
+    --series-2: oklch(0.651 0.167 42.5);
+    --series-3: oklch(0.667 0.138 162.7);
+    --series-4: oklch(0.645 0.16 291.7);
+  }
+}
+
+:root[data-theme="dark"] {
+  --bg: oklch(0.215 0.008 260);
+  --group: oklch(0.245 0.008 260);
+  --sidebar: oklch(0.195 0.008 260);
+  --text: oklch(0.905 0.006 250);
+  --secondary: oklch(0.7 0.01 255);
+  --separator: oklch(0.905 0.006 250 / 0.1);
+  --control: oklch(0.905 0.006 250 / 0.08);
+  --control-active: oklch(0.36 0.01 260);
+  --nav-active: oklch(0.62 0.14 265 / 0.16);
+  --accent: oklch(0.65 0.14 265);
+  --on-accent: oklch(0.16 0.01 80);
+  --green: oklch(0.74 0.15 150);
+  --orange: oklch(0.78 0.14 70);
+  --red: oklch(0.7 0.17 27);
+  --tint-green: oklch(0.74 0.15 150 / 0.15);
+  --tint-orange: oklch(0.78 0.14 70 / 0.15);
+  --tint-red: oklch(0.7 0.17 27 / 0.15);
+  --tint-accent: oklch(0.65 0.14 265 / 0.18);
+  --link-usb: oklch(0.72 0.1 195);
+  --shadow: 0 1px 2px oklch(0 0 0 / 0.25);
+  --series-1: oklch(0.657 0.149 254.6);
+  --series-2: oklch(0.651 0.167 42.5);
+  --series-3: oklch(0.667 0.138 162.7);
+  --series-4: oklch(0.645 0.16 291.7);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+}
+
+html,
+body {
+  margin: 0;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.4 -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+code,
+pre,
+.selectable {
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+
+code,
+pre {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+
+button {
+  font: inherit;
+  color: var(--text);
+  background: var(--control);
+  border: 0;
+  border-radius: 6px;
+  padding: 4px 11px;
+  cursor: default;
+}
+
+button:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+button:active:not(:disabled) {
+  filter: brightness(0.9);
+}
+
+button.primary {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+button:disabled {
+  opacity: 0.5;
+}
+
+button:focus-visible,
+input:focus-visible,
+summary:focus-visible,
+pre:focus-visible {
+  outline: 3px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 1px;
+}
+
+input[type="text"],
+input[type="number"] {
+  font: inherit;
+  color: var(--text);
+  background: var(--group);
+  border: 1px solid var(--separator);
+  border-radius: 6px;
+  padding: 3px 7px;
+}
+
+.secondary {
+  color: var(--secondary);
+}
+
+/* Read by assistive technology, not shown. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.small {
+  font-size: 11px;
+}
+
+.badge {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  background: var(--control);
+  color: var(--secondary);
+}
+
+.badge.green {
+  background: var(--tint-green);
+  color: var(--green);
+}
+
+.badge.orange {
+  background: var(--tint-orange);
+  color: var(--orange);
+}
+
+.badge.red {
+  background: var(--tint-red);
+  color: var(--red);
+}
+
+.badge.accent {
+  background: var(--tint-accent);
+  color: var(--accent);
+}
+
+.badge.usb {
+  background: color-mix(in oklab, var(--link-usb) 15%, transparent);
+  color: var(--link-usb);
+}
+
+/* A grouped list, as in the system's own settings. */
+.group {
+  background: var(--group);
+  border-radius: var(--radius);
+  box-shadow:
+    0 0 0 1px var(--separator),
+    var(--shadow);
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 34px;
+  padding: 7px 12px;
+}
+
+.row + .row,
+.group > * + * {
+  border-top: 1px solid var(--separator);
+}
+
+.row > .value {
+  text-align: right;
+  color: var(--secondary);
+  overflow-wrap: anywhere;
+}
+
+.row .hint {
+  display: block;
+  color: var(--secondary);
+  font-size: 11px;
+}
+
+.note {
+  padding: 8px 12px;
+  font-size: 12px;
+}
+
+.note.warning {
+  color: var(--orange);
+}
+
+.note.error {
+  color: var(--red);
+}
