@@ -352,6 +352,27 @@ all**: hand your writing back to whatever asked for it, and that rule is applied
 side. A tool that writes into `notes/` itself is held to none of this, and what it lands
 on is somebody's writing nothing can give back.
 
+## The Systems whiteboard
+
+`systems/` holds what this project's software IS — its systems, the parts inside them and
+the components inside those, how they talk, the flows and states they run through, what must
+hold and the cases that prove it — one file per system and `top.jsonl` for the plane they
+stand on. The notes hold why; each thing on the whiteboard names the notes behind it, and
+never says why itself. Asked to build a thing it describes, read it there first.
+
+- **Find what a file of code is described by** with `find_in_systems` and `code`, then read
+  that thing with `read_system` and `form: "brief"`: its contract, what it talks to, the
+  requirements on it, the cases it must pass and the notes to read for the why. Build from that.
+- **Change it only through `write_system`**, never by editing the files. Every change to
+  something already there gives `base`, the digest `read_system` printed beside it, so
+  nothing you read before somebody else changed it is written over their change. A write
+  lands on a system nobody else has written into, and anywhere else it waits as an offer for
+  a person to keep or set aside.
+- **When the code is built, say so there**: the code each thing is in, and the test that proves
+  each case. Then `check_systems` names what still dangles and what is not proven yet.
+- **`read` on a thing's code is a person saying it still holds**, exactly as `read_against`
+  is on a note, so it is never yours to write.
+
 ## When asked to build
 
 Sloppy runs a build as several sessions, each with one job, and the brief you were started
@@ -450,4 +471,4 @@ enough, and the answer says where it went and why. What it writes lands in this 
 of the change. It writes none of what this file says is not yours: `checked` and
 `read_against`, who a note's owner is, anybody's identity or keys, commits and what
 signs them, and what anybody's profile says.
-<!-- sloppy:agent e292050b -->
+<!-- sloppy:agent 4887dd2f -->
