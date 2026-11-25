@@ -1,0 +1,167 @@
+{
+  "01M8629KH2WHWP2199GCA931RD": {
+    "role": "block",
+    "filename": "icon.png",
+    "mime_type": "image/png"
+  },
+  "01M8632QMCG4HAG9CGZ4BG534E": {
+    "role": "block",
+    "filename": "key-round.png",
+    "mime_type": "image/png"
+  },
+  "01M8632QMV4S0XYM267QQM488C": {
+    "role": "block",
+    "filename": "gauge.png",
+    "mime_type": "image/png"
+  },
+  "01M8632QNXQZH6PCSFFG4PME3B": {
+    "role": "block",
+    "filename": "square-terminal.png",
+    "mime_type": "image/png"
+  },
+  "01M8632QPBS8V91MPVXBTBNPKB": {
+    "role": "block",
+    "filename": "layers.png",
+    "mime_type": "image/png"
+  },
+  "01M8632QQBNGAM4FTKM3DTYGM3": {
+    "role": "block",
+    "filename": "binary.png",
+    "mime_type": "image/png"
+  },
+  "01M8632QV5VQ5FRFBM5X5YYRN3": {
+    "role": "block",
+    "filename": "clock.png",
+    "mime_type": "image/png"
+  },
+  "01M8632QVPB8HHNW8QA5S2SQAP": {
+    "role": "block",
+    "filename": "arrow-left-right.png",
+    "mime_type": "image/png"
+  },
+  "01M8632QY1WXHB8KF15V7FHYZ8": {
+    "role": "block",
+    "filename": "shield.png",
+    "mime_type": "image/png"
+  },
+  "01M8632QYJFM9NV4YH0MNXE2XP": {
+    "role": "block",
+    "filename": "server.png",
+    "mime_type": "image/png"
+  },
+  "01M8632R15HN0XMGF2YXSVQ917": {
+    "role": "block",
+    "filename": "usb.png",
+    "mime_type": "image/png"
+  },
+  "01M8632R5G4PXDZV3HXDDD1ERP": {
+    "role": "block",
+    "filename": "volume-2.png",
+    "mime_type": "image/png"
+  },
+  "01M8632R93NM1XB65H8WBN33K9": {
+    "role": "block",
+    "filename": "plug.png",
+    "mime_type": "image/png"
+  },
+  "01M8632RBS5CFNWGXDFSX2YRMF": {
+    "role": "block",
+    "filename": "library.png",
+    "mime_type": "image/png"
+  },
+  "01M8632RC41P74ADEBX1W7E5X9": {
+    "role": "block",
+    "filename": "lib-dark.png",
+    "mime_type": "image/png"
+  },
+  "01M8632RH6EYN9F7A2NW2JAEAT": {
+    "role": "block",
+    "filename": "add-running.png",
+    "mime_type": "image/png"
+  },
+  "01M8632RK5A1TEVYPFCE1ST6S1": {
+    "role": "block",
+    "filename": "activity.png",
+    "mime_type": "image/png"
+  },
+  "01M8632RR3XCRD01MGNV1GRN70": {
+    "role": "block",
+    "filename": "film.png",
+    "mime_type": "image/png"
+  },
+  "01M8632RTG16T2J7HKGKF3TDSX": {
+    "role": "block",
+    "filename": "image.png",
+    "mime_type": "image/png"
+  },
+  "01M8632RYP5M5SVHMM5QSFP8K0": {
+    "role": "block",
+    "filename": "flask-conical.png",
+    "mime_type": "image/png"
+  },
+  "01M8632RZVJX0S1FANRSWA1WSY": {
+    "role": "block",
+    "filename": "radio.png",
+    "mime_type": "image/png"
+  },
+  "01M8632S39N8JP4WN999TMP3HF": {
+    "role": "block",
+    "filename": "glasses.png",
+    "mime_type": "image/png"
+  },
+  "01M8632S92A7QJKS5K0R57S0DJ": {
+    "role": "block",
+    "filename": "mouse-pointer-2.png",
+    "mime_type": "image/png"
+  },
+  "01M8632SCFFN40T8XZEN55XPXZ": {
+    "role": "block",
+    "filename": "audio-lines.png",
+    "mime_type": "image/png"
+  },
+  "01M8632SFSXVBWDM1ZA4F8JYY5": {
+    "role": "block",
+    "filename": "app-window.png",
+    "mime_type": "image/png"
+  },
+  "01M8632SG6YJF5N5HH8XB91HY6": {
+    "role": "block",
+    "filename": "overview.png",
+    "mime_type": "image/png"
+  },
+  "01M8632SJ3HYQ0HEE8CNXW8Q5A": {
+    "role": "block",
+    "filename": "tray.png",
+    "mime_type": "image/png"
+  },
+  "01M8632SP2NX84Z69D9MYYA12Q": {
+    "role": "block",
+    "filename": "telemetry-link.png",
+    "mime_type": "image/png"
+  },
+  "01M8632SR819ABMWE8JX4BB3KX": {
+    "role": "block",
+    "filename": "pose-live.png",
+    "mime_type": "image/png"
+  },
+  "01M8632ST4NDHFC5QR9QJ1E46F": {
+    "role": "block",
+    "filename": "scale.png",
+    "mime_type": "image/png"
+  },
+  "01M8632SZZFFBJEJCSG92PQY3N": {
+    "role": "block",
+    "filename": "gamepad-2.png",
+    "mime_type": "image/png"
+  },
+  "01M8632T1CMM2M8SNVKZZ9K8Z3": {
+    "role": "block",
+    "filename": "map.png",
+    "mime_type": "image/png"
+  },
+  "01M8632TD5ZTNYF2V45NH7QQGJ": {
+    "role": "block",
+    "filename": "pose-page.png",
+    "mime_type": "image/png"
+  }
+}

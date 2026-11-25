@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "sloppy": { "type": "stdio", "command": "sloppy", "args": ["mcp"] }
+  }
+}

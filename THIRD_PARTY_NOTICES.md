@@ -28,6 +28,14 @@ Both come from OpenXR-SDK-Source release-1.1.65.
 
 OpenLoop uses them under the MIT licence (section 4.1).
 
+### The note graph's pictures
+
+The icons among the pictures in `.sloppy/media/` are Lucide icons drawn on coloured tiles, under
+ISC (text in section 4.3), Copyright (c) 2026 Lucide Icons and Contributors; those Lucide
+derives from the Feather project are under MIT, Copyright (c) 2013-present Cole Bemis. The
+screenshots of the desktop app there show its 3D headset, credited under "The desktop app's 3D
+headset" below.
+
 ### OpenXR-SDK-Source (git submodule)
 
 `third_party/OpenXR-SDK-Source` points to
