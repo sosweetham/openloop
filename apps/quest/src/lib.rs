@@ -1,24 +1,48 @@
-//! OpenLoop's headset client for Meta Quest. See `docs/ARCHITECTURE.md` § Quest client.
-#![cfg(target_os = "android")]
+//! OpenLoop's headset client for Meta Quest. See `docs/ARCHITECTURE.md` § Quest client. Only
+//! `route`, `library`, `menu`, `pointer`, `stats` and `ui` build off Android, so their tests run
+//! on the Mac.
+#![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
+#[cfg(target_os = "android")]
 mod aaudio;
+#[cfg(target_os = "android")]
 mod audio;
+#[cfg(target_os = "android")]
 mod decoder;
+#[cfg(target_os = "android")]
+mod device;
+#[cfg(target_os = "android")]
 mod egl;
+#[cfg(target_os = "android")]
 mod headset;
+mod library;
 mod menu;
+#[cfg(target_os = "android")]
 mod net;
+#[cfg(target_os = "android")]
 mod panel;
+#[cfg(target_os = "android")]
 mod passthrough;
+mod pointer;
+#[cfg(target_os = "android")]
 mod render;
+mod route;
+mod stats;
 mod ui;
+#[cfg(target_os = "android")]
+mod usbnet;
+#[cfg(target_os = "android")]
 mod video;
 
+#[cfg(target_os = "android")]
 use std::error::Error;
+#[cfg(target_os = "android")]
 use std::time::Duration;
 
+#[cfg(target_os = "android")]
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: AndroidApp) {
     android_logger::init_once(
@@ -31,6 +55,7 @@ fn android_main(app: AndroidApp) {
     }
 }
 
+#[cfg(target_os = "android")]
 fn run(app: &AndroidApp) -> Result<(), Box<dyn Error>> {
     let mut headset = headset::Headset::new(app.activity_as_ptr())?;
     let mut destroyed = false;

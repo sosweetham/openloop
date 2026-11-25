@@ -19,8 +19,13 @@ use ndk::media::media_codec::{
 };
 use ndk::native_window::NativeWindow;
 
+use crate::net::now_ns;
+use crate::stats::Counters;
+
 /// Frames queued beyond this are latency nobody wants; drop to the next keyframe instead.
 const MAX_BACKLOG: usize = 8;
+/// When the frames still inside the codec were queued, by frame index modulo this.
+const IN_FLIGHT: usize = 16;
 
 struct Encoded {
     index: u64,
@@ -36,7 +41,7 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    pub fn new(width: u32, height: u32, hevc: bool) -> Result<Self, String> {
+    pub fn new(width: u32, height: u32, hevc: bool, stats: Arc<Counters>) -> Result<Self, String> {
         let reader = ImageReader::new_with_usage(
             width as i32,
             height as i32,
@@ -58,7 +63,7 @@ impl Decoder {
             .spawn(move || match open(&window, width, height, hevc) {
                 Ok(codec) => {
                     let _ = ready_tx.send(Ok(()));
-                    run(&codec, &rx, &flag);
+                    run(&codec, &rx, &flag, &stats);
                 }
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
@@ -114,9 +119,10 @@ fn open(window: &NativeWindow, width: u32, height: u32, hevc: bool) -> Result<Me
     Ok(codec)
 }
 
-fn run(codec: &MediaCodec, rx: &Receiver<Encoded>, needs_keyframe: &AtomicBool) {
+fn run(codec: &MediaCodec, rx: &Receiver<Encoded>, needs_keyframe: &AtomicBool, stats: &Counters) {
     let mut pending: VecDeque<Encoded> = VecDeque::new();
     let mut waiting_for_key = true;
+    let mut queued_at = [(u64::MAX, 0i64); IN_FLIGHT];
     loop {
         match rx.recv_timeout(Duration::from_millis(2)) {
             Ok(frame) => pending.push_back(frame),
@@ -124,11 +130,15 @@ fn run(codec: &MediaCodec, rx: &Receiver<Encoded>, needs_keyframe: &AtomicBool) 
             Err(RecvTimeoutError::Disconnected) => return,
         }
         pending.extend(rx.try_iter());
+        stats
+            .decode_queue_max
+            .fetch_max(pending.len() as u64, Ordering::Relaxed);
         if pending.len() > MAX_BACKLOG {
             log::warn!(
                 "decoder backlog of {}; skipping to the next keyframe",
                 pending.len()
             );
+            Counters::add(&stats.frames_skipped, pending.len() as u64);
             pending.clear();
             waiting_for_key = true;
             needs_keyframe.store(true, Ordering::Release);
@@ -136,6 +146,7 @@ fn run(codec: &MediaCodec, rx: &Receiver<Encoded>, needs_keyframe: &AtomicBool) 
         if waiting_for_key {
             while pending.front().is_some_and(|f| !f.keyframe) {
                 pending.pop_front();
+                Counters::add(&stats.frames_skipped, 1);
             }
             waiting_for_key = pending.is_empty();
         }
@@ -152,8 +163,11 @@ fn run(codec: &MediaCodec, rx: &Receiver<Encoded>, needs_keyframe: &AtomicBool) 
                             len,
                         )
                     };
-                    if let Err(e) = codec.queue_input_buffer(buffer, 0, len, frame.index, 0) {
-                        log::warn!("queue input: {e:?}");
+                    match codec.queue_input_buffer(buffer, 0, len, frame.index, 0) {
+                        Ok(()) => {
+                            queued_at[frame.index as usize % IN_FLIGHT] = (frame.index, now_ns());
+                        }
+                        Err(e) => log::warn!("queue input: {e:?}"),
                     }
                     pending.pop_front();
                 }
@@ -167,6 +181,13 @@ fn run(codec: &MediaCodec, rx: &Receiver<Encoded>, needs_keyframe: &AtomicBool) 
         loop {
             match codec.dequeue_output_buffer(Duration::ZERO) {
                 Ok(DequeuedOutputBufferInfoResult::Buffer(buffer)) => {
+                    // The frame index went in as the presentation time.
+                    let index = buffer.info().presentation_time_us() as u64;
+                    let (queued, at) = queued_at[index as usize % IN_FLIGHT];
+                    if queued == index {
+                        stats.decode.record(now_ns() - at);
+                    }
+                    Counters::add(&stats.frames_decoded, 1);
                     let _ = codec.release_output_buffer(buffer, true);
                 }
                 Ok(DequeuedOutputBufferInfoResult::TryAgainLater) | Err(_) => break,

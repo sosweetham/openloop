@@ -9,21 +9,24 @@ publish.workspace = true
 name = "openloop_quest"
 crate-type = ["cdylib"]
 
+[dependencies]
+fontdue = "0.9"
+glam = "0.34"
+log = "0.4"
+openloop-protocol = { path = "../../packages/rust/protocol" }
+
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
-fontdue = "0.9"
-glam = "0.34"
 glow = "0.18"
+jni = "0.22"
 khronos-egl = { version = "6", features = ["dynamic"] }
 libc = "0.2"
-log = "0.4"
 ndk = { version = "0.9", features = ["media", "api-level-29"] }
 ndk-context = "0.1"
 ndk-sys = { version = "0.6", features = ["audio"] }
 openxr = { version = "0.22", features = ["loaded"] }
 openloop-playout = { path = "../../packages/rust/playout" }
-openloop-protocol = { path = "../../packages/rust/protocol" }
 
 [lints]
 workspace = true

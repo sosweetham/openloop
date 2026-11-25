@@ -42,6 +42,8 @@ impl Granted {
 
 pub struct Audio {
     granted: Arc<Granted>,
+    /// The output's underruns since start, across reopens.
+    underruns: Arc<AtomicU64>,
     quit: Arc<AtomicBool>,
     owner: Option<JoinHandle<()>>,
 }
@@ -50,13 +52,14 @@ impl Audio {
     /// Returns once the first open has finished, so the device profile can carry its result.
     pub fn start(playout: Playout) -> Self {
         let granted = Arc::new(Granted::default());
+        let underruns = Arc::new(AtomicU64::new(0));
         let quit = Arc::new(AtomicBool::new(false));
         let (opened, first) = mpsc::sync_channel(1);
-        let (shared, stop) = (granted.clone(), quit.clone());
+        let (shared, counted, stop) = (granted.clone(), underruns.clone(), quit.clone());
         // The stream is not Send, so it is opened and dropped on its owner's thread.
         let owner = thread::Builder::new()
             .name("openloop-audio".into())
-            .spawn(move || Owner::new(playout, shared).run(&stop, &opened))
+            .spawn(move || Owner::new(playout, shared, counted).run(&stop, &opened))
             .map_err(|e| log::error!("audio thread: {e}"))
             .ok();
         if owner.is_some() && first.recv_timeout(FIRST_OPEN).is_err() {
@@ -64,6 +67,7 @@ impl Audio {
         }
         Self {
             granted,
+            underruns,
             quit,
             owner,
         }
@@ -71,6 +75,10 @@ impl Audio {
 
     pub fn granted(&self) -> Arc<Granted> {
         self.granted.clone()
+    }
+
+    pub fn underruns(&self) -> Arc<AtomicU64> {
+        self.underruns.clone()
     }
 }
 
@@ -155,9 +163,16 @@ impl Output {
     }
 }
 
+fn xruns(output: &Output) -> u64 {
+    u64::try_from(output.stream.xrun_count()).unwrap_or(0)
+}
+
 struct Owner {
     playout: Playout,
     granted: Arc<Granted>,
+    underruns: Arc<AtomicU64>,
+    /// Underruns of the outputs closed before the current one.
+    earlier_underruns: u64,
     output: Option<Output>,
     retry_at: Instant,
     logged: Snapshot,
@@ -165,11 +180,13 @@ struct Owner {
 }
 
 impl Owner {
-    fn new(playout: Playout, granted: Arc<Granted>) -> Self {
+    fn new(playout: Playout, granted: Arc<Granted>, underruns: Arc<AtomicU64>) -> Self {
         let now = Instant::now();
         Self {
             playout,
             granted,
+            underruns,
+            earlier_underruns: 0,
             output: None,
             retry_at: now,
             logged: Snapshot::default(),
@@ -194,9 +211,14 @@ impl Owner {
         if error != 0 {
             log::warn!("audio output: {}; reopening it", Error(error));
             // Closing joins the stream's callbacks, so the next stream renders alone.
-            self.output = None;
+            if let Some(output) = self.output.take() {
+                self.earlier_underruns += xruns(&output);
+            }
             self.retry_at = now;
         }
+        let current = self.output.as_ref().map_or(0, xruns);
+        self.underruns
+            .store(self.earlier_underruns + current, Ordering::Relaxed);
         match &mut self.output {
             Some(output) => output.tune(),
             None if now >= self.retry_at => self.open(now),

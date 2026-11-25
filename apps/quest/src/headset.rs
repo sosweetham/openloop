@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::error::Error;
+use std::sync::Arc;
 use std::time::Instant;
 
 use glow::HasContext;
@@ -19,7 +20,11 @@ use crate::menu::{self, Command, Menu, Shape, Status};
 use crate::net::{Event, Net};
 use crate::panel::Panel;
 use crate::passthrough::{self, Passthrough};
+use crate::pointer;
 use crate::render::Renderer;
+use crate::route::Foreground;
+use crate::stats::{AudioTotals, Counters};
+use crate::ui::Canvas;
 use crate::video::VideoTexture;
 
 const VIEW_TYPE: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STEREO;
@@ -142,6 +147,9 @@ pub struct Headset {
     /// The room from the headset cameras, shown instead of the stream while it exists.
     passthrough: Option<Passthrough>,
     panel: Panel,
+    /// The pointer's beam, painted once into its own layer's swapchain.
+    beam: Panel,
+    beam_drawn: bool,
     status: Status,
     view_space: xr::Space,
     /// The tracking space every pose on the wire is in: floor at y = 0.
@@ -153,12 +161,17 @@ pub struct Headset {
     events: xr::EventDataBuffer,
     running: bool,
     net: Net,
+    foreground: Arc<Foreground>,
     _audio: Audio,
     decoder: Option<Decoder>,
-    /// Render views of frames sent but not yet shown, by frame index.
-    pending: HashMap<u64, [View; 2]>,
+    /// Render views and display time (client clock) of frames sent but not yet shown, by frame
+    /// index.
+    pending: HashMap<u64, ([View; 2], i64)>,
     /// Render views of the frame in the video texture.
     shown: Option<[View; 2]>,
+    stats: Arc<Counters>,
+    /// The previous display frame's predicted display time, client clock.
+    last_display_ns: Option<i64>,
     // Declared last so it is dropped after the session that uses it.
     _egl: Egl,
 }
@@ -330,6 +343,11 @@ impl Headset {
         let video = VideoTexture::new(&egl, &gl)?;
         let renderer = Renderer::new(gl)?;
         let panel = Panel::new(&session, &renderer.gl, format, menu::PIXELS)?;
+        let beam = Panel::new(&session, &renderer.gl, format, pointer::BEAM_TEXELS)?;
+        let (beam_width, beam_height) = pointer::BEAM_TEXELS;
+        let mut picture = Canvas::with_font(beam_width, beam_height, 1.0, None);
+        pointer::paint_beam(&mut picture.pixels, pointer::BEAM_TEXELS);
+        beam.upload(&renderer.gl, &picture);
         let shape = if instance.exts().khr_composition_layer_cylinder.is_some() {
             Shape::Curved
         } else {
@@ -337,7 +355,22 @@ impl Headset {
         };
         log::info!("menu panel: {shape:?}");
         let (packets, playout) = openloop_playout::new(openloop_playout::Config::default());
+        let playing = playout.clone();
         let audio = Audio::start(playout);
+        let underruns = audio.underruns();
+        let audio_totals = Box::new(move || {
+            let s = playing.stats().snapshot();
+            AudioTotals {
+                packets: s.packets,
+                late: s.late,
+                lost: s.lost,
+                dropouts: s.dropouts,
+                underruns: underruns.load(std::sync::atomic::Ordering::Relaxed),
+                buffered_ns: s.buffered_ns,
+            }
+        });
+        let stats = Arc::new(Counters::default());
+        let foreground = Arc::new(Foreground::default());
         let (audio_sample_rate, audio_channels) = audio.granted().get();
         let profile = DeviceProfile {
             name: system_name,
@@ -362,11 +395,14 @@ impl Headset {
             menu: Menu::new(shape),
             menu_open: false,
             panel,
+            beam,
+            beam_drawn: false,
             status: Status {
                 connected: false,
                 video: None,
                 passthrough: false,
                 sharpening: filters.offered.then_some(filters.sharpen),
+                route: None,
             },
             passthrough: None,
             view_space,
@@ -377,11 +413,21 @@ impl Headset {
             instance,
             events: xr::EventDataBuffer::new(),
             running: false,
-            net: Net::start(profile, packets, audio.granted()),
+            net: Net::start(
+                profile,
+                packets,
+                audio.granted(),
+                foreground.clone(),
+                stats.clone(),
+                audio_totals,
+            ),
+            foreground,
             _audio: audio,
             decoder: None,
             pending: HashMap::new(),
             shown: None,
+            stats,
+            last_display_ns: None,
             _egl: egl,
         })
     }
@@ -396,8 +442,11 @@ impl Headset {
             match event {
                 xr::Event::SessionStateChanged(e) => {
                     log::info!("session state {:?}", e.state());
+                    self.foreground
+                        .focus(e.state() == xr::SessionState::FOCUSED);
                     match e.state() {
                         xr::SessionState::READY => {
+                            self.foreground.ready();
                             self.session.begin(VIEW_TYPE)?;
                             self.running = true;
                         }
@@ -430,13 +479,15 @@ impl Headset {
     fn pump_network(&mut self) {
         while let Ok(event) = self.net.events.try_recv() {
             match event {
-                Event::Connected => {
-                    log::info!("streaming link up");
+                Event::Connected(route) => {
+                    log::info!("streaming link up over {route}");
                     self.status.connected = true;
+                    self.status.route = Some(route);
                 }
                 Event::Disconnected => {
                     log::info!("streaming link down");
                     self.status.connected = false;
+                    self.status.route = None;
                     self.end_video();
                 }
                 Event::Message(Message::StreamEnded) => {
@@ -455,19 +506,26 @@ impl Headset {
                     log::info!("video {}x{}", hello.video_width, hello.video_height);
                     self.status.video = Some((hello.video_width, hello.video_height));
                     self.pending.clear();
-                    self.decoder = Decoder::new(hello.video_width, hello.video_height, true)
-                        .map_err(|e| log::error!("decoder: {e}"))
-                        .ok();
+                    self.decoder = Decoder::new(
+                        hello.video_width,
+                        hello.video_height,
+                        true,
+                        self.stats.clone(),
+                    )
+                    .map_err(|e| log::error!("decoder: {e}"))
+                    .ok();
                     self.resize_eyes((hello.video_width / 2, hello.video_height));
                 }
                 Event::Message(Message::VideoFrame(frame)) => {
                     if let Some(decoder) = &self.decoder {
-                        self.pending.insert(frame.frame_index, frame.views);
+                        self.pending
+                            .insert(frame.frame_index, (frame.views, frame.display_time_ns));
                         self.pending.retain(|&i, _| i + 240 > frame.frame_index);
                         decoder.submit(frame.frame_index, frame.keyframe, frame.data);
                     }
                 }
                 Event::Message(Message::Haptics(h)) => self.input.haptics(&self.session, &h),
+                Event::Library(library) => self.menu.set_library(library),
                 Event::Message(_) => {}
             }
         }
@@ -511,19 +569,21 @@ impl Headset {
         self.shown = None;
     }
 
-    fn latest_video(&mut self) {
-        let Some((image, index)) = self.decoder.as_ref().and_then(Decoder::latest) else {
-            return;
-        };
-        let Some(views) = self.pending.remove(&index) else {
-            return;
-        };
+    /// Binds the newest decoded picture, if there is a new one; the display time it was
+    /// rendered for.
+    fn latest_video(&mut self) -> Option<i64> {
+        let (image, index) = self.decoder.as_ref().and_then(Decoder::latest)?;
+        let (views, display_ns) = self.pending.remove(&index)?;
         match self.video.bind(&self.renderer.gl, image) {
             Ok(picture) => {
                 self.picture = picture;
                 self.shown = Some(views);
+                Some(display_ns)
             }
-            Err(e) => log::warn!("video frame: {e}"),
+            Err(e) => {
+                log::warn!("video frame: {e}");
+                None
+            }
         }
     }
 
@@ -532,6 +592,12 @@ impl Headset {
         let state = self.frame_waiter.wait()?;
         self.frame_stream.begin()?;
         let time = state.predicted_display_time;
+        let display_ns = self.to_monotonic(time);
+        self.stats.display_frame(
+            display_ns,
+            state.predicted_display_period.as_nanos(),
+            self.last_display_ns.replace(display_ns),
+        );
         self.send_tracking(time)?;
         if !state.should_render {
             self.frame_stream
@@ -539,7 +605,9 @@ impl Headset {
             return Ok(());
         }
 
-        self.latest_video();
+        if let Some(meant_ns) = self.latest_video() {
+            self.stats.displayed(display_ns, meant_ns);
+        }
         let views: [View; 2] = match self.shown {
             Some(views) => views,
             None => {
@@ -598,7 +666,7 @@ impl Headset {
         // SAFETY: the builder's own fields, and `video_filter`, which outlives `end` below.
         let video = unsafe { xr::CompositionLayerProjection::from_raw(video) };
         let room = self.passthrough.as_ref().map(Passthrough::layer);
-        let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::OpenGlEs>> = Vec::with_capacity(2);
+        let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::OpenGlEs>> = Vec::with_capacity(3);
         match &room {
             Some(room) => layers.push(passthrough::as_base(room)),
             None => layers.push(&*video),
@@ -613,7 +681,14 @@ impl Headset {
         if self.menu.redraw(self.status) {
             self.panel.upload(&self.renderer.gl, &self.menu.canvas);
         }
-        self.panel.draw(&self.renderer.gl)?;
+        self.panel.draw(&self.renderer.gl, self.menu.cursor())?;
+        let beam = self.menu.beam();
+        if beam.is_some() && !self.beam_drawn {
+            // The compositor shows the most recently released image (xrEndFrame), so the
+            // beam's picture is drawn once and the layer reuses it.
+            self.beam.draw(&self.renderer.gl, None)?;
+            self.beam_drawn = true;
+        }
         let pose = posef(&panel_pose);
         let menu_filter = self.filters.menu();
         let cylinder;
@@ -645,6 +720,17 @@ impl Headset {
                 quad = unsafe { xr::CompositionLayerQuad::from_raw(raw) };
                 layers.push(&*quad);
             }
+        }
+        // After the menu, so the beam is drawn over the panel it points at.
+        let beam_layer = beam.map(|b| {
+            self.beam.quad(
+                &self.space,
+                posef(&b.pose),
+                (pointer::BEAM_WIDTH_M, b.length),
+            )
+        });
+        if let Some(layer) = &beam_layer {
+            layers.push(layer);
         }
         let ended = self
             .frame_stream
@@ -699,9 +785,15 @@ impl Headset {
             return Ok(());
         }
         let mut controllers = self.input.sample(&self.session, &self.space, time)?;
-        let outcome = self
-            .menu
-            .input(&mut controllers, &pose(head.pose), Instant::now());
+        let outcome = self.menu.input(
+            &mut controllers,
+            &pose(head.pose),
+            &self.status,
+            Instant::now(),
+        );
+        if let Some(request) = outcome.request {
+            self.net.request(request);
+        }
         // The app pauses and hides its controllers while the menu holds input focus.
         let open = self.menu.panel().is_some();
         if open != self.menu_open {
