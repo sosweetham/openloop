@@ -1,5 +1,5 @@
 //! The [`Hal`] over Core Audio: a private, PID-scoped, stereo-mixdown process tap that mutes
-//! the app on the Mac only while it is read, a private tap-only aggregate device carrying it,
+//! the app on the Mac only while it is read (or never, to play it on the Mac too), a private tap-only aggregate device carrying it,
 //! and a C-function IOProc reading that (AudioHardwareTapping.h, CATapDescription.h,
 //! AudioHardware.h). Every method blocks on coreaudiod and runs only on the control thread.
 
@@ -72,15 +72,21 @@ struct Registered {
 
 pub(crate) struct CoreAudio {
     notify: Sender<Command>,
+    mute: CATapMuteBehavior,
     listeners: Vec<Option<Registered>>,
     aggregates: u64,
 }
 
 impl CoreAudio {
     /// Listener blocks forward each notification to the control thread through `notify`.
-    pub fn new(notify: Sender<Command>) -> CoreAudio {
+    pub fn new(notify: Sender<Command>, play_on_mac: bool) -> CoreAudio {
         CoreAudio {
             notify,
+            mute: if play_on_mac {
+                CATapMuteBehavior::Unmuted
+            } else {
+                CATapMuteBehavior::MutedWhenTapped
+            },
             listeners: Vec::new(),
             aggregates: 0,
         }
@@ -129,7 +135,7 @@ impl Hal for CoreAudio {
             description.setName(&NSString::from_str("OpenLoop"));
             description.setUUID(&NSUUID::UUID());
             description.setPrivate(true);
-            description.setMuteBehavior(CATapMuteBehavior::MutedWhenTapped);
+            description.setMuteBehavior(self.mute);
             description.setMono(false);
             description.setExclusive(false);
             description.setMixdown(true);

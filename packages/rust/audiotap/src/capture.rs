@@ -38,6 +38,9 @@ pub struct Config {
     pub stall_threshold: Duration,
     /// A file that records a block across restarts; while it exists capture is refused.
     pub block_marker: Option<PathBuf>,
+    /// The tapped app stays audible on the Mac (`CATapUnmuted`) instead of going silent there
+    /// while it is read (`CATapMutedWhenTapped`).
+    pub play_on_mac: bool,
 }
 
 impl Default for Config {
@@ -49,6 +52,7 @@ impl Default for Config {
             first_callback_timeout: Duration::from_secs(5),
             stall_threshold: Duration::from_secs(20),
             block_marker: None,
+            play_on_mac: false,
         }
     }
 }
@@ -168,6 +172,7 @@ fn spawn_tap(
             "a tap control thread is already running in this process",
         ));
     }
+    let play_on_mac = config.play_on_mac;
     let settings = Settings {
         first_callback_timeout: config.first_callback_timeout,
         stall_threshold: config.stall_threshold,
@@ -185,7 +190,7 @@ fn spawn_tap(
             }
             let _release = Release;
             Controller::new(
-                CoreAudio::new(notify),
+                CoreAudio::new(notify, play_on_mac),
                 ring,
                 events,
                 &latch::PROCESS,
