@@ -70,6 +70,13 @@ impl Agent {
         let plist = dir.file(&format!("{label}.plist"));
         let reports = dir.file("sessions");
         let audio_state = dir.file("audio-state");
+        // Its own control socket, settings, app library and telemetry cache, so the user's never
+        // reach it.
+        let control = dir.file("control.sock");
+        let settings = dir.file("settings.json");
+        let apps = dir.file("apps.json");
+        let app_logs = dir.file("app-logs");
+        let telemetry = dir.file("telemetry");
         let string = |text: &str| format!("<string>{}</string>", xml_escape(text));
         // A synthetic tone stands in for the apps' sound: tests never touch Core Audio, whose
         // tap operations can wedge audio for the whole Mac while a permission prompt is pending.
@@ -86,6 +93,8 @@ impl Agent {
             "synthetic",
             "--audio-state",
             &audio_state.to_string_lossy(),
+            "--app-logs",
+            &app_logs.to_string_lossy(),
         ]
         .map(string)
         .join("");
@@ -103,6 +112,12 @@ impl Agent {
   <key>ProcessType</key><string>Interactive</string>
   <key>ThrottleInterval</key><integer>1</integer>
   <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>EnvironmentVariables</key><dict>
+    <key>OPENLOOP_CONTROL_SOCKET</key>{control}
+    <key>OPENLOOP_SETTINGS</key>{settings}
+    <key>OPENLOOP_APPS</key>{apps}
+    <key>OPENLOOP_TELEMETRY</key>{telemetry}
+  </dict>
   <key>StandardOutPath</key>{log}
   <key>StandardErrorPath</key>{log}
 </dict>
@@ -111,6 +126,10 @@ impl Agent {
                 label = string(&label),
                 service = xml_escape(&label),
                 log = string(&log.to_string_lossy()),
+                control = string(&control.to_string_lossy()),
+                settings = string(&settings.to_string_lossy()),
+                apps = string(&apps.to_string_lossy()),
+                telemetry = string(&telemetry.to_string_lossy()),
             ),
         )
         .map_err(|e| format!("writing {}: {e}", plist.display()))?;

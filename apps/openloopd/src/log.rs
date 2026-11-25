@@ -48,3 +48,10 @@ pub fn file_stamp() -> String {
     let digits: String = time.chars().filter(char::is_ascii_digit).collect();
     format!("{}-{}", &digits[..8], &digits[8..14])
 }
+
+/// Milliseconds since 1970, for the control API.
+pub fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}

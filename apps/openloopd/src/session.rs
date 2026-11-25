@@ -4,19 +4,20 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use openloop_ipc::records::{ClockMapping, FrameTiming, Message, SessionState};
 use openloop_ipc::{AccessUnits, PopError, Publisher, SessionRegion, now_ns};
 use openloop_protocol::Haptics;
-use openloop_stream::{Change, HeadsetState, PIPELINE_LATENCY_NS, shared};
+use openloop_stream::{Change, DisplayLatency, HeadsetState, PIPELINE_LATENCY_NS, shared};
 
 use crate::audio::Tally;
 use crate::log;
 use crate::report::SessionReport;
 use crate::stage::{Forwarded, Stage};
+use crate::telemetry::Unit;
 
 /// How often an idle forwarder looks at its session without being rung.
 const IDLE_WAKE_NS: i64 = 100_000_000;
@@ -40,6 +41,15 @@ pub enum Phase {
 }
 
 impl Phase {
+    pub fn name(self) -> &'static str {
+        match self {
+            Phase::Created => "created",
+            Phase::Running => "running",
+            Phase::Ended => "ended",
+            Phase::Destroyed => "destroyed",
+        }
+    }
+
     fn from_u8(value: u8) -> Phase {
         match value {
             0 => Phase::Created,
@@ -62,6 +72,8 @@ pub struct Session {
     region: SessionRegion,
     records: Mutex<Records>,
     phase: AtomicU8,
+    /// The latency in the timing record now, for the threads that time this session's frames.
+    display_latency_ns: AtomicI64,
 }
 
 /// The single writer's side of every record `openloopd` publishes in the region.
@@ -69,11 +81,14 @@ struct Records {
     headset: Publisher,
     tracking: Publisher,
     clock: Publisher,
-    timing: Publisher,
+    timing_publisher: Publisher,
     state: Publisher,
     current: SessionState,
     published: Option<SessionState>,
     last_headset: Option<openloop_ipc::records::HeadsetInfo>,
+    /// The timing record last published, `None` before a headset.
+    timing: Option<FrameTiming>,
+    latency: DisplayLatency,
 }
 
 impl Session {
@@ -90,11 +105,13 @@ impl Session {
             headset: region.headset.publisher(),
             tracking: region.tracking.publisher(),
             clock: region.clock.publisher(),
-            timing: region.timing.publisher(),
+            timing_publisher: region.timing.publisher(),
             state: region.state.publisher(),
             current: SessionState::default(),
             published: None,
             last_headset: None,
+            timing: None,
+            latency: DisplayLatency::default(),
         };
         region.beat(now_ns());
         Ok(Arc::new(Session {
@@ -107,11 +124,18 @@ impl Session {
             region,
             records: Mutex::new(records),
             phase: AtomicU8::new(Phase::Created as u8),
+            display_latency_ns: AtomicI64::new(PIPELINE_LATENCY_NS),
         }))
     }
 
     pub fn region(&self) -> &SessionRegion {
         &self.region
+    }
+
+    /// How long after its deadline a frame of this session is predicted to be seen, as its
+    /// timing record says.
+    pub fn display_latency_ns(&self) -> i64 {
+        self.display_latency_ns.load(Ordering::Relaxed)
     }
 
     pub fn phase(&self) -> Phase {
@@ -151,6 +175,11 @@ impl Session {
             Change::Tracking => self.publish_tracking(r, state, now),
             Change::Clock => self.publish_clock(r, state, now),
             Change::Linked | Change::Unlinked | Change::Profile => {
+                if matches!(change, Change::Linked) {
+                    // Another link may take another route, with a latency of its own.
+                    r.latency = DisplayLatency::default();
+                    self.publish_timing(r);
+                }
                 self.publish_headset(r, state);
                 self.publish_tracking(r, state, now);
             }
@@ -159,7 +188,21 @@ impl Session {
                 r.current.last_recenter_mac_ns = now;
             }
             Change::KeyframeRequest if foreground => r.current.keyframe_requests += 1,
-            Change::KeyframeRequest | Change::Focus | Change::Refused { .. } => {}
+            // Only the session in front has its frames shown, so only its lateness is reported.
+            Change::ClientStats if foreground => {
+                if let Some((stats, _)) = &state.client_stats
+                    && r.latency
+                        .observe(stats.frames_displayed, stats.lateness_ms_mean)
+                {
+                    self.publish_timing(r);
+                }
+            }
+            Change::KeyframeRequest
+            | Change::ClientStats
+            | Change::Focus
+            | Change::Refused { .. }
+            | Change::Launch { .. }
+            | Change::Stop { .. } => {}
         }
         r.current.flags = flags(state);
         self.publish_state(r);
@@ -181,15 +224,26 @@ impl Session {
             self.region.headset.publish(&mut r.headset, &info);
             r.last_headset = Some(info);
             r.current.headset_generation += 1;
-            // No schedule until frames are paced to the headset (R2 S4): only its period, and
-            // the latency the app's sound is delayed by too.
-            let timing = FrameTiming {
+            // No schedule until frames are paced to the headset (R2 S4): only its period and
+            // the latency `xrWaitFrame` predicts display by.
+            r.timing = Some(FrameTiming {
                 period_ns: (1e9 / f64::from(profile.refresh_rate.max(1.0))) as i64,
-                latency_ns: PIPELINE_LATENCY_NS,
                 ..FrameTiming::default()
-            };
-            self.region.timing.publish(&mut r.timing, &timing);
+            });
+            self.publish_timing(r);
         }
+    }
+
+    /// Republishes the timing record with the latency learnt so far; nothing before a headset.
+    fn publish_timing(&self, r: &mut Records) {
+        let Some(timing) = r.timing.as_mut() else {
+            return;
+        };
+        timing.latency_ns = r.latency.latency_ns();
+        let timing = *timing;
+        self.region.timing.publish(&mut r.timing_publisher, &timing);
+        self.display_latency_ns
+            .store(timing.latency_ns, Ordering::Relaxed);
     }
 
     fn publish_tracking(&self, r: &mut Records, state: &HeadsetState, now: i64) {
@@ -261,6 +315,7 @@ fn forward(session: &Session, stage: &Stage, reports: PathBuf) {
     };
     let mut report = SessionReport::new(session);
     let mut corrupt = false;
+    let mut last_encoded: Option<i64> = None;
     loop {
         let seen = region.openloopd_bell.rings();
         let phase = session.phase();
@@ -290,15 +345,31 @@ fn forward(session: &Session, stage: &Stage, reports: PathBuf) {
             match region.access_units.pop_into(&mut units, &mut buffer) {
                 Ok(Some(unit)) => {
                     let data = &buffer[..unit.len as usize];
+                    let forwarded_ns = now_ns();
                     let outcome = if phase == Phase::Running {
                         stage.forward(session, &unit, data, &mut video)
                     } else {
                         Forwarded::NotRunning
                     };
+                    let done_ns = now_ns();
                     if matches!(outcome, Forwarded::AwaitingKeyframe | Forwarded::Stale) {
                         ask_for_keyframe(session, &mut video, &mut report);
                     }
-                    report.access_unit(&unit, outcome);
+                    let latency_ns = session.display_latency_ns();
+                    let gap = report.access_unit(&unit, outcome, latency_ns);
+                    stage.counters().video.unit(&Unit {
+                        outcome,
+                        keyframe: unit.keyframe(),
+                        bytes: unit.len,
+                        display_mac_ns: unit.display_mac_ns,
+                        encoded_mac_ns: unit.encoded_mac_ns,
+                        start_mac_ns: unit.display_mac_ns.saturating_sub(latency_ns),
+                        forwarded_ns,
+                        done_ns,
+                        gap,
+                        interval_ns: last_encoded.map(|last| unit.encoded_mac_ns - last),
+                    });
+                    last_encoded = Some(unit.encoded_mac_ns);
                 }
                 Ok(None) => break,
                 Err(PopError::Corrupt | PopError::BufferTooSmall { .. }) => {
@@ -361,5 +432,57 @@ fn haptic(session: &Session, stage: &Stage, message: Message, report: &mut Sessi
     };
     if stage.haptic(session, &haptics) {
         report.haptic();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use openloop_protocol::{ClientStats, DeviceProfile};
+
+    use super::*;
+
+    fn latency_published(session: &Session) -> i64 {
+        session.region().timing.latest().unwrap().value.latency_ns
+    }
+
+    #[test]
+    fn the_session_in_front_learns_its_display_latency_from_the_headset() {
+        let owner = Owner {
+            pid: 4243,
+            pid_version: 1,
+        };
+        let session = Session::new(8, owner, "test".into(), String::new(), None, 1).unwrap();
+        let mut state = HeadsetState::default();
+        state.profile = Some(DeviceProfile {
+            refresh_rate: 90.0,
+            ..DeviceProfile::default()
+        });
+        session.reflect(&state, Change::Profile, true);
+        assert_eq!(latency_published(&session), PIPELINE_LATENCY_NS);
+
+        let late = ClientStats {
+            frames_displayed: 90,
+            lateness_ms_mean: 24.0,
+            ..ClientStats::default()
+        };
+        state.client_stats = Some((late, 0));
+        session.reflect(&state, Change::ClientStats, false);
+        assert_eq!(
+            latency_published(&session),
+            PIPELINE_LATENCY_NS,
+            "a session behind"
+        );
+
+        session.reflect(&state, Change::ClientStats, true);
+        assert_eq!(latency_published(&session), 52_000_000);
+        assert_eq!(session.display_latency_ns(), 52_000_000);
+
+        session.reflect(&state, Change::Linked, true);
+        assert_eq!(
+            latency_published(&session),
+            PIPELINE_LATENCY_NS,
+            "a new link"
+        );
+        assert_eq!(session.display_latency_ns(), PIPELINE_LATENCY_NS);
     }
 }

@@ -33,6 +33,8 @@ const POLL: Duration = Duration::from_millis(10);
 const IDLE: Duration = Duration::from_millis(500);
 /// Capture events kept in a session's report.
 const NOTES: usize = 32;
+/// Notes the control API shows.
+const RECENT_NOTES: usize = 16;
 /// Sessions remembered for the capture events that arrive after the next capture starts.
 const CAPTURED: usize = 4;
 const FIRST_CALLBACK: Duration = Duration::from_secs(15);
@@ -91,6 +93,36 @@ impl Permission {
             blocked: dir.join("audio-blocked"),
         }
     }
+
+    /// The reason a capture recorded a block, while it stands.
+    pub fn blocked_reason(&self) -> Option<String> {
+        std::fs::read_to_string(&self.blocked)
+            .ok()
+            .map(|reason| reason.trim().to_owned())
+    }
+
+    pub fn granted(&self) -> bool {
+        self.granted.exists()
+    }
+}
+
+/// What the audio path said last, newest last, for the control API.
+#[derive(Default)]
+pub struct Notes(Mutex<VecDeque<String>>);
+
+impl Notes {
+    fn push(&self, text: &str) {
+        let mut notes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if notes.len() == RECENT_NOTES {
+            notes.pop_front();
+        }
+        notes.push_back(format!("{} {text}", local_time()));
+    }
+
+    pub fn list(&self) -> Vec<String> {
+        let notes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        notes.iter().cloned().collect()
+    }
 }
 
 /// One session's sound, for its report.
@@ -140,21 +172,38 @@ enum Command {
 /// The handle the NSXPC service drives; the capture and the sending run on their own threads.
 pub struct Audio {
     commands: mpsc::Sender<Command>,
+    notes: Arc<Notes>,
 }
 
 impl Audio {
-    pub fn start(source: Source, stage: Arc<Stage>, permission: Permission) -> Audio {
+    /// `play_on_mac`: a tapped app stays audible on the Mac too.
+    pub fn start(
+        source: Source,
+        play_on_mac: bool,
+        stage: Arc<Stage>,
+        permission: Permission,
+    ) -> Audio {
         let (commands, receiver) = mpsc::channel();
-        match source {
-            Source::Off => log!("audio: off; apps play on the Mac"),
-            Source::Synthetic => log!(
-                "audio: a synthetic {} Hz tone stands in for every app",
+        let notes = Arc::new(Notes::default());
+        let said = match source {
+            Source::Off => Some("off; apps play on the Mac".to_owned()),
+            Source::Synthetic => Some(format!(
+                "a synthetic {} Hz tone stands in for every app",
                 Tone::default().frequency_hz
-            ),
-            Source::Tap => {}
+            )),
+            Source::Tap if play_on_mac => {
+                Some("the app in front plays on the Mac as well as in the headset".to_owned())
+            }
+            Source::Tap => None,
+        };
+        if let Some(text) = said {
+            log!("audio: {text}");
+            notes.push(&text);
         }
         let mut sender = Sender {
             source,
+            play_on_mac,
+            notes: notes.clone(),
             stage,
             permission,
             commands: receiver,
@@ -171,7 +220,11 @@ impl Audio {
         if let Err(e) = spawned {
             log!("audio: cannot start its thread: {e}");
         }
-        Audio { commands }
+        Audio { commands, notes }
+    }
+
+    pub fn notes(&self) -> Arc<Notes> {
+        self.notes.clone()
     }
 
     /// Captures `session`'s app from now on, in place of any other.
@@ -207,6 +260,8 @@ struct Wire {
 
 struct Sender {
     source: Source,
+    play_on_mac: bool,
+    notes: Arc<Notes>,
     stage: Arc<Stage>,
     permission: Permission,
     commands: Receiver<Command>,
@@ -325,6 +380,7 @@ impl Sender {
                 // silent start blocks capture until a person acts. Waiting longer issues no
                 // further HAL call, so it costs no safety.
                 first_callback_timeout: FIRST_CALLBACK,
+                play_on_mac: self.play_on_mac,
                 ..Config::default()
             };
             match AudioCapture::spawn(source, config) {
@@ -335,7 +391,9 @@ impl Sender {
                     })
                 }
                 Err(e) => {
-                    log!("audio: no capture in this process ({e}); apps play on the Mac");
+                    let text = format!("no capture in this process ({e}); apps play on the Mac");
+                    log!("audio: {text}");
+                    self.notes.push(&text);
                     self.unavailable = true;
                 }
             }
@@ -346,6 +404,7 @@ impl Sender {
     fn say(&self, session: &Session, text: &str) {
         log!("audio, session {} ({}): {text}", session.id, session.app);
         session.audio.note(text);
+        self.notes.push(&format!("{}: {text}", session.app));
     }
 
     /// Handles what the capture reported and sends what it captured.
@@ -354,11 +413,18 @@ impl Sender {
             return;
         };
         while let Some(event) = engine.capture.try_event() {
+            if let Event::Overrun { dropped_frames } = event {
+                self.stage
+                    .counters()
+                    .audio
+                    .overrun_frames
+                    .fetch_add(dropped_frames, Ordering::Relaxed);
+            }
             let session = match pid_of(&event) {
                 Some(pid) => self.captured.iter().find(|s| s.audio_pid == Some(pid)),
                 None => self.captured.front(),
             };
-            describe(&event, session.map(|s| &**s));
+            describe(&event, session.map(|s| &**s), &self.notes);
         }
         while let Some(item) = engine.packetizer.poll() {
             match item {
@@ -396,6 +462,11 @@ impl Outgoing {
         let source_rate = source.sample_rate;
         let Some((rate, channels)) = stage.audio_output() else {
             session.audio.played(Played::NoHeadset, 0);
+            stage
+                .counters()
+                .audio
+                .dropped
+                .fetch_add(1, Ordering::Relaxed);
             return;
         };
         if self
@@ -473,6 +544,12 @@ fn deliver(
     *sequence = sequence.wrapping_add(1);
     let frames = packet.samples.len() / usize::from(format.channels.max(1));
     session.audio.played(played, frames);
+    let audio = &stage.counters().audio;
+    match played {
+        Played::Sent => audio.packets.fetch_add(1, Ordering::Relaxed),
+        Played::NoHeadset => audio.dropped.fetch_add(1, Ordering::Relaxed),
+        Played::Background => 0,
+    };
 }
 
 fn pid_of(event: &Event) -> Option<i32> {
@@ -491,7 +568,7 @@ fn pid_of(event: &Event) -> Option<i32> {
 }
 
 /// Logs a capture event and notes it in the report of the session it concerns.
-fn describe(event: &Event, session: Option<&Session>) {
+fn describe(event: &Event, session: Option<&Session>, notes: &Notes) {
     let text = match event {
         Event::WaitingForProcess { pid } => {
             format!("pid {pid} has not used audio yet; capture starts when it does")
@@ -547,8 +624,12 @@ fn describe(event: &Event, session: Option<&Session>) {
         Some(session) => {
             log!("audio, session {} ({}): {text}", session.id, session.app);
             session.audio.note(&text);
+            notes.push(&format!("{}: {text}", session.app));
         }
-        None => log!("audio: {text}"),
+        None => {
+            log!("audio: {text}");
+            notes.push(&text);
+        }
     }
 }
 
@@ -588,7 +669,12 @@ mod tests {
         };
         let session = Session::new(7, owner, "test".into(), String::new(), Some(4242), 1).unwrap();
         let state = std::env::temp_dir().join(format!("openloopd-audio-{}", std::process::id()));
-        let audio = Audio::start(Source::Synthetic, stage.clone(), Permission::in_dir(state));
+        let audio = Audio::start(
+            Source::Synthetic,
+            false,
+            stage.clone(),
+            Permission::in_dir(state),
+        );
         hub.bring_forward(session.id);
         audio.follow(session.clone());
         thread::sleep(Duration::from_millis(1500));

@@ -3,8 +3,9 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -12,17 +13,22 @@ use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
 use openloop_ipc::control::{Hello, Peer, Service, SessionGrant, Status, Welcome};
 use openloop_ipc::now_ns;
 use openloop_ipc::records::HeadsetInfo;
-use openloop_stream::{Change, HeadsetState, Observer, shared};
+use openloop_stream::{Change, HeadsetState, Observer, Route, shared};
 
 use crate::audio::Audio;
+use crate::library;
 use crate::log;
 use crate::session::{Owner, Phase, Session, spawn_forwarder};
 use crate::stage::Stage;
+use crate::telemetry::Counters;
 
 /// The beat a runtime watches to tell a live `openloopd` from a gone one.
 const HEARTBEAT: Duration = Duration::from_millis(100);
 const SESSIONS_PER_APP: usize = 4;
 const SESSIONS: usize = 16;
+/// The headset links over adb at once and over USB networking only once its user has approved
+/// it; an adb link that lasts this long without USB networking has a reason worth telling.
+const USB_NETWORK_HINT_AFTER_NS: i64 = 30_000_000_000;
 
 /// Every session's region, kept current from the link thread, and which session is in front.
 #[derive(Default)]
@@ -30,6 +36,27 @@ pub struct Hub {
     sessions: Mutex<Vec<Arc<Session>>>,
     /// The session begun last, 0 for none: its video is what the headset shows.
     foreground: AtomicU64,
+    /// Whether the headset's USB network is up; unset while USB networking is off.
+    usb_network: OnceLock<Arc<AtomicBool>>,
+    /// When the current link came up over adb, 0 if it did not.
+    adb_since: AtomicI64,
+    hinted: AtomicBool,
+    /// Unix time in milliseconds when the current link came up.
+    linked_ms: AtomicU64,
+    /// The app library's thread, told of what concerns it.
+    library: OnceLock<Sender<library::Event>>,
+    /// What the link thread and the forwarders count for telemetry.
+    pub telemetry: Counters,
+}
+
+/// One session, as the control API shows it.
+pub struct SessionView {
+    pub id: u64,
+    pub app: String,
+    pub engine: String,
+    pub pid: i32,
+    pub foreground: bool,
+    pub phase: Phase,
 }
 
 impl Hub {
@@ -43,13 +70,108 @@ impl Hub {
 
     pub(crate) fn bring_forward(&self, session: u64) {
         self.foreground.store(session, Ordering::Release);
+        self.tell_library(library::Event::Changed);
     }
 
     /// Clears the foreground if it is still `session`.
     fn step_back(&self, session: u64) {
-        let _ = self
+        if self
             .foreground
-            .compare_exchange(session, 0, Ordering::AcqRel, Ordering::Acquire);
+            .compare_exchange(session, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.tell_library(library::Event::Changed);
+        }
+    }
+
+    /// The pids of the session in front: its connection's and its audit token's.
+    pub fn foreground_pids(&self) -> Vec<i32> {
+        let Some(id) = self.foreground() else {
+            return Vec::new();
+        };
+        let sessions = self.sessions();
+        let Some(session) = sessions.iter().find(|s| s.id == id) else {
+            return Vec::new();
+        };
+        let mut pids = vec![session.owner.pid];
+        pids.extend(session.audio_pid.filter(|&pid| pid != session.owner.pid));
+        pids
+    }
+
+    /// How long after its deadline a frame of the running session in front is predicted to be
+    /// seen; `None` when no session runs in front.
+    pub fn foreground_display_latency_ns(&self) -> Option<i64> {
+        let id = self.foreground()?;
+        self.sessions()
+            .iter()
+            .find(|s| s.id == id && s.phase() == Phase::Running)
+            .map(|s| s.display_latency_ns())
+    }
+
+    pub fn watch_library(&self, events: Sender<library::Event>) {
+        let _ = self.library.set(events);
+    }
+
+    fn tell_library(&self, event: library::Event) {
+        if let Some(events) = self.library.get() {
+            let _ = events.send(event);
+        }
+    }
+
+    pub fn linked_ms(&self) -> u64 {
+        self.linked_ms.load(Ordering::Acquire)
+    }
+
+    /// The sessions now. The list's lock is held only to copy their handles, and never with the
+    /// headset state's, which the link thread takes before it.
+    pub fn session_views(&self) -> Vec<SessionView> {
+        let sessions = self.sessions().clone();
+        let foreground = self.foreground();
+        sessions
+            .iter()
+            .map(|s| SessionView {
+                id: s.id,
+                app: s.app.clone(),
+                engine: s.engine.clone(),
+                pid: s.owner.pid,
+                foreground: Some(s.id) == foreground,
+                phase: s.phase(),
+            })
+            .collect()
+    }
+
+    /// How many sessions there are and how many of them run, without copying them.
+    pub fn session_counts(&self) -> (usize, usize) {
+        let sessions = self.sessions();
+        let running = sessions
+            .iter()
+            .filter(|s| s.phase() == Phase::Running)
+            .count();
+        (sessions.len(), running)
+    }
+
+    pub fn watch_usb_network(&self, present: Arc<AtomicBool>) {
+        let _ = self.usb_network.set(present);
+    }
+
+    /// Says once per run why a headset stays on adb, if it has for a while.
+    fn hint_usb_network(&self, now: i64) {
+        let Some(present) = self.usb_network.get() else {
+            return;
+        };
+        let since = self.adb_since.load(Ordering::Acquire);
+        if since == 0
+            || now - since < USB_NETWORK_HINT_AFTER_NS
+            || present.load(Ordering::Acquire)
+            || self.hinted.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        log!(
+            "headset linked over adb; USB networking is not up. Approve it in the headset, Allow \
+             the accessory on the Mac while it is unlocked, and replug if the Mac was locked when \
+             the cable went in."
+        );
     }
 
     /// Beats every session's heartbeat, forever, on its own thread.
@@ -63,6 +185,7 @@ impl Hub {
                     for session in hub.sessions().iter() {
                         session.region().beat(now);
                     }
+                    hub.hint_usb_network(now);
                     thread::sleep(HEARTBEAT);
                 }
             });
@@ -75,9 +198,25 @@ impl Hub {
 impl Observer for Hub {
     fn changed(&self, state: &HeadsetState, change: Change) {
         match change {
-            Change::Linked => log!("headset connected"),
-            Change::Unlinked => log!("headset disconnected"),
+            Change::Linked => {
+                self.tell_library(library::Event::Link);
+                self.linked_ms
+                    .store(crate::log::unix_ms(), Ordering::Release);
+                let adb = state.route == Some(Route::Adb);
+                self.adb_since
+                    .store(if adb { now_ns() } else { 0 }, Ordering::Release);
+                match state.route {
+                    Some(route) => log!("headset connected over {route}"),
+                    None => log!("headset connected"),
+                }
+            }
+            Change::Unlinked => {
+                self.tell_library(library::Event::Link);
+                self.adb_since.store(0, Ordering::Release);
+                log!("headset disconnected");
+            }
             Change::Profile => {
+                self.tell_library(library::Event::Greeted);
                 if let Some(p) = &state.profile {
                     log!(
                         "headset is {:?}: {}x{} per eye at {} Hz, {}",
@@ -99,7 +238,19 @@ impl Observer for Hub {
                 "apps {} input focus",
                 if state.app_focused() { "have" } else { "lose" }
             ),
-            Change::Tracking | Change::Clock | Change::KeyframeRequest => {}
+            Change::Tracking => {
+                self.telemetry
+                    .tracking_samples
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Change::KeyframeRequest => {
+                self.telemetry
+                    .keyframe_requests
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Change::Clock | Change::ClientStats => {}
+            Change::Launch { id } => self.tell_library(library::Event::Launch(id)),
+            Change::Stop { id } => self.tell_library(library::Event::Stop(id)),
         }
         let foreground = self.foreground();
         for session in self.sessions().iter() {
@@ -163,6 +314,38 @@ impl Daemon {
     fn remove(&self, session: &Arc<Session>) {
         self.hub.sessions().retain(|s| !Arc::ptr_eq(s, session));
         self.leave(session, Phase::Destroyed);
+    }
+
+    /// Puts the running session of process `pid`, or of a process in its group, in front as
+    /// `xrBeginSession` does, the newest if there are several; false if there is none.
+    pub fn bring_forward_app(&self, pid: u32) -> bool {
+        let pid = pid as i32;
+        let belongs = |s: &Session| {
+            // SAFETY: getpgid has no memory preconditions.
+            s.owner.pid == pid
+                || s.audio_pid == Some(pid)
+                || unsafe { libc::getpgid(s.owner.pid) } == pid
+        };
+        let found = self
+            .hub
+            .sessions()
+            .iter()
+            .filter(|s| s.phase() == Phase::Running && belongs(s))
+            .max_by_key(|s| s.id)
+            .cloned();
+        let Some(session) = found else {
+            return false;
+        };
+        if self.hub.foreground() != Some(session.id) {
+            self.hub.bring_forward(session.id);
+            log!(
+                "session {} ({}) brought to the front from the app library",
+                session.id,
+                session.app
+            );
+            self.audio.follow(session);
+        }
+        true
     }
 
     /// The session's forwarder ends its stream once it sees the phase.

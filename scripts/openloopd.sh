@@ -6,7 +6,7 @@
 #                                           (and the headset's link) alone; scripts/run.sh uses it
 #   scripts/openloopd.sh restart              relaunch it (launchctl kickstart -k)
 #   scripts/openloopd.sh stop                 unload it until the next install or ensure
-#   scripts/openloopd.sh status               launchd's view of it
+#   scripts/openloopd.sh status               launchd's view of it, and how the headset is linked
 #   scripts/openloopd.sh log                  follow its log
 #   scripts/openloopd.sh uninstall            unload it and remove what install put in place
 #   scripts/openloopd.sh sign <from> <to>     copy a openloopd binary and sign it as openloopd
@@ -14,8 +14,12 @@
 #                                           once, at the Mac: the System Audio Recording prompt
 #   scripts/openloopd.sh audio-check [--prompt-answered] [--ignore-alerts]
 #                                           capture a 3 s test tone through the installed openloopd
-# OPENLOOP_USB_PORT, when set at install, moves its headset listener off 47800 (and adb is then
-# left alone); OPENLOOP_AUDIO (tap, synthetic or off) sets where the app's sound comes from.
+# OPENLOOP_USB_PORT, when set at install, moves its headset listeners off 47800 (and adb and USB
+# networking are then left alone); OPENLOOP_NCM=off leaves the headset on adb only;
+# OPENLOOP_AUDIO (tap, synthetic or off) sets where the app's sound comes from. Each of these
+# becomes a flag in the plist, which wins over the settings openloopd reads from
+# ~/Library/Application Support/OpenLoop/settings.json (the desktop app's), so leave them unset
+# to let the app's settings apply. KeepAlive is what relaunches openloopd when the app restarts it.
 # OPENLOOP_SIGN_IDENTITY and OPENLOOP_TEAM_ID choose the signing certificate and its team (scripts/signing.sh).
 set -euo pipefail
 
@@ -72,6 +76,14 @@ render_plist() {
   if [[ -n "${OPENLOOP_AUDIO:-}" ]]; then
     args+=$'\n'"    <string>--audio</string><string>$OPENLOOP_AUDIO</string>"
   fi
+  case "${OPENLOOP_NCM:-}" in
+    "" | on) ;;
+    off) args+=$'\n'"    <string>--no-ncm</string>" ;;
+    *)
+      say "OPENLOOP_NCM is on or off, not \"$OPENLOOP_NCM\""
+      return 1
+      ;;
+  esac
   local env=""
   if [[ -n "${ANDROID_HOME:-}" ]]; then
     env="  <key>EnvironmentVariables</key><dict><key>ANDROID_HOME</key><string>$ANDROID_HOME</string></dict>"
@@ -332,7 +344,11 @@ case "$command" in
     wait_running
     ;;
   stop) bootout ;;
-  status) launchctl print "$domain/$label" ;;
+  status)
+    launchctl print "$domain/$label"
+    # The headset's link as openloopd last logged it, route included.
+    grep -E "headset (connected|disconnected)" "$log" 2>/dev/null | tail -n 1 || true
+    ;;
   log) tail -n 50 -F "$log" ;;
   uninstall)
     bootout
@@ -346,7 +362,7 @@ case "$command" in
   audio-permission) audio_job permission "$@" ;;
   audio-check) audio_job check "$@" ;;
   *)
-    sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
     ;;
 esac

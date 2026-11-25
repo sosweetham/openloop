@@ -71,9 +71,9 @@ The rules that go with these checks:
 - **Every change ships a working build**: `cargo test` passes, `scripts/e2e.sh` is green, and
   `hello_xr` and `examples/godot/hello` stream in the headset.
 - **Automated tests never touch real hardware or the user's setup.** `cargo test` and
-  `scripts/e2e.sh` never touch a headset, adb, port 47800, the installed openloopd, Core Audio or
-  a running app. Keep it that way: tests use `OPENLOOP_USB_PORT=0`, `OPENLOOP_SERVICE` and
-  `openloop-fake-headset`.
+  `scripts/e2e.sh` never touch a headset, adb, port 47800, a network interface other than
+  loopback, the installed openloopd, Core Audio or a running app. Keep it that way: tests use
+  `OPENLOOP_USB_PORT=0`, `OPENLOOP_SERVICE` and `openloop-fake-headset`.
 - **Generated files are never edited by hand.** `packages/rust/openxr-abi/src/bindings.rs` and
   `packages/rust/runtime/src/generated.rs` come from `scripts/openxr-abi.sh`.
 - **Core Audio needs care.** Never make a process-tap call while a permission prompt may be

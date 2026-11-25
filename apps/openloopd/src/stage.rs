@@ -15,6 +15,7 @@ use openloop_stream::{Headset, HeadsetState, PIPELINE_LATENCY_NS};
 
 use crate::daemon::Hub;
 use crate::session::{Session, Video};
+use crate::telemetry::Counters;
 
 /// A frame forwarded this long after its display time is a backlog left by a stall, which the
 /// headset could only show out of step; the stream drops it and resumes at a keyframe.
@@ -64,6 +65,10 @@ impl Stage {
 
     fn foreground(&self) -> Option<u64> {
         self.hub.foreground()
+    }
+
+    pub fn counters(&self) -> &Counters {
+        &self.hub.telemetry
     }
 
     pub fn forward(

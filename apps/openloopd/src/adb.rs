@@ -2,9 +2,9 @@
 //! connects to its own `127.0.0.1:47800`, which adb carries to `openloopd`'s listener
 //! (docs/ARCHITECTURE.md § Transports).
 //!
-//! Devices are followed through the adb server's `host:track-devices` service (adb's
-//! `docs/dev/services.md`): the server pushes the device list on every change, so nothing polls
-//! while no headset is attached. The reverse itself is set with the SDK's `adb` binary, exactly
+//! Devices are followed through the adb server's `host:track-devices-l` service (adb's
+//! `docs/dev/services.md`; `host:track-devices` on a server without the long form): the server
+//! pushes the device list on every change, so nothing polls while no headset is attached. The reverse itself is set with the SDK's `adb` binary, exactly
 //! as `adb reverse` sets it, and re-checked every few seconds while a device is attached,
 //! because Android drops it whenever USB or adb resets. With no adb server running, `openloopd`
 //! starts one with `adb start-server`.
@@ -14,8 +14,8 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -127,6 +127,51 @@ impl Tool for Binary {
     }
 }
 
+/// One device in adb's list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    pub serial: String,
+    /// "device", "unauthorized", "offline", ...
+    pub state: String,
+    /// The long form's `model:`, with adb's underscores back to spaces.
+    pub model: Option<String>,
+}
+
+/// What the keeper last saw, for the control API.
+#[derive(Default)]
+pub struct Seen {
+    /// The server answers.
+    pub available: AtomicBool,
+    state: Mutex<SeenDevices>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SeenDevices {
+    pub devices: Vec<Device>,
+    pub tunnelled: Vec<String>,
+}
+
+impl Seen {
+    fn state(&self) -> MutexGuard<'_, SeenDevices> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn devices(&self) -> SeenDevices {
+        self.state().clone()
+    }
+
+    fn record(&self, devices: &[Device], tunnelled: &HashSet<String>) {
+        let mut state = self.state();
+        state.devices = devices.to_vec();
+        state.tunnelled = tunnelled.iter().cloned().collect();
+    }
+
+    fn gone(&self) {
+        self.available.store(false, Ordering::Release);
+        *self.state() = SeenDevices::default();
+    }
+}
+
 pub struct Keeper<T: Tool> {
     pub tool: T,
     /// The adb server, usually `127.0.0.1:5037`.
@@ -136,6 +181,7 @@ pub struct Keeper<T: Tool> {
     /// `openloopd`'s listener.
     pub host_port: u16,
     pub stop: Arc<AtomicBool>,
+    pub seen: Arc<Seen>,
 }
 
 /// The adb server this Mac's `adb` talks to.
@@ -165,7 +211,9 @@ impl<T: Tool> Keeper<T> {
         let mut backoff = Duration::from_secs(1);
         let mut announced = false;
         while !self.stopped() {
-            match self.follow_devices(&mut announced) {
+            let followed = self.follow_devices(&mut announced);
+            self.seen.gone();
+            match followed {
                 Ok(()) => backoff = Duration::from_secs(1),
                 Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
                     log!("no adb server on {}; starting one", self.server);
@@ -189,9 +237,8 @@ impl<T: Tool> Keeper<T> {
 
     /// Follows the server's device list until the server goes away.
     fn follow_devices(&self, announced: &mut bool) -> io::Result<()> {
-        let mut stream = TcpStream::connect_timeout(&self.server, Duration::from_secs(2))?;
-        stream.write_all(&request("host:track-devices"))?;
-        status(&mut stream)?;
+        let mut stream = self.subscribe()?;
+        self.seen.available.store(true, Ordering::Release);
         if !*announced {
             log!(
                 "keeping adb reverse tcp:{} tcp:{} on every attached device",
@@ -204,6 +251,7 @@ impl<T: Tool> Keeper<T> {
         let mut pending = Vec::new();
         // A restarted adb server has forgotten every reverse, so each device is set up again.
         let mut tunnelled = HashSet::new();
+        let mut devices = Vec::new();
         let mut attached = Vec::new();
         let mut last_check = Instant::now();
         let mut buf = [0u8; 4096];
@@ -215,13 +263,15 @@ impl<T: Tool> Keeper<T> {
                 Err(e) => return Err(e),
             }
             while let Some(list) = take_message(&mut pending)? {
-                attached = ready_devices(&list);
+                devices = parse_devices(&list);
+                attached = ready(&devices);
                 tunnelled.retain(|serial| attached.contains(serial));
                 for serial in &attached {
                     if !tunnelled.contains(serial) && self.tunnel(serial) {
                         tunnelled.insert(serial.clone());
                     }
                 }
+                self.seen.record(&devices, &tunnelled);
             }
             if !attached.is_empty() && last_check.elapsed() >= RECHECK {
                 last_check = Instant::now();
@@ -230,9 +280,26 @@ impl<T: Tool> Keeper<T> {
                         tunnelled.remove(serial);
                     }
                 }
+                self.seen.record(&devices, &tunnelled);
             }
         }
         Ok(())
+    }
+
+    /// A device-list subscription: the long form, which carries each device's model, or the
+    /// short form from a server that refuses it.
+    fn subscribe(&self) -> io::Result<TcpStream> {
+        let mut refused = None;
+        for service in ["host:track-devices-l", "host:track-devices"] {
+            let mut stream = TcpStream::connect_timeout(&self.server, Duration::from_secs(2))?;
+            stream.write_all(&request(service))?;
+            match status(&mut stream) {
+                Ok(()) => return Ok(stream),
+                Err(e) if e.kind() == ErrorKind::Other => refused = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(refused.unwrap_or_else(|| io::Error::other("refused")))
     }
 
     fn tunnel(&self, serial: &str) -> bool {
@@ -308,12 +375,33 @@ fn take_message(pending: &mut Vec<u8>) -> io::Result<Option<String>> {
     Ok(Some(message))
 }
 
-/// Serials of the devices adb can talk to: `<serial>\t<state>` lines in state `device`.
-fn ready_devices(list: &str) -> Vec<String> {
+/// A device list: `<serial>\t<state>` lines, or in the long form `<serial> <state>` padded with
+/// spaces and followed by `key:value` words, `model:` among them for a device adb can talk to.
+fn parse_devices(list: &str) -> Vec<Device> {
     list.lines()
-        .filter_map(|line| line.split_once('\t'))
-        .filter(|(_, state)| state.trim() == "device")
-        .map(|(serial, _)| serial.to_owned())
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let serial = words.next()?.to_owned();
+            let state = words.next()?.to_owned();
+            let model = words
+                .filter_map(|word| word.strip_prefix("model:"))
+                .find(|model| !model.is_empty())
+                .map(|model| model.replace('_', " "));
+            Some(Device {
+                serial,
+                state,
+                model,
+            })
+        })
+        .collect()
+}
+
+/// Serials of the devices adb can talk to: those in state `device`.
+fn ready(devices: &[Device]) -> Vec<String> {
+    devices
+        .iter()
+        .filter(|d| d.state == "device")
+        .map(|d| d.serial.clone())
         .collect()
 }
 
@@ -328,8 +416,30 @@ mod tests {
     #[test]
     fn only_devices_ready_for_adb_are_tunnelled() {
         let list = "1WMHH000000001\tdevice\nemulator-5554\toffline\nABC\tunauthorized\n";
-        assert_eq!(ready_devices(list), ["1WMHH000000001"]);
-        assert!(ready_devices("").is_empty());
+        assert_eq!(ready(&parse_devices(list)), ["1WMHH000000001"]);
+        assert!(parse_devices("").is_empty());
+    }
+
+    #[test]
+    fn the_long_form_carries_the_model() {
+        let list = "2G0YC5ZG000000         device usb:1-1 product:eureka model:Quest_3 \
+                    device:eureka transport_id:3\nABC                    unauthorized usb:2-1 \
+                    transport_id:4\n";
+        assert_eq!(
+            parse_devices(list),
+            [
+                Device {
+                    serial: "2G0YC5ZG000000".into(),
+                    state: "device".into(),
+                    model: Some("Quest 3".into()),
+                },
+                Device {
+                    serial: "ABC".into(),
+                    state: "unauthorized".into(),
+                    model: None,
+                },
+            ]
+        );
     }
 
     #[test]
@@ -391,6 +501,11 @@ mod tests {
                 stream.read_exact(&mut header).unwrap();
                 let mut service = vec![0u8; hex_len(&header).unwrap()];
                 stream.read_exact(&mut service).unwrap();
+                if service == b"host:track-devices-l" {
+                    // A server without the long form.
+                    stream.write_all(b"FAIL0007unknown").unwrap();
+                    continue;
+                }
                 assert_eq!(service, b"host:track-devices");
                 stream.write_all(b"OKAY").unwrap();
                 // `None` drops this subscriber, as a restarting server would.
@@ -415,7 +530,9 @@ mod tests {
             device_port: 47800,
             host_port: 51000,
             stop: stop.clone(),
+            seen: Arc::default(),
         };
+        let seen = keeper.seen.clone();
         let keeper = thread::spawn(move || keeper.run());
 
         lists.send(Some("")).unwrap();
@@ -435,6 +552,22 @@ mod tests {
             ],
             "the same list again sets nothing up; a reconnected server gets every device again"
         );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let seen_now = loop {
+            let now = seen.devices();
+            if now.devices.len() == 2 || Instant::now() > deadline {
+                break now;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(seen.available.load(Ordering::Acquire));
+        let states: Vec<_> = seen_now
+            .devices
+            .iter()
+            .map(|d| (d.serial.as_str(), d.state.as_str()))
+            .collect();
+        assert_eq!(states, [("SERIAL1", "device"), ("SERIAL2", "unauthorized")]);
+        assert_eq!(seen_now.tunnelled, ["SERIAL1"]);
         stop.store(true, Ordering::Relaxed);
         keeper.join().unwrap();
     }
@@ -452,6 +585,7 @@ mod tests {
             device_port: 47800,
             host_port: 47800,
             stop: stop.clone(),
+            seen: Arc::default(),
         };
         let keeper = thread::spawn(move || keeper.run());
         assert_eq!(tool.wait_for(1), ["start-server"]);

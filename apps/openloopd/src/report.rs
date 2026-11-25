@@ -78,13 +78,17 @@ impl SessionReport {
         }
     }
 
-    pub fn access_unit(&mut self, unit: &AccessUnit, outcome: Forwarded) {
+    /// Records one access unit; the frames the app's stream skipped just before it.
+    /// `latency_ns`: how long after its deadline the frame was predicted to be seen.
+    pub fn access_unit(&mut self, unit: &AccessUnit, outcome: Forwarded, latency_ns: i64) -> u64 {
         // A lower index is a new stream from the app: its encoder starts again at 0.
-        if let Some(last) = self.last_index.filter(|&last| unit.frame_index > last) {
-            self.index_gaps += unit.frame_index - last - 1;
-        }
+        let gap = self
+            .last_index
+            .filter(|&last| unit.frame_index > last)
+            .map_or(0, |last| unit.frame_index - last - 1);
+        self.index_gaps += gap;
         self.last_index = Some(unit.frame_index);
-        let start_mac_ns = unit.display_mac_ns.saturating_sub(PIPELINE_LATENCY_NS);
+        let start_mac_ns = unit.display_mac_ns.saturating_sub(latency_ns);
         self.start_to_encoded
             .record(unit.encoded_mac_ns.saturating_sub(start_mac_ns));
         match outcome {
@@ -103,6 +107,7 @@ impl SessionReport {
             Forwarded::Background => self.background += 1,
             Forwarded::NotRunning => self.not_running += 1,
         }
+        gap
     }
 
     pub fn keyframe_requested(&mut self) {
