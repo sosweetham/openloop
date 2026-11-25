@@ -21,7 +21,7 @@ This page is the design that R2 completes; [`ROADMAP.md`](ROADMAP.md) § R2 stag
    │  GPU      MTLSharedTextureHandle swapchain images, MTLSharedEvent ordering
    ▼
  openloopd (per-user launchd agent)
-   headset link · adb tunnel · clock sync · tracking · frame pacing
+   headset link · USB networking or adb tunnel · clock sync · tracking · frame pacing
    Metal compositor → VideoToolbox HEVC · Core Audio process tap
    transports: USB | Wi-Fi (UDP)
    │
@@ -37,9 +37,12 @@ link, and the design leaves room for several apps and system UI.
 
 **On the Mac, OpenLoop is background software and never takes a Dock slot.** `openloopd` is a
 per-user launchd agent that starts at login and runs whether or not any UI is open. The only
-visible surface is a menu-bar item (SwiftUI `MenuBarExtra`, `LSUIElement = YES`) showing link
-state, the running app and latency; settings open as a window from that menu and closing it
-leaves everything running.
+visible surface is the desktop app (`apps/openloop-app`, Tauri): a tray icon in the menu bar,
+under the accessory activation policy with `LSUIElement` set, whose menu shows how the headset
+is linked and opens a window with `openloopd`'s state, settings, apps and log. Closing the window
+hides it and leaves everything running. Stream statistics are not in `Status` but in the
+[Control API](#control-api)'s telemetry requests (see [Telemetry](#telemetry)), which the
+window's charts are to poll; the tray does not show them yet.
 
 **The headset does lens distortion and reprojection.** OpenLoop composites layers,
 encodes and tags every frame with its render pose; the Quest's own compositor does
@@ -56,7 +59,7 @@ which is how tests reach a `openloopd` of their own. Calls are rare and setup-on
 message, so nothing with a frame-rate cadence uses it. NSXPC is the only transport that
 carries Metal's shared handles, and `NSXPCInterface` takes only protocol metadata emitted by
 clang, so the protocol is the tree's one Objective-C file (in `packages/rust/ipc`, compiled by
-its `build.rs`, and usable by the Swift menu-bar app). Everything else is Rust: objc2 for
+its `build.rs`). Everything else is Rust: objc2 for
 NSXPC, hand-written libxpc FFI for shared memory.
 
 **Data plane: shared memory.** `openloopd` creates an `xpc_shmem` region for each client and
@@ -104,6 +107,290 @@ identifier, signed by the team the runtime was built for, `OPENLOOP_TEAM_ID`, wh
 register a Mach service name, but not sign as `openloopd`. A build without a team checks the
 identifier alone.
 
+## Control API
+
+The desktop app (`apps/openloop-app`, crate `openloop-app`) is the client: it sees and changes
+`openloopd` through a second, unrelated channel, a Unix domain socket carrying one JSON object per
+line, the contract in `packages/rust/control` (`openloop-control`). It carries no frame, pose or
+audio data, and the runtime never uses it. For development,
+`apps/openloop-app/src-tauri/examples/mock_openloopd.rs` serves the same socket with scripted
+states, and synthetic telemetry kept, queried and exported by `openloopd`'s own `telemetry/`
+catalog, live window, export and archive code, which it includes by path. The app is a workspace member but not a default member, so `cargo test` does not build
+it.
+
+- **Socket.** `~/Library/Application Support/OpenLoop/control.sock`, or `OPENLOOP_CONTROL_SOCKET`.
+  `openloopd` binds it under a temporary name, makes it `0600` and only then renames it into
+  place, so no other user can ever connect; it also checks each peer's uid (`getpeereid`). A
+  socket file that answers belongs to another `openloopd` and is left alone (that instance runs
+  without a control API and logs why); one that does not is stale and replaced. The socket is
+  removed on a restart and on SIGTERM (`launchctl bootout`, `kickstart -k`). A missing control
+  API never stops the headset link.
+- **Protocol.** The client writes a `Request` line, `openloopd` answers with one `Response` line,
+  and the connection stays open for the next; both are internally tagged
+  (`{"request":"status"}`, `{"response":"applied","restart_needed":true}`). A line that is not a
+  request is answered with `Error` and the connection goes on. `Status` carries
+  `openloop_control::PROTOCOL`, which both sides refuse to differ on.
+- **Threads.** An accept thread and a thread per connection (at most eight), none real-time. A
+  `Status` copies what the rest already publishes: the headset state (its lock held only to copy
+  a few fields, as the NSXPC service does), the session list (its lock held only to clone the
+  handles, never with the headset state's, which the link thread takes first), the adb keeper's
+  last device list, and the USB network's interface; it then reads the I/O Registry and the
+  permission files itself.
+- **Status.** Settings in effect (`running`) and in the file (`saved`); headsets, the link, the
+  apps' sessions and the audio path. Headsets merge the Quests on USB (Meta's `idVendor` in the
+  I/O Registry, with their product name and serial), adb's devices from `host:track-devices-l`
+  (state, model, whether the tunnel is in place; matched to USB by serial, which is also adb's)
+  and the USB network's interface (matched by the serial of the USB device under it). The link
+  does not say which device it came from: over USB networking it is the headset the network is
+  on; over adb it is the only tunnelled headset, else the only headset, else none is marked. An
+  instance on any port but 47800 reads no USB and asks no adb server, as a test instance must.
+- **Settings and precedence.** `settings.json` beside the socket (`OPENLOOP_SETTINGS` moves it),
+  written whole through a temporary file. At start `openloopd` takes the file (the defaults if it
+  is missing, and with a warning if it is broken), then `OPENLOOP_AUDIO`, `OPENLOOP_USB_PORT` and
+  `OPENLOOP_NCM`, then its flags, each over the one before; the plist `scripts/openloopd.sh`
+  writes has flags only for the variables set at install. The rules that leave adb and USB
+  networking alone off port 47800 apply after all three.
+- **Apply.** Checks the settings (no port 0, an interface name of letters and digits, a
+  telemetry cap of at most 100 GB), saves them and answers `restart_needed`: whether a start with
+  the new file, under this run's environment and flags, would run with other settings than this
+  one does. `telemetry_cache_mb` applies at once (the cache is trimmed before the answer, and
+  `Status.running` shows it); every other setting applies at the next start, since each rebuilds
+  a listener, the adb keeper or the capture. `play_on_mac` makes the tap `CATapUnmuted` instead
+  of `CATapMutedWhenTapped`.
+- **Restart.** Answers `Done`, written and flushed before anything else, then removes the socket
+  and exits; the plist's `KeepAlive` has launchd start it again after its one-second
+  `ThrottleInterval`. Until then the socket is gone, so a client sees connections refused for
+  about a second. The headset's link drops for that
+  moment, and apps' sessions are lost as with any `openloopd` exit (§ Today).
+- **App library.** `RegisterApp`, `RemoveApp`, `LaunchApp`, `StopApp`, `AppIcon` and
+  `Status.apps`; see [App library](#app-library).
+- **StopSession.** Stops the app running a session, in the library or not. A run `openloopd`
+  started goes to `StopApp` (its process group); any other process alone gets SIGTERM, and
+  SIGKILL after the same 5 s grace if that pid still runs the same executable, so a reused pid
+  is left alone. Its group is never signalled, since it may hold the shell that started it. The
+  desktop app's Library uses it for apps started outside OpenLoop.
+- **Telemetry.** `TelemetryCatalog`, `Telemetry`, `TelemetryUsage`, `TelemetryExport`,
+  `TelemetryClear` and `TelemetryDump`; see [Telemetry](#telemetry). Export and dump wait up to
+  120 s for their answer.
+- **Log.** The last lines (at most 5000) of the file `openloopd`'s stderr goes to, found with
+  `F_GETPATH`: launchd's `StandardErrorPath`, `~/Library/Logs/OpenLoop/openloopd.log`.
+- **AudioPermission and AudioCheck.** Submit the same one-shot launchd job
+  `scripts/openloopd.sh audio-permission` or `audio-check` does, for the binary `openloopd` runs
+  from, so the grant is still `openloopd`'s own (§ Audio), with the same refusals: a recorded
+  block (the answer names the `--prompt-answered` command to run at the Mac), a run still
+  loaded, or a system alert on screen. The answer comes when the job ends, at most 300 s for the
+  prompt and 120 s for the check, with the job's `OUTCOME` line; `call` waits
+  `Request::timeout` for it (330 s and 150 s, 5 s for every other request), and
+  `call_with_timeout` waits as long as it is told. A process
+  that is not itself a launchd job refuses both and names the script.
+
+## App library
+
+Apps and scripts registered with `openloopd`, which the headset lists and starts on the Mac: a
+wearer registers Kenbu once, then starts it from OpenLoop's menu in the headset. `openloopd`
+keeps the list, starts and stops the programs, makes their icons and serves both the headset and
+the [Control API](#control-api). It has no game logic of its own: an app is a command line.
+
+- **Registry.** `apps.json` beside the settings (`OPENLOOP_APPS` moves it), `{"apps": [...]}` of
+  `openloop_control::RegisteredApp` in registration order, written whole through a temporary
+  file before a change takes effect. At start a missing file is an empty library and a broken
+  one is logged and treated as empty (and replaced at the next registration); an entry that
+  fails the checks, or repeats an id, is logged and skipped. The checks: `valid_app_id`, a name
+  of 1 to 100 printable characters, absolute paths (bundle, program, working folder, icon), and
+  environment names without `=`. `RegisterApp` with a known id replaces that app and keeps its
+  run. `RemoveApp` refuses an app that is running (the answer says to stop it first), so a
+  removal never kills anything as a side effect.
+- **Numbers.** The headset names apps by a `u32` that `openloopd` gives each one on load or on
+  registration, from 1 up, never reused within a run, and kept by a re-registration of the same
+  id. They mean nothing across restarts, which is why the headset relearns them from every
+  `Library`.
+- **Launch.** Everything runs on the library's own thread, the control API's threads and one
+  reaper thread per running app; none is real-time and none is the link thread. A bundle starts
+  as its executable, `Contents/MacOS/<CFBundleExecutable>` (read with `plutil`), with the
+  registered arguments and `/` as its working folder; a command runs its program with its
+  arguments, in its `cwd` or else the program's folder, with its environment added to
+  `openloopd`'s. Running the executable, not `open -n -W`, is what gives `openloopd` the app's own
+  pid to report, signal and match to its OpenXR session, and passes it the environment;
+  `open` would give only the pid of `open`. Either way stdin is `/dev/null`, stdout and stderr
+  are appended to `~/Library/Logs/OpenLoop/apps/<id>.log` (`--app-logs` moves the folder; a log
+  over 8 MB starts afresh), and the app leads a process group of its own. The app is then
+  `openloopd`'s child, so macOS treats `openloopd` as the process responsible for it (a
+  permission prompt the app causes names `openloopd`), and an `openloopd` restart leaves it
+  running but forgotten. One run per app: launching a running app starts nothing.
+- **Runtime.** With `openloop_runtime` (the default) the app gets `XR_RUNTIME_JSON` set to
+  OpenLoop's runtime manifest, whichever runtime the Mac has active, and, for an `openloopd`
+  serving another Mach service than the default, `OPENLOOP_SERVICE`. The manifest is
+  `OPENLOOP_RUNTIME_JSON` from `openloopd`'s environment; else the one `scripts/run.sh` writes,
+  `build/openloop_runtime.json` in the checkout `openloopd` was built from; else, when that
+  checkout's `target/` holds a built `libopenloop_runtime.dylib` (its own profile first), a
+  manifest for it that `openloopd` writes beside `apps.json`. With none, the launch fails and
+  says so.
+- **Stop.** SIGTERM to the app's process group, SIGKILL to it 5 s later if it is still there.
+  A reaper thread waits for the app with `waitid(WNOWAIT)`, so it is reaped only under the
+  registry's lock and its pid can never be signalled after reuse. `last_error` records a failed
+  start, a nonzero exit, a death by signal, or a kill after the grace period; a clean exit and
+  an exit after a stop leave it empty.
+- **In front.** An app is in front when its pid, or its process group, is the pid or audit-token
+  pid of the session in front (the session begun last). `LaunchApp` for an app that is running
+  makes its newest running session the one in front, as `xrBeginSession` does (video, sound and
+  haptics follow), and for a bundle also runs `open -a` on it, which brings its windows forward
+  on the Mac: LaunchServices activates the instance that checked in rather than starting
+  another. A command's windows are not brought forward. A running app with no running OpenXR
+  session cannot be put in front: the control API answers so, and the headset gets an
+  `AppNotice`.
+- **Icons.** From `icon` (PNG, JPEG, ICNS; SVG and the other formats ImageIO reads also work)
+  or, for a bundle without one, its Info.plist's `CFBundleIconFile`, then `CFBundleIconName`, as
+  an `.icns` in `Contents/Resources` (an icon only in an asset catalog is not found). A PNG is
+  decoded in-process with the `png` crate; anything else is first converted by macOS's own
+  `sips -s format png --resampleHeightWidthMax 128`, which reads every format ImageIO does
+  without linking ImageIO, and decoded the same way. The image is scaled to fit 128 × 128,
+  keeping its aspect, averaging the pixels each output pixel covers weighted by alpha, and
+  centred on transparency. Icons are made on first use outside the registry's lock, kept per
+  registration, and made again when a registration changes its icon or launch. An app with no
+  icon, or one that does not decode (logged), gets no `AppIcon`; the headset draws its own tile.
+- **Protocol.** `Library` (kind 15) once the headset has said hello and again whenever the list
+  or any app's `running` or `in_front` changes, replacing the list before it; then `AppIcon`
+  (16) for each listed app not yet sent its current icon on this link, on the video lane so it
+  never delays poses or clock pings. The headset's `LaunchApp` (17) and `StopApp` (18) reach the
+  library's thread from the link thread's observer through a channel, so the link thread only
+  hands them on; a launch or stop that fails, a running app with no session to put in front, or
+  an app that exits on its own with an error (status or signal) is answered with `AppNotice`
+  (19), a sentence for the wearer. The library's thread sends through the `Headset`, as the
+  video forwarder and the audio sender do, and also wakes every 250 ms to escalate stops and
+  resend the list if the session in front changed; session changes and exits wake it at once,
+  so the headset hears of them within milliseconds.
+- **Control API.** `RegisterApp`, `RemoveApp`, `LaunchApp` (answers once the app has started,
+  or has been put in front, or has failed), `StopApp` (answers once SIGTERM is sent; stopping
+  an app that is not running is `Done`), `AppIcon` (`Response::Icon`, the same pixels the
+  headset gets) and `Status.apps`. `Done` and `Error` messages are full sentences, since the
+  desktop app shows them as they are. `openloopd apps list | register | remove | launch | stop`
+  is a command-line client of the same requests, for scripts.
+- **The headset.** The Quest client's network thread folds Library, AppIcon and AppNotice into
+  its own copy of the library and hands the render thread an immutable snapshot on every
+  change; it is emptied when the link drops. The menu has two pages, Library and Settings.
+  Whenever the link is up and nothing streams, the panel opens by itself on Library, and closes
+  by itself when a stream starts if it opened that way; holding the left menu button opens it
+  any time. Eight tiles a page with ‹ › paging: icon (or a coloured tile with the initial until
+  it arrives), name, and a Running / In front / Starting… / Stopping… badge. The trigger on a
+  tile sends LaunchApp; a running app's tile has its own stop button (StopApp); the app in front
+  closes the menu. A launch settles when the app is in front, a stop when it is no longer
+  running, or on a matching AppNotice or 20 s without news. The render thread never sends:
+  requests go through a one-slot lock-free mailbox the network thread drains after its next
+  read.
+- **The desktop app.** The desktop app's Library section lists Status.apps and calls
+  RegisterApp, RemoveApp, LaunchApp, StopApp and AppIcon. It turns the icon's RGBA into a PNG
+  data URL in Rust, caches it per registration, and checks ids with a copy of valid_app_id.
+  File panels open in Rust (tauri-plugin-dialog), so the webview has no file-system permission
+  of its own and only receives the path the user chose. The tray's Launch menu lists the library
+  and sends LaunchApp; failures surface as AppEntry::last_error.
+- **Adding a running app.** Each `AppSession` carries `app_id`, the registered app it is a run
+  of: one `openloopd` started (its pid or process group) or one whose executable it runs. For a
+  session without one, `DraftApp { session }` reads the process from the kernel (`proc_pidpath`,
+  `KERN_PROCARGS2`, the working folder from `PROC_PIDVNODEPATHINFO`; `apps/openloopd/src/process.rs`)
+  and answers a registration: a bundle's main program becomes `Launch::Bundle` with its
+  arguments, anything else `Launch::Command` with its arguments and working folder (never its
+  environment), named after what the app told OpenXR, with an id no app has. Nothing is
+  registered: the desktop app's Library lists such a session under "Running, not in library"
+  with "Add to library", which opens the Library's form filled in, for the person to check and add.
+- **Security.** Registering an app is asking `openloopd` to run a program as this user, so
+  anyone who can reach the control socket can make `openloopd` run any program they name. The
+  socket is this user's alone (`0600` in a folder of theirs, and the peer's uid is checked), so
+  that is no more than the user can already do. The headset can start and stop registered apps,
+  and the headset protocol has no authentication, so whatever can take the headset's place can
+  too, though it cannot register new ones or change their command lines: any local process,
+  of any user, that connects to the headset's listener on `127.0.0.1`, and with
+  `--ncm-interface` anything on that link (see [Transports](#transports)).
+
+## Telemetry
+
+Everything traceable about the link, the video, the sound, the tracking and the headset, as named
+time series for the desktop app's charts, kept on disk for later and exported or dumped for bug
+reports. The code is `apps/openloopd/src/telemetry/` and, on the headset, `apps/quest/src/stats.rs`.
+
+**Sources and their cost on hot paths.** Hot paths only bump relaxed atomics; nothing on them
+locks, allocates or formats for telemetry.
+- Each `StreamLink` (`openloop-stream`) counts the bytes and messages it sends by kind (urgent:
+  control, pings, haptics, the library; audio; video and icons), the bytes it reads, the senders
+  queued for it (now and the most since the last sample), the time each waited for the link and
+  took to write (count, sum, max), and writes over 5 ms (`link::STALL`, stalls). That is three
+  `Instant::now()` and about ten atomic adds per message.
+- The session forwarder counts each access unit of the session in front: submitted, sent,
+  keyframes, bytes, dropped (stale, waiting for a keyframe, no headset), frame indices the app
+  skipped, and records frame start to encoded, the interval between encoded frames, encoded to
+  forwarded, forwarding to sent and sent to display time (`telemetry::Counters`, in `Hub`). The
+  audio sender counts packets sent and dropped and the frames the capture lost to overruns; the
+  link thread's observer counts tracking samples and keyframe requests.
+- The headset's own numbers come in `ClientStats` (kind 20, client to Mac, once a second,
+  fields only appended; an older Mac skips it, an older client never sends it and its rows are
+  simply absent): video frames received, decoded, displayed, skipped before decoding (backlog cut
+  or waiting for a keyframe) and late (first shown more than half a display period after the
+  display time they were rendered for), decode time (queueing to decoded picture), lateness,
+  the decoder's deepest queue, bytes read, display frames run with OpenXR's predicted period, the
+  interval between predicted display times and frames missed (an interval over 1.5 periods),
+  audio packets played, late, lost, dropouts and AAudio underruns, the audio buffered, battery
+  percent and charging (`BatteryManager`), thermal status (`PowerManager`, API 29) and the
+  route. The network, decoder and render threads only bump atomics (`stats::Counters`); a stats
+  thread of its own reads the battery and temperature through JNI every 10 s, builds the report
+  and writes it under the link's writer lock, like a pong (§ Transports). "Superseded" (decoded,
+  never displayed) is decoded minus displayed on the Mac's side.
+
+**Sampling.** One thread, `openloopd-telemetry`, samples on an absolute 30 Hz grid. Each tick it
+copies a few fields out of the headset state under its lock, as the control API does, and
+records three tracks:
+
+| Track | Rate | Series |
+| --- | --- | --- |
+| `scalars` | 10 Hz | link up and route, the latest clock ping's round trip and the mapping's, clock offset drift since the link came up, bytes/s sent per lane and received, Mbit/s sent, most senders queued, stalls/s, longest wait, write time; video frames submitted, sent, dropped (and why) and lost before `openloopd` per second, keyframes/s, bitrate, frame start to encoded, encoded frame interval, encoded to forwarded, forwarding to sent, sent to display time (means, and maxima where they matter), keyframe requests/s; session count, running sessions and the session in front; audio packets sent and dropped per second, capture overrun frames/s; tracking rate, age of the latest sample and how far its time is ahead of its arrival, whether tracking is live |
+| `poses` | 30 Hz, while tracking is live | head, left and right grip and aim: position (m), quaternion, yaw, pitch and roll (degrees; yaw about +Y, pitch about +X, roll about -Z, OpenXR's axes); each hand's tracked flag, trigger, squeeze, thumbstick and button and touch bits |
+| `headset` | one row per `ClientStats` | the client's numbers above as rates per second and milliseconds, stamped with the report's arrival |
+
+Rates are over the last second of samples, so a 10 Hz sample of a 90 Hz count is not ±10 %.
+`TelemetryCatalog` lists every series with its id, name, unit, group (`link`, `video`, `audio`,
+`tracking` or `headset`) and track; ids are a contract and are never reused for another meaning.
+A value the source did not have (no link, an inactive controller) is no value: NaN in memory and
+on disk, `null` over the API and in JSON, empty in CSV.
+
+**Live window.** The last 10 minutes of every track in memory, columnar (about 6 MB with a
+headset streaming). Rows of all tracks share one sequence number. `Telemetry { since, series,
+max_points }` answers the rows after `since` (everything when unset, or when `since` is from
+another run), of the series named, each track's rows as `t_ms` (Unix ms) and one value column
+per series, at most `max_points` rows per track (default 1000, at most 20,000) by keeping every
+n-th row counting back from the newest. `seq` is the next `since`; `gap` says rows after `since`
+were aged out or thinned, so the client replaces what it holds instead of appending. A poll
+copies only new rows, so 2 to 5 polls a second cost little.
+
+**Cache on disk.** `~/Library/Caches/OpenLoop/telemetry` on macOS, else
+`$XDG_CACHE_HOME/openloop/telemetry` or `~/.cache/openloop/telemetry`; `OPENLOOP_TELEMETRY` moves
+it, which every test instance does. Every 5 s the rows sampled since are written as one gzip
+member appended to the current chunk, `<first row's Unix ms>.olt.gz`; a chunk is closed after 10
+minutes or an eighth of the cap (64 KB to 4 MB), and after each write the oldest chunks are
+deleted until the folder is under `Settings.telemetry_cache_mb` (default 200; 0 keeps nothing on
+disk). A lower cap applies at once. The sampler never waits for the disk: while an export or a
+dump holds it, rows wait in memory (up to a minute's worth). The format, documented in
+`telemetry/chunk.rs`: decompressed, `OLT1`, a catalog (each track's id and its series ids), then
+rows of `u8` track index, `u64` sequence, `u64` Unix ms and an `f32` per series, little-endian.
+It is binary because a JSON row of 64 pose floats at 30 Hz is several times the size and the
+time to write; gzip members keep `gunzip -c` working and lose only the member being written if
+`openloopd` dies. A reader maps series by id, so chunks from other builds still read. Measured
+with the fake headset streaming: about 10 KB/s raw and 4.6 KB/s on disk (pose floats compress
+poorly), so the default cap holds about 12 hours of streaming, and far longer idle, when only
+the scalars are written and compress well.
+
+**Requests.** `TelemetryUsage`: the folder, bytes, chunk count, oldest and newest time on disk,
+the cap, and the live window's span and oldest row. `TelemetryExport { from_ms, to_ms, format,
+path, series }` writes the range (open-ended when unset) as CSV (a header `t_ms,track,<series>`,
+then a row per sample filling its own track's columns) or JSON (`{"format":
+"openloop-telemetry", "version": 1, "series": [...], "tracks": [{"id", "rate_hz", "columns"}],
+"rows": [[track index, t_ms, values...]]}`), streamed row by row from the chunks, or from the
+live window when nothing is on disk. `TelemetryDump { from_ms, to_ms, path }` writes a `.tar.gz`
+(ustar headers written by hand, gzip by `flate2`, which `png` already brings in): `manifest.json`,
+`status.json`, `settings.json`, the last 8 MB of `openloopd.log`, the last 1 MB of each app log
+written in the range, the session reports of the range and `telemetry.json`. Both refuse a path
+that is relative, has `..`, lacks the format's extension (`.json`, `.csv`, `.tar.gz` or `.tgz`),
+is in a folder that does not exist, is anything but a regular file, or lies in the cache; they
+write through `<path>.partial` and rename it into place. The desktop app passes the path the
+person chose in a save panel. `TelemetryClear` deletes every chunk and empties the live window.
+
 ## Time
 
 `XrTime` is nanoseconds in the Mac's monotonic clock (`CLOCK_UPTIME_RAW`). Mac-initiated
@@ -111,8 +398,33 @@ pings map it to the headset's clock, keeping the fastest round trip; the mapping
 place, and every time the app sees is in the Mac domain. From R2 S4, `xrWaitFrame` paces the
 app to the headset's vsync, shifted earlier by the measured render, encode, transmit and
 decode latency. Today it paces a local grid at the headset's nominal refresh rate and predicts
-display a constant `PIPELINE_LATENCY_NS` (40 ms) ahead, a figure `openloopd` publishes in each
-session's timing record and also delays the app's sound by.
+display the latency in the session's timing record ahead of each deadline.
+
+**Display latency.** The record starts at `PIPELINE_LATENCY_NS` (40 ms) and is learnt from the
+headset (`openloop_stream::DisplayLatency`): each `ClientStats` of the session in front carries the
+mean lateness of the pictures it showed (first shown minus the display time they were rendered
+for), and `openloopd` folds half of it into the latency, within 10 to 150 ms, republishing the
+record when it moves by 1 ms or more; a new link starts again from 40 ms. Frames are then shown,
+on average, at the time `xrWaitFrame` predicted, and poses located at that time are the ones the
+player holds when they see it. Measured on a Quest 3 over USB networking at 90 Hz (3552x1856 HEVC):
+frame start to encoded about 28 ms, decode 10 to 11 ms, every frame about 24 ms late against 40 ms,
+so the record settles near 64 ms. The app's sound keeps the fixed `PIPELINE_LATENCY_NS`: a moving
+audio delay would be heard. Frame start in telemetry and session reports is the display time less
+the latency in effect.
+
+**Latency file.** Poses for a display time are extrapolated from the newest tracking sample, and
+an app that judges the player's motion against what was on screen (a rhythm game's hits) needs
+to know how far: `openloopd`'s telemetry thread keeps `latency.json` in the state folder
+(`OPENLOOP_LATENCY` moves it; an instance off port 47800 writes it only when that is set) while a
+session runs in front with tracking arriving, rewritten once a second through a `.partial`
+rename and removed when that stops: `{"format": "openloop-latency", "version": 1,
+"updated_unix_ms", "display_latency_ms", "lateness_ms", "sample_age_ms", "pose_lag_ms"}`.
+`sample_age_ms` is the mean of now minus the newest sample's time over the last second
+(negative while the sample is the headset's own prediction ahead of now), `lateness_ms` the
+headset's latest mean (0 once older than 3 s), and `pose_lag_ms` the display latency plus both,
+never negative: how far behind the player a pose the app is given can be when its frame is seen.
+Measured as above it is about 56 ms. An app reads it as a hint, checks `updated_unix_ms` is
+recent and treats a missing file as no streaming; it is no part of OpenXR.
 
 ## Audio
 
@@ -120,16 +432,18 @@ session's timing record and also delays the app's sound by.
 private, stereo-mixdown Core Audio process tap on its PID, taken from the audit token of the
 app's NSXPC connection and carried by a private aggregate device (`openloop-audiotap`). The tap
 is `CATapMutedWhenTapped`: the Mac is silent only while `openloopd` reads it, so the speakers come
-back by themselves if `openloopd` stops. The IOProc only copies into a pre-allocated ring stamped
+back by themselves if `openloopd` stops. With `play_on_mac` (`--play-on-mac`) it is `CATapUnmuted`,
+and the app plays on the Mac as well. The IOProc only copies into a pre-allocated ring stamped
 with the capture time as `XrTime`; one non-real-time thread makes every other HAL call, since
 each can stall for tens of seconds. Capture follows the session begun last: the next session's
 app replaces it, and it stops when that session ends or its app's connection dies.
 
 Each 5 ms packet is to be heard `PIPELINE_LATENCY_NS` (`openloop-stream`) after its capture, on
 the headset's clock. A video frame is put on the headset's clock by the same mapping, and its
-display time is the same latency after its frame deadline: `openloopd` publishes the latency in
-each session's timing record and `xrWaitFrame` adds it to every predicted display time. Sound
-and picture of one app tick therefore line up, apart from the app's own mix-to-capture time.
+display time is the session's display latency after its frame deadline (§ Time), which starts at
+the same figure and follows what the headset measures. Sound and picture of one app tick line up
+while the two agree, apart from the app's own mix-to-capture time; when frames take longer than
+`PIPELINE_LATENCY_NS` to reach the eye, the picture trails the sound by the difference.
 The protocol carries only the headset's rate and channel count, so when the tap's rate differs
 `openloopd` converts it with a windowed sinc band-limited to the lower rate, and the headset's
 resampler only trims clock drift. A stream opens with `AudioStart` (again on every new link),
@@ -168,21 +482,104 @@ One session protocol with prioritized channels runs over either link:
 | bulk     | Mac → Quest  | reliable, lowest priority                 |
 | haptics  | Mac → Quest  | high priority                             |
 
-- **USB:** Android Open Accessory over IOKit, with a native ADB transport as the
-  fallback if the Quest firmware blocks AOA. Lossless, so no FEC; higher bitrate.
+- **USB:** USB networking (CDC-NCM, which Horizon OS gives an app that calls
+  `ConnectivityManager.requestNetwork` with `TRANSPORT_USB`), with an `adb reverse` tunnel as
+  the fallback. Lossless, so no FEC; higher bitrate.
 - **Wi-Fi:** UDP with FEC and selective retransmit, adaptive bitrate, Bonjour
   discovery.
 
-Today USB is one TCP stream through `adb reverse` to `127.0.0.1:47800`
-(`openloop_protocol::USB_PORT`). Messages go whole, so priority works only between them: a video
-frame waits for every audio packet, haptic and control message already waiting for the link,
-but nothing interrupts a frame being written. At the measured ~250 MB/s of the tunnel, a
-500 KB keyframe holds the link for about 2 ms. `openloopd` keeps the tunnel up while a headset is attached: the adb server pushes
+Today USB is one TCP stream to port 47800 (`openloop_protocol::USB_PORT`), over USB networking
+or through `adb reverse` to `127.0.0.1:47800`. Messages go whole, so priority works only
+between them: a video frame waits for every audio packet, haptic and control message already
+waiting for the link, but nothing interrupts a frame being written. At the measured ~250 MB/s
+of the tunnel, a 500 KB keyframe holds the link for about 2 ms. `openloopd` keeps the tunnel up while a headset is attached: the adb server pushes
 the device list (`host:track-devices`), so nothing polls while none is, and for each device
 `openloopd` runs the SDK's `adb reverse tcp:47800 tcp:<its port>`, re-checked every few seconds
 because Android drops it whenever USB or adb resets. With no adb server running it starts one.
-`OPENLOOP_USB_PORT` moves the Mac's listener off 47800 (`0`: any free port), which is how tests
-stay away from a real headset; adb is then left alone.
+`OPENLOOP_USB_PORT` moves the Mac's listeners off 47800 (`0`: any free port), which is how tests
+stay away from a real headset; adb and USB networking are then left alone.
+
+**USB networking.** Meta documents it for Horizon OS apps
+(developers.meta.com/horizon/documentation/android-apps/usb-networking): the app requests a
+network with `TRANSPORT_USB`, removing `NET_CAPABILITY_INTERNET` and `NET_CAPABILITY_TRUSTED`;
+the headset asks its user once, in a dialog shown only while the app is in the foreground; the
+headset then presents a CDC-NCM function, which macOS's own driver makes an `en` interface of,
+and the link between them is IPv6 link-local. No developer mode is needed for it, though
+installing the APK still is.
+- **The Mac only listens.** `openloopd` finds the interface whose USB device in the I/O Registry
+  has Meta's `idVendor` (0x2833), and binds its own link-local address on it,
+  `[fe80::…%enN]:47800`, never `[::]`; binding to that scoped address is the access control. The
+  interface comes and goes with the cable and the headset's consent, so the listener looks again
+  every second and rebinds, and its accept thread never ends.
+- **The headset finds the Mac** by sending an ICMPv6 echo request to the link's all-nodes group,
+  `ff02::1%<interface>`, from an unprivileged ping socket. The link is point-to-point, so the one
+  answer that is not the headset's own comes from the Mac's kernel, from its link-local address.
+  `openloopd` sends nothing onto the link and only accepts TCP, which Apple's TN3179 exempts from
+  Local Network Privacy; that matters because `openloopd` is a launchd agent, which the daemon
+  exemption does not cover. So there is no Bonjour, no responder and no Info.plist key.
+- **The headset picks the route.** It dials USB networking once the Mac has been found there and
+  falls back to `127.0.0.1:47800` through `adb reverse`; `openloopd` accepts on both and the link
+  opened last serves, as a relaunched headset's already does. The dialog usually resolves after
+  the adb link is up, so while it runs over adb the headset dials the Mac over USB networking at
+  each probe (every 5 s), and only once that connects hands the new stream to its link and shuts
+  the adb one; the Mac replaces the adb link as soon as it accepts. When nothing on the Mac
+  listens there (`--no-ncm`, the in-process runtime, a listener not yet bound) the dial is
+  refused and the adb link is left alone. Links over USB networking that end within 10 s three
+  times in a row (a path that connects but does not carry the stream) leave that network to adb
+  until it changes. `debug.openloop.link` (`auto`, `adb` or `ncm`) forces one route; `ncm` has
+  no fallback.
+- **The request** is made once each time the session becomes ready, so focus moving to the
+  dialog and back never asks again, and is held while the app runs, so an unplugged network comes
+  back to it. If it has brought neither a network nor a link in 30 s it is given back, in case
+  holding it is what keeps the headset off the Mac, and asked again only when the app is next
+  opened. A refused or dismissed dialog ends the request without telling the app, so one that
+  has brought no network while adb serves is made again on a later entry into the foreground,
+  once it is 30 s old (so a dialog that itself restarts the session is not asked twice). JNI
+  calls a plain `ConnectivityManager.NetworkCallback` and polls `getAllNetworks`, so no Java is
+  needed; sockets are bound to the network with `android_setsocknetwork`, or used unbound,
+  their scoped address still picking the interface, if that fails. All of it runs on its own
+  thread; the render thread only stores the session's focus in atomics.
+- **A pulled cable closes nothing,** so both ends drop a link that has been silent for 3 s. Each
+  write on the headset's socket blocks for at most 50 ms, so a send from the render thread waits
+  at most about 100 ms: any pong the net thread is writing under the writer's lock, then its
+  own. A send cut short shuts the socket, since what follows a partial message would not frame.
+  That lock on the render thread's send predates USB networking and is still at odds with
+  § Real-Time Paths in `AI.md`; the stats thread's once-a-second `ClientStats` takes it too.
+- USB networking is `openloopd`'s alone: the in-process runtime listens only on loopback. It is
+  off unless the port is 47800 or `--ncm-interface` names an interface (any one, `lo0` included,
+  without the Quest check), and `--no-ncm` or `OPENLOOP_NCM=off` turns it off. The headset
+  protocol has no authentication, so `--ncm-interface` on a shared network such as Wi-Fi lets
+  anything on it take the headset's place; `openloopd` logs a warning for any interface but
+  loopback. An adb link that lasts 30 s without USB networking logs, once, what the Mac needs:
+  the headset's approval, the accessory allowed on the Mac while it is unlocked, and a replug if
+  the cable went in while it was locked.
+
+### USB networking: first check on hardware
+
+None of this has run on a headset. With the Mac unlocked, run `./scripts/openloopd.sh log` on
+the Mac and `adb logcat -s OpenLoop` for the headset, open the app and allow USB networking.
+
+| Unknown | Check | Success looks like |
+| --- | --- | --- |
+| macOS's CDC-NCM driver binds the function the request brings up | `ifconfig` shows a new `enN`, `status: active`, with an `fe80::` address; `ioreg -r -c IOEthernetInterface -l` shows it under the NCM driver with `idVendor` 10291 (0x2833); `system_profiler SPUSBDataType` shows the headset's new product ID | Mac: `Quest USB network on enN (fe80::…%enN)`, then `headset USB-network listener on [fe80::…%enN]:47800` |
+| The I/O Registry search reaches the USB device from the interface | as above; if the interface is up but openloopd stays silent, run it with `--ncm-interface enN` | the same lines without `--ncm-interface` |
+| adb stays enumerated while the request is held | `adb devices` still lists the headset; openloopd still logs its reverse checks | headset: no `no USB network and no link for 30 s` line |
+| The dialog over an immersive session, whether it is remembered, whether it restarts the session | logcat's session-state lines around the dialog; reopen the app | headset: `asked for USB networking` once per entry, never in a loop |
+| `getAllNetworks` lists the untrusted network to the app that asked | compare with `adb shell dumpsys connectivity` | headset: `USB network up on <iface>, <n> kbps` |
+| Ping sockets reach the Mac through `ff02::1` | `adb shell ping6 -c1 ff02::1%<iface>`; `socketfilterfw --getstealthmode` on the Mac is off | headset: `found the Mac at fe80::…%<iface> in <n> ms` |
+| `android_setsocknetwork` works on this network | none needed: both sockets fall back to unbound | headset: no `cannot bind sockets to the USB network` line |
+| The Mac's firewall and Local Network Privacy | with the firewall on, watch for an "accept incoming connections" prompt for openloopd; System Settings › Privacy & Security › Local Network should not list it | no Local Network prompt |
+| The move off adb | after allowing | headset: `moving the link from adb to USB networking`, `connected to the Mac over USB networking`; Mac: `headset connected over USB networking`; the menu ends in `· USB networking` |
+| Throughput and latency against adb, on USB 2 and USB 3 | session reports with `debug.openloop.link` set to `adb`, then `ncm` | frame loss no worse than over adb |
+| A pulled cable and a replug | pull it mid-stream, then plug it back in while the app runs | both logs drop the link within about 3 s, the picture does not freeze, and USB networking returns without a new dialog |
+| A locked Mac or an accessory not allowed | plug in while the Mac is locked | Mac: the 30 s hint; a replug while unlocked recovers |
+
+If a check fails, the fallbacks considered are, in order: a one-class Java `NetworkCallback`
+loaded from a `classes.dex` (`hasCode="true"`, which the Quest-client rule of no Java sources
+would then give way to), if polling `getAllNetworks` misses the network; finding the Mac with
+a one-shot mDNS query to `ff02::fb`, which the Mac's own mDNSResponder answers, if ping sockets
+are blocked; and last an `openloopd` responder or Bonjour advertisement, which as a launchd
+agent needs `NSLocalNetworkUsageDescription` and the user's Local Network consent.
 
 ## Headsets
 
@@ -199,8 +596,17 @@ Pure Rust plus an `AndroidManifest.xml`: `NativeActivity` via `android-activity`
 through the Khronos Android loader, and `AMediaCodec` decoding into an `AImageReader` whose
 images GLES 3 samples through EGLImages, without copies. Each eye is drawn into a swapchain the
 size of the stream's eye, texel for texel (see [Video quality](#video-quality)). OpenLoop's menu is
-a cylinder layer (a quad where the runtime lacks cylinders). The APK is packaged with the SDK
-command-line tools, without Gradle. The few Android features that are Java-only (USB accessory,
+a cylinder layer (a quad where the runtime lacks cylinders). The controller that last pulled its
+trigger points at it: a beam runs from that controller's aim pose to where the ray meets the
+panel (1.5 m into the room on a miss, stopped at the panel's surface so it never runs behind the
+panel), and a ring with a dot marks the spot, tightening while the trigger is held. The beam is a
+quad layer submitted after the menu's, so the compositor draws it over the panel at its true
+depth in both eyes and reprojects it with the latest head pose; the quad turns about its length
+to face the viewer, and its picture (soft edges, a bright core, fading in at the hand and out
+towards the far end) is painted once at start. The ring is drawn by the shader that already
+copies the menu's canvas into its swapchain each frame, so moving it never re-rasterises the
+canvas. Both show only while the menu is open and the pointing controller is tracked. The APK is packaged with the SDK
+command-line tools, without Gradle. The few Android features that are Java-only (USB networking,
 multicast lock, system keyboard) are reached through JNI from Rust; there are no Java or Kotlin
 sources.
 
@@ -293,7 +699,23 @@ MoltenVK are out of scope until the Metal path is complete.
 ## Testing
 
 - `cargo test` never touches a headset: the runtime's unit tests run without a listener, and
-  link tests bind ephemeral ports.
+  link tests bind ephemeral ports on loopback. The USB-networking tests bind `::1` and
+  `fe80::1%lo0` from a scripted interface finder, including one `openloopd`-shaped headset
+  reached both ways at once (`packages/rust/stream/tests/routes.rs`); the headset's route rules
+  (`apps/quest/src/route.rs`) are tested on the Mac.
+- The app library is tested with short shell scripts as its apps: start, one run at a time, an
+  exit's status recorded, SIGTERM and the SIGKILL after it, icons from generated PNGs and from
+  the JPEG and ICNS `sips` makes of them. `apps/openloopd/tests/control.rs` registers, lists,
+  launches, stops and removes apps on a test instance (its own socket, settings, `apps.json`,
+  app-log folder and runtime manifest, on a free loopback port) through the control API and
+  `openloopd apps`, while `openloop-fake-headset` checks that `Library` and `AppIcon` arrive
+  after its hello and that its `LaunchApp` and `StopApp` work and fail with an `AppNotice`.
+- Telemetry is tested in parts (the live window's polling and thinning, chunks written, cut short,
+  read across catalogs and evicted by size, the export formats, the tar archive read back by
+  `tar`, the yaw, pitch and roll, the rates, `ClientStats` on the wire and the headset's report
+  building) and whole: `apps/openloopd/tests/telemetry.rs` runs a test instance with its own
+  cache while `openloop-fake-headset` streams tracking and sends `ClientStats` once a second, and
+  polls, exports, dumps, caps and clears through the control API.
 - `scripts/e2e.sh` runs Khronos's `hello_xr` on this checkout's runtime while
   `openloop-fake-headset` stands in for the Quest on a port the kernel picks, in two modes:
   - **in-process** (`OPENLOOP_INPROCESS=1`, `OPENLOOP_USB_PORT=0`): 10 s of `hello_xr`, the fake
@@ -311,15 +733,16 @@ MoltenVK are out of scope until the Metal path is complete.
   per session; and unless the sound arrives as the tone it was, in packets with no gap in
   sequence or frames, spaced by their frames, each due about the pipeline latency after it was
   captured, and the dead app's sound stops with `AudioStop`.
-  Neither touches adb, port 47800, the installed `openloopd`, Core Audio or a running app.
+  Neither touches adb, port 47800, the installed `openloopd`, Core Audio, a running app, nor any
+  network interface but loopback.
 
 ## Today
 
 R2 is at stage S2: `openloopd` owns the headset and plays the app's sound in it.
-- `openloopd` (`apps/openloopd`) runs the link, the adb tunnel, clock sync, the profile, focus,
-  recenter, haptics and audio. It publishes tracking (already on the Mac's clock), the clock
-  mapping and the session's levels into each session's region, and beats its heartbeat every
-  100 ms.
+- `openloopd` (`apps/openloopd`) runs the link (USB networking and the adb tunnel), clock
+  sync, the profile, focus, recenter, haptics and audio. It publishes tracking (already on the
+  Mac's clock), the clock mapping and the session's levels into each session's region, and
+  beats its heartbeat every 100 ms.
 - The runtime still composites and encodes with VideoToolbox in the app's process (S3 moves
   that), and pushes each access unit into its session's ring. `openloopd` sends the session begun
   last: it puts each display time on the headset's clock, opens every stream with a
@@ -334,6 +757,15 @@ R2 is at stage S2: `openloopd` owns the headset and plays the app's sound in it.
   video forwarder; neither is real-time yet (S5).
 - `openloopd` writes a JSON report per session to `~/Library/Logs/OpenLoop/sessions/`, including what
   became of its sound.
+- `openloopd` reads its settings file and serves the [Control API](#control-api); the API has
+  run against test instances only (`apps/openloopd/tests/control.rs`), not yet against the
+  installed agent or the desktop app.
+- `openloopd` records [Telemetry](#telemetry) and serves it to the control API. It has run against
+  test instances and the fake headset only; the Quest client's `ClientStats` (decode, display,
+  battery and thermal numbers) builds and is unit-tested but has not yet been read from a headset.
+- `openloopd` serves the [App library](#app-library) to the control API, `openloopd apps` and the
+  headset. It has run against test instances and the fake headset only: no app has yet been
+  started from the headset, nor brought to the front of a real session.
 - `xrWaitFrame` still paces a local grid (S4) and no thread is real-time (S5). A `openloopd` that
   exits takes its sessions with it: the runtime queues `XR_SESSION_STATE_LOSS_PENDING` and the
   session's frame calls return `XR_SESSION_LOSS_PENDING` until the app destroys it. An app that
@@ -360,15 +792,16 @@ openloop/
 │   ├── runtime/        openloop-runtime       — the runtime dylib the loader loads
 │   ├── ipc/            openloop-ipc           — runtime ↔ openloopd contract
 │   ├── audiotap/       openloop-audiotap      — Core Audio process-tap capture for openloopd
+│   ├── control/        openloop-control       — openloopd ↔ desktop app control API
 │   ├── playout/        openloop-playout       — the headset's audio playout, host-testable
 │   ├── fake-headset/   openloop-fake-headset  — scripted headset client for tests
 │   └── e2e/            openloop-e2e           — the end-to-end check behind scripts/e2e.sh
 ├── apps/openloopd/       openloopd              — the per-user agent that owns the headset
 ├── apps/quest/         openloop-quest         — the Quest client
+├── apps/openloop-app/  openloop-app           — the desktop app (Tauri), outside default-members
 ├── examples/godot/     stock Godot projects, the developer-facing acceptance test
 ├── scripts/            SDK build, bindings, run, e2e, Quest packaging
 ├── third_party/        Khronos OpenXR-SDK-Source (pinned submodule)
 └── docs/
 ```
 
-The menu-bar app arrives in R7.

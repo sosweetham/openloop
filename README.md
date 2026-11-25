@@ -84,7 +84,7 @@ Pre-release. Build from source. Planned work is tracked in the repository's
   2352x2464, 1.4 times the Quest 3's recommended size, and at 90 Hz the stream carries
   1776x1856 per eye.
 - **openloopd, a background service that owns the headset.** A per-user launchd agent with no
-  Dock icon runs the USB tunnel, clock sync, tracking, recentring, input focus and haptics, and
+  Dock icon runs the USB link, clock sync, tracking, recentring, input focus and haptics, and
   writes a report for each session. An app that crashes does not drop the headset link, and the
   next app takes the headset over.
 - **The app's sound in the headset.** openloopd captures the sound of the app in front with a
@@ -97,21 +97,40 @@ Pre-release. Build from source. Planned work is tracked in the repository's
   interaction profiles.
 - **An in-headset menu.** Holding the left controller's menu button opens OpenLoop's menu (a
   short press still reaches the app). It recentres the view and switches passthrough and the
-  headset's sharpening. While it is open the app loses input focus, so apps can pause.
+  headset's sharpening, and its status line says whether the headset is connected and which
+  way (`· adb` or `· USB networking`). While it is open the app loses input focus, so apps can
+  pause.
 - **Stock Godot.** A Godot 4.7 project with OpenXR enabled runs with no OpenLoop-specific code;
   [`examples/godot/hello`](examples/godot/hello) is the acceptance test.
 - **Tests without a headset.** `cargo test`, and `scripts/e2e.sh`, which runs `hello_xr`
   against a scripted fake headset, both inside the app and through openloopd.
 
+### Built, not yet checked on a headset
+
+- **USB networking.** The Quest app asks Horizon OS for USB networking (CDC-NCM over the same
+  cable) and streams over it when it is up, keeping the `adb reverse` tunnel as the automatic
+  fallback. It is built and tested on the Mac only; no session has run over it yet, so it
+  stays out of the list above until one has. Installing the app, reading its log and setting
+  its options still need developer mode and `adb` either way.
+- **The desktop app** (`apps/openloop-app`, see [Desktop app](#desktop-app)): openloopd's state,
+  the headsets, the connection and audio settings, the running apps and the log, in a window and
+  a menu-bar icon. It has run only against the mock openloopd so far.
+- **The app library** (see [App library](#app-library)): apps and scripts registered with
+  openloopd, which the OpenLoop app in the headset lists with their icons and starts, stops and
+  brings to the front on the Mac. It is tested against a fake headset only.
+
 ### Not yet
 
 - Wi-Fi. USB-C is the only link.
 - Frame pacing locked to the headset's display. `xrWaitFrame` paces a local timer at the
-  headset's refresh rate and predicts a fixed 40 ms latency.
+  headset's refresh rate; it predicts display the latency the headset reports frames reaching
+  the eye in (40 ms until it reports, learnt from then on), and `openloopd` keeps how far poses
+  can lag that moment in `latency.json` for apps that judge motion against the picture
+  (docs/ARCHITECTURE.md § Time).
 - Compositing and encoding inside openloopd: today they run in the app's process. There are
   no real-time threads yet, and restarting openloopd ends running sessions.
-- A menu-bar app, an in-headset launcher, pairing, and registering OpenLoop as the system's
-  OpenXR runtime. Today apps are started through `scripts/run.sh`.
+- Pairing, and registering OpenLoop as the system's OpenXR runtime. Apps are started through
+  `scripts/run.sh` or the [app library](#app-library).
 - Measured motion-to-photon latency, hand tracking, Vulkan apps (through MoltenVK), the
   Mac-window headset simulator and the OpenXR conformance test suite.
 
@@ -273,7 +292,15 @@ Connect the headset by USB-C, put it on, and allow USB debugging for this Mac wh
 
 The first run also builds the Khronos loader for Android (`scripts/quest-loader.sh`, into
 `build/quest-loader`). The app is packaged without Gradle as `build/openloop-quest.apk` and signed
-with your debug key.
+with your debug key. Installing it needs developer mode and `adb`, whichever way the app then
+reaches the Mac.
+
+When the app opens, the headset asks whether to allow USB networking. Allow it, and allow the
+accessory on the Mac if macOS asks: the app then streams over USB networking, and otherwise keeps
+using the `adb reverse` tunnel. The question shows only while the app is in front. If you refuse
+it or miss it, the app keeps streaming over adb and asks again the next time you leave the app
+and come back to it, at least 30 s later; `adb shell am force-stop openloop.quest`, then opening
+the app, asks at once. Whether the headset remembers your answer has not been checked yet.
 
 If your Android SDK is not in `~/Library/Android/sdk`, set `ANDROID_HOME`, and also
 `ANDROID_NDK_HOME`, because `scripts/quest-loader.sh` looks for the NDK only there or in the
@@ -284,7 +311,8 @@ environment each time.
 ### 5. Run an OpenXR app
 
 Open OpenLoop on the headset. It is in the app library under Unknown Sources. Keep the headset
-connected; openloopd keeps the USB tunnel up while it is attached. Then, on the Mac:
+connected; openloopd keeps the `adb reverse` tunnel up while it is attached and listens on the
+headset's USB network whenever there is one. Then, on the Mac:
 
 ```sh
 ./scripts/run.sh build/openxr-sdk/src/tests/hello_xr/hello_xr -g Metal
@@ -334,14 +362,41 @@ openloopd restarted without it, the next time `scripts/run.sh` runs.
 
 ## Settings
 
+openloopd keeps its own settings in `~/Library/Application Support/OpenLoop/settings.json`, which
+the [desktop app](#desktop-app) writes; `OPENLOOP_SETTINGS` moves the file. A missing file, or a
+missing field, means the default:
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `audio` | `tap` | `tap` (the app in front, captured once `audio-permission` has passed), `synthetic` (a 440 Hz tone) or `off` (the sound stays on the Mac) |
+| `play_on_mac` | `false` | With `tap`, the app is heard on the Mac as well as in the headset |
+| `adb` | `true` | Keep the `adb reverse` tunnel up on every attached headset |
+| `usb_network` | `true` | Listen on the headset's USB network |
+| `usb_port` | `47800` | The headset's port; on any other, adb and USB networking are left alone |
+| `ncm_interface` | none | Listen for USB networking on this interface instead of the Quest's own; never a shared network such as Wi-Fi |
+| `telemetry_cache_mb` | `200` | The most the telemetry cache (`~/Library/Caches/OpenLoop/telemetry`) keeps on disk, in MB; the oldest goes first, and `0` keeps only the last 10 minutes in memory. Applies at once, without a restart |
+
+openloopd reads the file when it starts. The variables below that `scripts/openloopd.sh` turns
+into flags (`OPENLOOP_AUDIO`, `OPENLOOP_USB_PORT`, `OPENLOOP_NCM`), and any flag in the plist,
+win over the file for as long as they are set; `openloopd --help` lists the flags. A change saved
+from the app takes effect when openloopd restarts, which the app offers to do; only
+`telemetry_cache_mb` applies at once.
+
 | Variable | Read by | Effect |
 | --- | --- | --- |
 | `OPENLOOP_SIGN_IDENTITY` | `scripts/openloopd.sh` (also through `run.sh` and `e2e.sh`) | The certificate that openloopd is signed with |
 | `OPENLOOP_RENDER_SCALE` | the app's process | Eye render size relative to the headset's, from 0.5 to 2.0; default 1.4 |
 | `OPENLOOP_AUDIO` | `scripts/openloopd.sh install` and `ensure` (so also `scripts/run.sh`); keep it set in your environment | `tap` (default), `synthetic` (a 440 Hz tone for every app, for tests) or `off` |
-| `OPENLOOP_USB_PORT` | `scripts/openloopd.sh install` and `ensure` (keep it set, as for `OPENLOOP_AUDIO`), or the app with `OPENLOOP_INPROCESS=1` | Moves the headset listener off port 47800 (`0`: any free port) and leaves adb alone; for tests |
+| `OPENLOOP_USB_PORT` | `scripts/openloopd.sh install` and `ensure` (keep it set, as for `OPENLOOP_AUDIO`), or the app with `OPENLOOP_INPROCESS=1` | Moves the headset listeners off port 47800 (`0`: any free port) and leaves adb and USB networking alone; for tests |
+| `OPENLOOP_NCM` | `scripts/openloopd.sh install` and `ensure` (keep it set, as for `OPENLOOP_AUDIO`), which turn `off` into openloopd's `--no-ncm`; also openloopd itself, from its own environment | `on` (default) or `off`: openloopd does not listen on the headset's USB network, so the headset stays on adb (it still tries USB networking, which the Mac refuses) |
+| `debug.openloop.link` | the Quest app, once when it starts: `adb shell setprop debug.openloop.link adb`, then `adb shell am force-stop openloop.quest` and open the app again | `auto` (default: USB networking when it is up, else adb), `adb` (never USB networking: no question, nothing asked of Android) or `ncm` (USB networking only, with no adb fallback: the headset waits while USB networking is down); for comparing the two |
 | `OPENLOOP_INPROCESS=1` | `scripts/run.sh` | Runs the headset link inside the app, as before openloopd. Stop openloopd first (`scripts/openloopd.sh stop`). Kept for comparisons |
 | `OPENLOOP_SERVICE` | the app's process | Connects the runtime to another openloopd Mach service; used by tests |
+| `OPENLOOP_CONTROL_SOCKET` | openloopd, the desktop app and its mock | Moves the control socket that the desktop app talks to openloopd over; for tests and the mock |
+| `OPENLOOP_SETTINGS` | openloopd and the desktop app | Moves openloopd's settings file; for tests and a second instance |
+| `OPENLOOP_APPS` | openloopd | Moves the app library's file (default `apps.json` beside the settings); for tests and a second instance |
+| `OPENLOOP_TELEMETRY` | openloopd | Moves the telemetry cache (default `~/Library/Caches/OpenLoop/telemetry`); for tests and a second instance |
+| `OPENLOOP_RUNTIME_JSON` | openloopd, from its own environment | The OpenXR runtime manifest the library's apps get as `XR_RUNTIME_JSON`; by default the checkout's `build/openloop_runtime.json` (which `scripts/run.sh` writes), else one openloopd writes for the checkout's built runtime |
 | `ANDROID_HOME`, `ANDROID_NDK_HOME` | Quest scripts, openloopd | Android SDK and NDK; default `~/Library/Android/sdk` and its newest NDK |
 | `DEVELOPER_DIR` | build scripts | The Xcode to build with; default `/Applications/Xcode.app/Contents/Developer` |
 
@@ -361,6 +416,133 @@ Every `scripts/openloopd.sh` command is safe to repeat.
 | `sign <from> <to>` | Copy a openloopd binary and sign it as openloopd |
 | `audio-permission` | Once, at the Mac: the System Audio Recording prompt |
 | `audio-check` | Capture a 3 s test tone through the installed openloopd |
+
+## Desktop app
+
+`apps/openloop-app` is OpenLoop's desktop app, built with [Tauri](https://tauri.app) so the same
+app can serve the hosts that come after macOS. It lives in the menu bar and never takes a Dock
+slot: the icon's menu shows how the headset is linked (over adb, over USB networking, or not at
+all), opens the window and restarts openloopd. Closing the window leaves the app in the menu bar;
+Quit is in the icon's menu.
+
+The window has a sidebar of pages: Overview (openloopd's state, the headset in 3D and the link at a
+glance), Headsets (every headset the Mac can see), Library (the apps the headset can start and the
+OpenXR apps running), Connection, Audio, Log and Telemetry, with Settings at the foot (light, dark or the Mac's appearance; the
+app's version, its licence and the credits for everything it ships, read from
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) when the app is built). The sidebar marks how the headset is linked, how many apps run
+and which page holds a setting waiting for a restart; ⌘1 to ⌘7 and ⌘, choose a page, ⌃⌘S folds the
+sidebar to icons (a narrow window does that by itself), and the window reopens on the page it was
+left on. A saved setting that needs a restart keeps a banner over every page until openloopd
+restarts.
+
+The 3D headset is "Oculus Quest 3" by AVILOV (CC BY 4.0; the credit is in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and on the Settings page), simplified and
+recompressed into `apps/openloop-app/src/assets/models/quest3.glb` (about 39,000 triangles, 370 KB).
+It lights up in the link's colour, breathes while the headset tracks, turns when dragged, and draws
+frames only while it moves and is on screen; with reduced motion it holds still. To make the file
+again from the original download (the glTF zip from its Sketchfab page, which needs a Sketchfab
+account):
+
+```sh
+scripts/app-model.sh ~/Downloads/oculus_quest_3.zip                  # headset and Touch Plus controllers
+scripts/app-model.sh ~/Downloads/oculus_quest_3.zip --no-controllers # the headset alone
+```
+
+It welds and simplifies the model to `--triangles` (40,000), resizes its textures to
+`--texture-size` (1024) as WebP and compresses the geometry with meshopt; `--list` prints the
+model's parts. A checkout without the file still builds, and the window shows an icon instead.
+
+The Telemetry page charts openloopd's [telemetry](docs/ARCHITECTURE.md#telemetry) live, four times
+a second while the page and the window show: the link (round trip, throughput per lane, waits),
+the video (frames submitted, sent and displayed, frames lost, bitrate, frame timing), the headset
+(battery, charging and temperature, render rate, display period, audio buffered and underruns),
+the audio, the tracking, and the pose of the head and both controllers with their buttons and
+thumbsticks. Under the pose charts, the headset and the two Touch Plus controllers, cut from the
+same 3D model, stand over the floor turned as they are now (orientation only: the head's pose and
+each controller's grip pose, seen from behind so left is left); a part with no pose holds still,
+faded, marked "No pose data". It draws a frame only when an orientation changes, so nothing while
+paused, hidden or scrolled away. Each chart reads out the newest value and the window's minimum, mean and maximum,
+shows exact values under the pointer, leaves a gap where there was no value, and hides a series
+when its name is clicked; the window is 30 s, 2 minutes or openloopd's whole 10 minutes, and Pause
+holds it still. Under the charts, the page shows what openloopd keeps on disk and sets how much
+(0 keeps only the last 10 minutes, in memory; the change applies at once), exports the last 10
+minutes, the last hour or everything kept as CSV or JSON, saves a bug report (`.tar.gz`), and
+deletes the cache after asking. Files go where you choose in a save panel, and the page shows
+the path openloopd wrote. The charts are drawn with [Layer Cake](https://layercake.graphics).
+
+The window's Library lists the apps the headset can start on the Mac. Add app registers one: an
+app bundle (`.app`) or a program or script, with its arguments (one per line), and for a program
+its working folder and environment variables, an icon, a name and an id. Each app starts with
+OpenLoop as its OpenXR runtime unless you turn that off. openloopd keeps the library
+(`OPENLOOP_APPS` moves its file), the OpenLoop app in the headset lists it, and the window and the
+menu-bar icon's Launch menu start apps from the Mac too; the window also edits and removes them.
+A running app is marked Running (and In front when the headset shows it); one openloopd started
+offers Bring to front and Stop in place of Launch, and one started some other way says to quit it
+on the Mac.
+
+OpenXR apps running that are not in the library are listed above it, under "Running, not in
+library": Add to library reads the running app (its program or bundle, arguments and working
+folder) and opens the Add form filled in, for you to check and add.
+
+The app talks to openloopd over its control socket (`openloop-control`) and changes only what
+openloopd lets it change. A setting that needs a restart says so, and the window offers to
+restart openloopd, which drops the headset's link for a moment.
+
+It needs Node.js 24 and [pnpm](https://pnpm.io) besides the Rust toolchain.
+
+| Command | Does |
+| --- | --- |
+| `scripts/app.sh dev` | Run the app against the installed openloopd, reloading as you edit |
+| `scripts/app.sh build` | Build `OpenLoop.app` into `target/release/bundle/macos` |
+| `scripts/app-model.sh <download.zip> [--no-controllers]` | Make the window's 3D headset from the Sketchfab download |
+| `scripts/app.sh mock [--state <name>] [--period <s>]` | Run the app against a mock openloopd on a scratch socket. It cycles through no openloopd, no headset, an unauthorized headset, a link over adb and a link over USB networking with two apps; `--state` holds one of `no-daemon`, `no-headset`, `unauthorized`, `linked-adb` and `linked-usb`. Its telemetry is synthetic, with a short link drop every 4 minutes, and its exports and bug reports are real files |
+
+`OPENLOOP_CONTROL_SOCKET` moves the control socket, for openloopd and the app alike; the mock
+refuses to start without it, so it never takes the installed openloopd's socket. The app is not
+in the workspace's default members, so `cargo test` does not build it; `cargo build -p
+openloop-app` and `cargo test -p openloop-app` do.
+
+## App library
+
+openloopd keeps a library of apps and scripts that the OpenLoop app in the headset lists, with
+their icons, and starts on the Mac: pick a tile with the trigger to start it, or to bring it to
+the front if it already runs, and use its stop button to quit it. The desktop app's Library
+edits the same list; from a shell or a script, `openloopd apps` does:
+
+```sh
+openloopd apps list
+openloopd apps register --id ID --name NAME [--icon PATH] [--no-openloop-runtime] \
+    (--bundle PATH | --command PROGRAM [--cwd DIR] [--env KEY=VALUE]...) [-- ARGS...]
+openloopd apps launch ID
+openloopd apps stop ID       # SIGTERM, then SIGKILL after 5 s
+openloopd apps remove ID     # refused while the app runs
+```
+
+These talk to the running openloopd over its control socket, so use the installed binary,
+`~/Library/Application Support/OpenLoop/openloopd` (run `scripts/openloopd.sh install` first if
+it predates the library). An id is 1 to 64 of `a-z`, `0-9` and `-`; registering an id again
+replaces that app. `--bundle` starts a `.app`; `--command` runs a program or script (a bare name
+is looked up on `PATH`) in `--cwd`, else the program's folder. Arguments after `--` go to
+either. Every app gets OpenLoop as its OpenXR runtime (`XR_RUNTIME_JSON`) unless
+`--no-openloop-runtime`, so it streams to the headset whichever runtime the Mac has active, and
+its output goes to `~/Library/Logs/OpenLoop/apps/ID.log`. `--icon` takes a PNG, JPEG, ICNS or
+SVG; a bundle shows its own icon without one, and an app with no icon gets a lettered tile.
+
+For example, to start [Kenbu][kenbu], a Godot 4.7 project, from
+the headset with Homebrew's `godot`, from Kenbu's folder:
+
+```sh
+alias openloopd="$HOME/Library/Application\ Support/OpenLoop/openloopd"
+openloopd apps register --id kenbu --name Kenbu --command godot \
+    --icon /Applications/Godot.app/Contents/Resources/GodotLG.icns -- --path "$PWD"
+openloopd apps launch kenbu   # or pick Kenbu in the headset
+```
+
+Kenbu has no icon of its own, so this borrows Godot's; give `--icon` a PNG of the game's
+instead when it has one. Anyone who can reach openloopd's control socket can make it run any
+program, but only your user can; anything that can connect to the headset's port on this Mac
+can start and stop the registered apps. See
+[App library](docs/ARCHITECTURE.md#app-library).
 
 ## Tests
 
@@ -388,6 +570,17 @@ command checks the encode-latency gate on this Mac's media engine. See
 - **The headset does not connect.** `adb devices` should list it as `device`; `unauthorized`
   means the headset is waiting for you to allow USB debugging. openloopd recreates the
   `adb reverse` tunnel every few seconds, and its log says what it sees.
+- **Which way is the headset linked?** The headset menu's status line ends in `· adb` or
+  `· USB networking`. On the Mac, `./scripts/openloopd.sh status` ends with openloopd's last
+  `headset connected over adb` or `headset connected over USB networking` line (or `headset
+  disconnected`), and `./scripts/openloopd.sh log` shows each change as it happens.
+- **The headset stays on adb instead of USB networking.** openloopd's log says which way the
+  headset connected, and after 30 s on adb it says once that USB networking is not up. Allow USB
+  networking in the headset, and allow the accessory on the Mac while the Mac is unlocked; if the
+  cable went in while the Mac was locked, plug it in again. In System Settings › Network the
+  headset's USB network is a network service of its own, which must not be disabled. With the
+  Mac's firewall in stealth mode (`/usr/libexec/ApplicationFirewall/socketfilterfw
+  --getstealthmode`) the headset cannot find the Mac on its USB network. The headset's log (`adb logcat -s OpenLoop`) says what it saw.
 - **Apps on the Mac hang when they start playing sound** after a permission prompt was left
   unanswered. Answer any prompt on screen, then restart the Mac's audio services (or the Mac):
   `sudo killall coreaudiod`, then `sudo launchctl kickstart system/com.apple.audiomxd`. Run
@@ -401,7 +594,7 @@ flowchart LR
         app["OpenXR app<br/>hello_xr, Godot, ..."]
         loader["Khronos OpenXR loader"]
         runtime["libopenloop_runtime<br/>OpenXR API, Metal swapchains,<br/>compositor, HEVC encoder"]
-        openloopd["openloopd, a per-user launchd agent<br/>headset link, adb tunnel, clock sync,<br/>tracking, haptics, sound capture"]
+        openloopd["openloopd, a per-user launchd agent<br/>headset link over USB networking or adb,<br/>clock sync, tracking, haptics, sound capture"]
         app --> loader --> runtime
         runtime <-->|NSXPC setup calls, shared-memory records and rings| openloopd
     end
@@ -417,8 +610,8 @@ flowchart LR
   each frame and encodes it with VideoToolbox; a planned change moves both into openloopd.
 - **openloopd** owns the headset, so an app never does. The runtime reaches it over NSXPC for
   setup calls and through shared memory for everything that happens every frame. openloopd runs
-  the USB link (one TCP stream through `adb reverse`), maps the Mac's clock to the headset's,
-  publishes tracking and captures the app's sound.
+  the USB link (one TCP stream, over USB networking or through `adb reverse`), maps the Mac's
+  clock to the headset's, publishes tracking and captures the app's sound.
 - **The Quest app** is pure Rust. It decodes each frame with MediaCodec and submits it with the
   pose it was rendered for; the headset's compositor does lens distortion and reprojection.
   AAudio plays the sound at the time it is due.
@@ -441,6 +634,7 @@ openloopd contract, time, audio, transports, headsets and video quality.
 | `packages/rust/openxr-abi`, `openxr-gen` | OpenXR C types and the runtime's dispatch table, generated from the Khronos headers and registry |
 | `packages/rust/fake-headset`, `e2e` | The scripted headset and the end-to-end check behind `scripts/e2e.sh` |
 | `apps/openloopd` | openloopd, the per-user agent that owns the headset |
+| `apps/openloop-app` | The desktop app: a Tauri shell and a Svelte window, and a mock openloopd for working on it |
 | `apps/quest` | The Quest app |
 | `examples/godot` | Stock Godot projects, the developer-facing acceptance test |
 | `scripts` | SDK build, bindings, run, openloopd, Quest packaging and the end-to-end check |

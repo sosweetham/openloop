@@ -19,9 +19,11 @@ The process model, frame path, clock domains and transports live in
 [`docs/ROADMAP.md`](docs/ROADMAP.md). Keep that detail there, not in this file.
 
 **Stack at a glance:** Cargo workspace. Rust for the runtime library, the service and
-the Quest client; Metal Shading Language for shaders; Swift only for the menu-bar
-app, never on a real-time path. Khronos's OpenXR SDK is a pinned submodule under
-`third_party/`, built by `scripts/openxr-sdk.sh` into `build/`.
+the Quest client; Metal Shading Language for shaders; the desktop app is Tauri (a Rust
+shell) with a Svelte 5 + TypeScript window built by Vite and pnpm, so it can follow
+OpenLoop to other hosts, and is never on a real-time path. Khronos's OpenXR
+SDK is a pinned submodule under `third_party/`, built by `scripts/openxr-sdk.sh` into
+`build/`.
 
 **The one Objective-C file** is `packages/rust/ipc/objc/OpenLoopIPC.m`: the NSXPC
 `@protocol` between the runtime and `openloopd`, and a C function returning it, compiled
@@ -43,6 +45,7 @@ Objective-C enters the tree.
 | `packages/rust/e2e`             | `openloop-e2e`          | The end-to-end check behind `scripts/e2e.sh`   |
 | `apps/openloopd`                  | `openloopd`             | The per-user agent that owns the headset       |
 | `apps/quest`                    | `openloop-quest`        | The Quest client                               |
+| `apps/openloop-app`             | `openloop-app`          | The desktop app (Tauri), outside `default-members` |
 | `third_party/OpenXR-SDK-Source` | —                     | Khronos loader, headers, `hello_xr`            |
 
 ## Toolchain (required)
@@ -92,3 +95,10 @@ copy of the truth that no compiler checks, and it rots.
 **AI is never to be attributed in commits.** Do not add `Co-Authored-By` lines for
 any AI tool, do not mention Claude/Codex/Gemini/Copilot in commit messages, and do
 not add "Generated with AI" trailers. The human author owns every commit.
+
+## Notes
+
+The reasons behind the code are in `.sloppy/`: a graph of notes, each settling one decision,
+invariant or known issue and pointing at the code it explains, served to agents by `sloppy mcp`
+(`.mcp.json`). Read them before answering why something is the way it is or changing behaviour;
+the note format is [`.sloppy/AGENT.md`](.sloppy/AGENT.md).
