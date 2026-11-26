@@ -9,7 +9,7 @@ tags:
   - video
 title: "Flow: a frame from the Mac app to the headset display"
 created: 2026-11-25T17:18:40.982Z
-updated: 2026-11-26T03:40:49.455Z
+updated: 2026-11-26T04:02:10.981Z
 ---
 
 <!-- block 01M89VEYAQD2KV6Z7262RMKMGC -->
@@ -57,11 +57,13 @@ updated: 2026-11-26T03:40:49.455Z
     {"id":"njj87atspae","type":"text","x":0,"y":360,"width":216,"height":112,"text":"In front, headset ready, not stale?","shape":"decision"},
     {"id":"nmk33r92a49","type":"text","x":264,"y":376,"width":216,"height":80,"text":"No: owe a keyframe; if stale, ask for one","shape":"terminal","cites":[{"note":"did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8903R4479X50CVGH7VN917T","seen":"1e30c2fda5af9e0c"},{"note":"did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8903R5HRJGK3243QENF0DY3","seen":"769c9d8ba552b263"}]},
     {"id":"nfr8r74e4yn","type":"text","x":0,"y":512,"width":216,"height":112,"text":"Stream announced, or a keyframe?","shape":"decision"},
-    {"id":"ngbe69k9ctr","type":"text","x":264,"y":528,"width":216,"height":80,"text":"No: dropped until a keyframe","shape":"terminal","cites":[{"note":"did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8903R5HRJGK3243QENF0DY3","seen":"769c9d8ba552b263"},{"note":"did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632QZ8NFR65FATSY9D9ENM","seen":"c13d7c63115ed2dd"}]}
+    {"id":"ngbe69k9ctr","type":"text","x":264,"y":528,"width":216,"height":80,"text":"No: dropped until a keyframe","shape":"terminal","cites":[{"note":"did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8903R5HRJGK3243QENF0DY3","seen":"769c9d8ba552b263"},{"note":"did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632QZ8NFR65FATSY9D9ENM","seen":"c13d7c63115ed2dd"}]},
+    {"id":"nek4wa217gv","type":"text","x":0,"y":664,"width":216,"height":56,"text":"Yes: on to step 6","shape":"terminal"}
   ],
   "edges": [
     {"id":"n475vf7atf2","fromNode":"njj87atspae","fromSide":"right","toNode":"nmk33r92a49","toSide":"left","toEnd":"arrow","label":"no"},
     {"id":"n5n5chkcwsg","fromNode":"nk5ar2c1hdr","fromSide":"bottom","toNode":"njj87atspae","toSide":"top","toEnd":"arrow"},
+    {"id":"n86vqpkvpjc","fromNode":"nfr8r74e4yn","fromSide":"bottom","toNode":"nek4wa217gv","toSide":"top","toEnd":"arrow","label":"yes"},
     {"id":"naf3z06ygn0","fromNode":"nt06a8s9gr9","fromSide":"bottom","toNode":"n95wntn8n8v","toSide":"top","toEnd":"arrow"},
     {"id":"nnpfzcjs019","fromNode":"nfr8r74e4yn","fromSide":"right","toNode":"ngbe69k9ctr","toSide":"left","toEnd":"arrow","label":"no"},
     {"id":"nycvtxegkmt","fromNode":"n95wntn8n8v","fromSide":"bottom","toNode":"nk5ar2c1hdr","toSide":"top","toEnd":"arrow","label":"yes"},
