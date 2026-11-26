@@ -5,10 +5,6 @@ address: 1c1
 tags:
   - decision
   - ipc
-edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J55H2VH7KDK8X2GS61E
-    label: constrains
-    direction: to
 title: "The tree's one Objective-C file declares the NSXPC protocol and implements nothing"
 created: 2026-11-24T06:14:52.031Z
 updated: 2026-11-25T09:26:17.847Z

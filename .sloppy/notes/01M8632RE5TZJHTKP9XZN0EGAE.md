@@ -5,10 +5,6 @@ address: 1d9c
 tags:
   - app-library
   - decision
-edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632RBH52FQE8SR3KKCFGZR
-    label: constrains
-    direction: to
 title: "Run the bundle's executable, not open -n -W, so openloopd has the app's own pid"
 created: 2026-11-24T06:14:52.613Z
 updated: 2026-11-25T09:26:18.971Z

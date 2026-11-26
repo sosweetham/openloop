@@ -8,10 +8,9 @@ tags:
   - video
 links:
   - did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632RVT6NWP5PN7ZZB6R9W0
-  - did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J5DJNP0THS5DW2SSBWN
 edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J5DJNP0THS5DW2SSBWN
-    label: constrains
+  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632RVT6NWP5PN7ZZB6R9W0
+    label: downscaled to
     direction: to
 title: "Apps render each eye at 1.4 × the headset's size: supersampling antialiases"
 created: 2026-11-24T06:14:53.022Z

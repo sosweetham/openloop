@@ -14,6 +14,9 @@ edges:
   - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8903RCJFJV261PRSWEBYR6F
     label: constrains
     direction: to
+  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632R44RSGCTEJYJ85756GC
+    label: awaits
+    direction: to
 title: "On USB networking the Mac only listens, bound to its own link-local address, never [::]"
 created: 2026-11-24T06:14:52.234Z
 updated: 2026-11-25T09:26:18.389Z

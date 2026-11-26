@@ -5,10 +5,6 @@ address: 1d9d
 tags:
   - app-library
   - invariant
-edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632RBH52FQE8SR3KKCFGZR
-    label: constrains
-    direction: to
 title: "Stop: SIGTERM to the group, SIGKILL 5 s later, reaped only under the registry's lock"
 created: 2026-11-24T06:14:52.634Z
 updated: 2026-11-25T09:26:18.990Z

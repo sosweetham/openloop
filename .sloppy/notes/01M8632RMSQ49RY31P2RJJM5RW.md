@@ -7,9 +7,6 @@ tags:
   - decision
   - telemetry
 edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632RJVEQ01J7P42CZ0GPAS
-    label: constrains
-    direction: to
   - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632SN7C0XCPWEEPWKH4EH3
     label: constrains
     direction: to

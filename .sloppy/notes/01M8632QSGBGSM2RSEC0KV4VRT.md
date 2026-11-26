@@ -6,15 +6,10 @@ tags:
   - decision
   - protocol
   - runtime
-links:
-  - did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J5DJNP0THS5DW2SSBWN
 edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J5CHG9GZJP23Q03YMXT
+  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632RTYHCRDV79DN8KP41TV
     label: constrains
-    direction: to
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J5DJNP0THS5DW2SSBWN
-    label: constrains
-    direction: to
+    direction: from
 title: "The one XrSystem is shaped by the connected headset's profile"
 created: 2026-11-24T06:14:51.952Z
 updated: 2026-11-25T09:26:17.766Z

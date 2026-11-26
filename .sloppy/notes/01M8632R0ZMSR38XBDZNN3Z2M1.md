@@ -11,9 +11,6 @@ edges:
   - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J5B0G7E9FWMHTXAB2XR
     label: implements
     direction: to
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8903RB3SKRH33HNSM1KPB1Y
-    label: constrains
-    direction: to
 title: "Transports: one TCP stream to port 47800, over USB networking or an adb reverse tunnel"
 created: 2026-11-24T06:14:52.191Z
 updated: 2026-11-25T09:26:18.295Z

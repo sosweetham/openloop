@@ -6,10 +6,6 @@ tags:
   - build
   - decision
   - runtime
-edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J5CHG9GZJP23Q03YMXT
-    label: constrains
-    direction: to
 title: "OpenLoop is not installed system-wide: apps get it through XR_RUNTIME_JSON"
 created: 2026-11-24T06:14:51.856Z
 updated: 2026-11-25T09:26:17.569Z

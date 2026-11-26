@@ -6,10 +6,6 @@ tags:
   - decision
   - desktop-app
   - security
-edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J4PB10MVNTAMERJA7EH
-    label: constrains
-    direction: to
 title: "File panels open in Rust, so the webview has no file-system permission"
 created: 2026-11-24T06:14:53.807Z
 updated: 2026-11-25T09:26:20.095Z

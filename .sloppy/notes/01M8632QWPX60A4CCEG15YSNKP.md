@@ -6,9 +6,11 @@ tags:
   - decision
   - ipc
   - real-time
+links:
+  - did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8903R4479X50CVGH7VN917T
 edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J55H2VH7KDK8X2GS61E
-    label: constrains
+  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8903R4479X50CVGH7VN917T
+    label: feeds
     direction: to
 title: "Frames, haptics and encoded video cross in fixed-capacity SPSC rings"
 created: 2026-11-24T06:14:52.054Z

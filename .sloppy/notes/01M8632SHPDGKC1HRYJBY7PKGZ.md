@@ -5,10 +5,6 @@ address: 1h1
 tags:
   - decision
   - desktop-app
-edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J4PB10MVNTAMERJA7EH
-    label: constrains
-    direction: to
 title: The app lives in the menu bar and never takes a Dock slot
 created: 2026-11-24T06:14:53.750Z
 updated: 2026-11-25T09:26:20.077Z

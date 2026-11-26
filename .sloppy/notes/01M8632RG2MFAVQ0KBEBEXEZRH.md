@@ -6,10 +6,6 @@ tags:
   - app-library
   - decision
   - format
-edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632RBH52FQE8SR3KKCFGZR
-    label: constrains
-    direction: to
 title: "Library icons: 128 × 128 RGBA, decoded in-process, other formats through sips"
 created: 2026-11-24T06:14:52.674Z
 updated: 2026-11-25T09:26:19.010Z

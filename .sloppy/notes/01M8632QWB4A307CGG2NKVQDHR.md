@@ -7,9 +7,15 @@ tags:
   - invariant
   - ipc
   - real-time
+links:
+  - did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J5CHG9GZJP23Q03YMXT
+  - did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632QS5FB45PBS1R3NKD3PH
 edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J55H2VH7KDK8X2GS61E
-    label: constrains
+  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J5CHG9GZJP23Q03YMXT
+    label: feeds
+    direction: to
+  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632QS5FB45PBS1R3NKD3PH
+    label: feeds
     direction: to
 title: "Wait-free multi-slot records, not a seqlock or a triple buffer"
 created: 2026-11-24T06:14:52.043Z

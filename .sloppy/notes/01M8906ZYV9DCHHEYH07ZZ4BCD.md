@@ -10,7 +10,7 @@ edges:
     label: sends to
     direction: to
   - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J4VCHVFFTDCPPA2AZ57
-    label: uses
+    label: receives from
     direction: to
   - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8907007HW0V3D7CVG5ATMAH
     label: uses
@@ -40,6 +40,6 @@ The headset side of OpenXR: session lifecycle, tracking and input upload, and pr
 ## What it talks to
 
 - sends to [openloop-stream](sloppy:did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J5DJNP0THS5DW2SSBWN) for tracking, keyframe requests and input focus ([headset.rs\:834](code:apps/quest/src/headset.rs#L834), [headset.rs\:537](code:apps/quest/src/headset.rs#L537))
-- uses [Quest client](sloppy:did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J4VCHVFFTDCPPA2AZ57) for the link's events ([headset.rs\:20](code:apps/quest/src/headset.rs#L20))
+- receives from [Quest client](sloppy:did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J4VCHVFFTDCPPA2AZ57) for the link's events ([headset.rs\:20](code:apps/quest/src/headset.rs#L20))
 - uses [Quest audio](sloppy:did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8907007HW0V3D7CVG5ATMAH) for the AAudio output ([headset.rs\:16](code:apps/quest/src/headset.rs#L16))
 - uses [Quest in-headset menu](sloppy:did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632S8PWV542BD4P0M5B3V7) for the in-headset menu ([headset.rs\:19](code:apps/quest/src/headset.rs#L19))

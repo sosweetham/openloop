@@ -5,6 +5,12 @@ address: 1e2g
 tags:
   - stream
   - video
+links:
+  - did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632QWPX60A4CCEG15YSNKP
+edges:
+  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632QWPX60A4CCEG15YSNKP
+    label: feeds
+    direction: to
 title: "The VideoToolbox encoder: latency first, keyframes on demand"
 created: 2026-11-25T09:22:28.909Z
 updated: 2026-11-25T09:26:01.568Z

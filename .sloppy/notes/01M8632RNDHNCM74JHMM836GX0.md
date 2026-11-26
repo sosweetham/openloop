@@ -7,10 +7,6 @@ tags:
   - invariant
   - security
   - telemetry
-edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632RJVEQ01J7P42CZ0GPAS
-    label: constrains
-    direction: to
 title: Exports and bug-report dumps refuse any path that is not a fresh regular file outside the cache
 created: 2026-11-24T06:14:52.845Z
 updated: 2026-11-25T09:26:19.186Z

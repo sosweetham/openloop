@@ -7,10 +7,6 @@ tags:
   - roadmap
   - runtime
   - transport
-edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J5CHG9GZJP23Q03YMXT
-    label: constrains
-    direction: to
 title: "OPENLOOP_INPROCESS keeps the pre-openloopd path until S5, for comparisons"
 created: 2026-11-24T06:15:55.314Z
 updated: 2026-11-25T09:26:20.629Z

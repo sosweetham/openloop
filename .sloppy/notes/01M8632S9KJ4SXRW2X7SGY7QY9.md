@@ -6,10 +6,6 @@ tags:
   - decision
   - menu
   - quest
-edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632S8PWV542BD4P0M5B3V7
-    label: constrains
-    direction: to
 title: "The laser is a quad layer composited over the menu, so it sits at true depth in both eyes"
 created: 2026-11-24T06:14:53.491Z
 updated: 2026-11-25T09:26:20.001Z

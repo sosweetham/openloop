@@ -6,10 +6,6 @@ tags:
   - decision
   - playout
   - time
-edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J5AP96ZDJ84ND8DX52X
-    label: constrains
-    direction: to
 title: Output timestamps are trusted only once two agree
 created: 2026-11-24T06:14:53.627Z
 updated: 2026-11-25T09:26:20.057Z

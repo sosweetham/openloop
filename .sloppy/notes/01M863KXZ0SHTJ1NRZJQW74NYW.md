@@ -8,10 +8,6 @@ tags:
   - playout
   - quest
   - real-time
-edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J5AP96ZDJ84ND8DX52X
-    label: constrains
-    direction: to
 title: "Received audio is stored by frame, each slot keyed by its frame and schedule, so a reused slot reads as missing"
 created: 2026-11-24T06:24:15.328Z
 updated: 2026-11-25T09:26:20.732Z

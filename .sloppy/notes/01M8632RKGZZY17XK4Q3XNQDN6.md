@@ -6,10 +6,6 @@ tags:
   - format
   - invariant
   - telemetry
-edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632RJVEQ01J7P42CZ0GPAS
-    label: constrains
-    direction: to
 title: "Series ids are a contract and are never reused; no value is NaN, null or empty"
 created: 2026-11-24T06:14:52.784Z
 updated: 2026-11-25T09:26:19.127Z

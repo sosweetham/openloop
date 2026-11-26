@@ -6,6 +6,10 @@ tags:
   - roadmap
   - test-gate
   - testing
+edges:
+  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632QZNXZ9AQT13CA1QYYKN
+    label: judged on
+    direction: to
 title: "Quality gates: a streaming milestone is done when its session report passes, not when it looks right"
 created: 2026-11-24T06:14:54.269Z
 updated: 2026-11-24T06:16:17.039Z

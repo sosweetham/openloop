@@ -8,10 +8,6 @@ tags:
   - menu
   - quest
   - real-time
-edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632S8PWV542BD4P0M5B3V7
-    label: constrains
-    direction: to
 title: "The render thread never sends: library requests go through a one-slot mailbox"
 created: 2026-11-24T06:14:53.516Z
 updated: 2026-11-25T09:26:20.019Z

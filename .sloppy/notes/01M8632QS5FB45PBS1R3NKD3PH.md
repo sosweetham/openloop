@@ -5,10 +5,6 @@ address: 1b6
 tags:
   - decision
   - runtime
-edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J5CHG9GZJP23Q03YMXT
-    label: constrains
-    direction: to
 title: "Interaction profiles: Touch, Touch Plus and simple controller, first suggested one wins"
 created: 2026-11-24T06:14:51.941Z
 updated: 2026-11-25T09:26:17.711Z

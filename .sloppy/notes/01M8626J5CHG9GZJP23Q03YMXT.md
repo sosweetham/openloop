@@ -5,6 +5,8 @@ address: 1b
 tags:
   - overview
   - runtime
+links:
+  - did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632QWPX60A4CCEG15YSNKP
 edges:
   - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J55H2VH7KDK8X2GS61E
     label: uses
@@ -26,6 +28,9 @@ edges:
     direction: to
   - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8906ZXCECZMKS4828XN1QZH
     label: uses
+    direction: to
+  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632QWPX60A4CCEG15YSNKP
+    label: writes
     direction: to
 title: "The runtime: the OpenXR API inside the app's process"
 created: 2026-11-24T05:59:28.684Z

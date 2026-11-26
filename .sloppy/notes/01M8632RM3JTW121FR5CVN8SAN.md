@@ -13,7 +13,8 @@ edges:
     label: specified by
     direction: to
   - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632R01376NMZCS928QYCR8
-    label: related
+    label: capped by
+    direction: to
 title: The telemetry cache is binary OLT1 rows in appended gzip members
 created: 2026-11-24T06:14:52.803Z
 updated: 2026-11-25T09:26:21.138Z

@@ -7,10 +7,6 @@ tags:
   - playout
   - real-time
   - testing
-edges:
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J5AP96ZDJ84ND8DX52X
-    label: constrains
-    direction: to
 title: "The playout ring evicts its oldest slot, so a late reader resumes with the newest audio"
 created: 2026-11-24T06:14:53.597Z
 updated: 2026-11-25T09:26:20.039Z

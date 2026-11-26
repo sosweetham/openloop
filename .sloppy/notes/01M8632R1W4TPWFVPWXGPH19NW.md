@@ -12,9 +12,6 @@ edges:
   - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8626J4VCHVFFTDCPPA2AZ57
     label: constrains
     direction: to
-  - to: did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632R0ZMSR38XBDZNN3Z2M1
-    label: constrains
-    direction: to
 title: "A pulled cable closes nothing, so both ends drop a link silent for 3 s"
 created: 2026-11-24T06:14:52.220Z
 updated: 2026-11-25T09:26:18.351Z
