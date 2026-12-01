@@ -322,11 +322,17 @@ found:
 
 - **Claim** — The claim in one sentence; What makes me believe it; What would change my mind; Draw the mechanism (a drawing)
 - **Question** — The question, sharpened; What hangs on it; Where I've looked
+- **Answer** — The answer, plainly; Who answered, and from what; What it settles
 - **Source** — What it says in my words; Quotes worth keeping, with locators; What I take from it
 - **Objection** — The objection; What survives if I am right
 - **Synthesis** — What the run establishes; What it does not; Where next
 - **Walkthrough** — Start here; The path it takes; Where it can go wrong
 - **Decision** — Where this sits (a compass); Why
+- **Constraint** — What must always hold; Why it must; What it rules out
+- **Environment** — Where it runs; What it provides, and what it asks; Who answers for it
+- **Goal** — The goal in one sentence; How we will know it is met; What it is not
+- **Edge case** — When it happens; What must happen then; What goes wrong if it doesn't
+- **Stack** — What it is built with, at which versions; Why these; What each asks of the code
 
 A **Decision** is the one shape the app reads back: a compass and a section headed "Why"
 together are what make a note one. That pair is where a project's reasoning goes, so write
@@ -352,6 +358,43 @@ all**: hand your writing back to whatever asked for it, and that rule is applied
 side. A tool that writes into `notes/` itself is held to none of this, and what it lands
 on is somebody's writing nothing can give back.
 
+## What must hold
+
+Some notes say what this project keeps to whatever else changes: what it must never do,
+where it runs, what it is for, the cases it has to survive and what it is built with. **The
+people here choose which tags mark those notes, and the choice is written down**:
+`must-hold.json`, beside this file, lists them as `{"v": 1, "tags": [...]}`. A note
+carrying any of them must hold, and so does every requirement on the whiteboard. Read the
+file and those notes before building, and where what you were asked goes against one, cite
+the note and ask whether it changes — never follow either quietly. The file is theirs, so
+it is never yours to write.
+
+Where this graph has no words of its own for them yet, these are the ones the app
+suggests, and the shapes above are written for:
+
+- tags: `constraint`, `environment`, `goal`, `edge-case`, `stack`, `question`;
+- words on a line between two notes, each read from the note the line is drawn from — this
+  one constrains that one, is held by it, answers it, is specified by it, tests it:
+  `constrains`, `held by`, `answers`, `specified by`, `tests`.
+
+A word this graph already uses for the same thing is the better one, and a suggestion is
+never a reason to tag a note twice.
+
+## Questions, and what answers them
+
+A note whose title asks — it ends on a question mark — is a question somebody asked here,
+and a note that answers it cites it, or draws a line to it from itself, labelled `answers`
+where this graph has no word of its own. Before you ask the person anything, look for it
+among the questions already asked: one that is answered is read and cited, never asked
+again, and one that is not says somebody is waiting on it too.
+
+Sloppy keeps what it works out from the notes in `index/`, beside this file: the
+questions asked and the notes answering each (`questions.json`), the notes that must
+hold now (`holds.json`), the notes carrying each tag (`tags.json`) and what each thing
+on the whiteboard cites (`cites.json`). Read them to find a question, a tag or a citation
+quickly. The notes are the truth, and a file there can be a step behind them until the
+app reads them again. **Every file in `index/` is Sloppy's to make, never yours to write.**
+
 ## The Systems whiteboard
 
 `systems/` holds what this project's software IS — its systems, the parts inside them and
@@ -372,6 +415,26 @@ never says why itself. Asked to build a thing it describes, read it there first.
   each case. Then `check_systems` names what still dangles and what is not proven yet.
 - **`read` on a thing's code is a person saying it still holds**, exactly as `read_against`
   is on a note, so it is never yours to write.
+
+## How deep the whiteboard goes
+
+The lowest box on the whiteboard is something with a contract the project owns or runs: a
+service, a module, a class, or a tool the project configures — the proxy a platform runs, the
+broker a queue is built on. Inside one the project wrote go its flows, its states, its edge
+cases and the patterns it uses ("audit runs as a decorator"); single functions and lines stay
+in the code. A box whose code anchor names a single function, or a name inside a module or
+class, is below the floor, and `check_systems` says so.
+
+- **Where it runs is a thing of its own**: an `environment` — a machine, a platform on one —
+  stands on the plane or inside another, and holds the systems and outside things that run
+  there. Move a system into the place it runs; never draw the machine as a system.
+- **What a thing is built with goes in its `uses`**: `[{"name": "Django", "version": "5.1"}]`,
+  each name as the project's manifests and code spell it. What a dependency hides whole —
+  nothing in the project's own code or configuration names it — is listed there too, as
+  `{"name": "asgiref", "peer": true}` under the thing that uses it, and never drawn as a box.
+- **What a tool implies is not yet a fact.** A proxy a platform runs for you, a store a
+  framework brings along: where nothing the project wrote says so, ask the person before you
+  draw it.
 
 ## When asked to build
 
@@ -426,10 +489,10 @@ not somebody reading a note against the code, and nothing you do here writes eit
   it says, and a tag naming the system it is about is wanted for exactly that reason.
 - **A second note about a file that already has one.** Offer a change to the note that
   is there instead.
-- **Anything in the code, unless a build asked you.** Sloppy reads this project and never
-  writes in it, so outside a build the only files to write are the ones in this folder. In a
-  build the code is the point — the folder you were started in is the build's own copy of
-  the project, and the person's own folder is still not yours to touch.
+- **Anything in the code, unless a build asked you.** Sloppy writes in this project only
+  where the person types there, so outside a build the only files to write are the ones in
+  this folder. In a build the code is the point — the folder you were started in is the
+  build's own copy of the project, and the person's own folder is still not yours to touch.
 - **A `ref` twice, or a new one on a note that has one.** A ref is the note for as long
   as it exists, and somebody's link elsewhere is holding it.
 
@@ -471,4 +534,4 @@ enough, and the answer says where it went and why. What it writes lands in this 
 of the change. It writes none of what this file says is not yours: `checked` and
 `read_against`, who a note's owner is, anybody's identity or keys, commits and what
 signs them, and what anybody's profile says.
-<!-- sloppy:agent 4887dd2f -->
+<!-- sloppy:agent f9a40b55 -->

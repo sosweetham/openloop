@@ -1,4 +1,4 @@
-{"systems":1,"system":"nxtgjv16p9s","authors":["did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD"]}
+{"systems":1,"system":"nxtgjv16p9s","authors":["did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD","did:syr:z6MkofhdxKmE23ZUPQ65Lj7SynGSbLsL1ZNc81tgqQhg8h6X"]}
 {"e":"n01pdnp1yge","kind":"step","in":"nz6v577b62s","key":"step-8","name":"Schedules the packet","n":8000,"at":"n48kwt4jcca"}
 {"e":"n07232e9hbg","kind":"component","in":"n1nkzcjpnvm","key":"telemetry-disk","name":"Telemetry cache, export and dump","says":"OLT1 gzip chunks under a cap; CSV/JSON export and tar.gz dump.","notes":[{"note":"did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632RM3JTW121FR5CVN8SAN","as":"why","seen":"5730f48b7f5597cf"},{"note":"did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632RNDHNCM74JHMM836GX0","as":"why","seen":"b36c8dce6d913a36"}],"code":[{"anchor":"code:apps/openloopd/src/telemetry/chunk.rs#Disk"},{"anchor":"code:apps/openloopd/src/telemetry/mod.rs#check_target"}]}
 {"e":"n097ydpv1c6","kind":"case","in":"nwxdcdpa7n8","key":"it-never-exceeds-the-ceiling","name":"It never exceeds the ceiling","says":"Proved by an inline #[test]; Sloppy does not read src/ test modules as tests.","class":"limit","then":"It never exceeds the ceiling.","covers":["nrft386tm5h","nr5fsyh65gx"],"code":[{"anchor":"code:packages/rust/stream/src/latency.rs#it_never_exceeds_the_ceiling"}]}
@@ -535,3 +535,71 @@
 {"r":"nzdtntsrp39","kind":"sends","from":"n8n4m63r33h","to":"n47vcdgeg91","says":"Request into the one-slot mailbox"}
 {"r":"nzttzcw5rrb","kind":"transition","from":"nvgemb7g7pt","to":"n583z8bhjeh","on":"begin_session"}
 {"r":"nzw9pzk79z4","kind":"reads","from":"nnb5yj2x174","to":"nrg4amfesnw","says":"Counters (relaxed atomics)"}
+{"at":"n07232e9hbg","x":3615,"y":114,"w":616,"h":416}
+{"at":"n0ae8z3nhwh","x":3115,"y":1393,"w":360,"h":212}
+{"at":"n0c1tf24rvp","x":1119,"y":950,"w":200,"h":120}
+{"at":"n0fasr6rabj","x":5537,"y":3372,"w":280,"h":96}
+{"at":"n177rfcqcc4","x":4945,"y":3405,"w":280,"h":106}
+{"at":"n1nkzcjpnvm","x":2016,"y":126,"w":4296,"h":2386}
+{"at":"n1rcxyfdjge","x":5537,"y":2875,"w":240,"h":219}
+{"at":"n1t1j444830","x":2323,"y":1417,"w":736,"h":584}
+{"at":"n2vc6w0ackp","x":1695,"y":773,"w":200,"h":120}
+{"at":"n2zgrf4844g","x":2603,"y":681,"w":240,"h":112}
+{"at":"n3dtgsywp8e","x":1279,"y":482,"w":240,"h":112}
+{"at":"n4351g8ax0d","x":2603,"y":865,"w":360,"h":220}
+{"at":"n45e1zxz1wd","x":928,"y":1122,"w":676,"h":636}
+{"at":"n5dh99mnxac","x":376,"y":420,"w":340,"h":186}
+{"at":"n5qw0wcm5cv","x":51,"y":582,"w":200,"h":120}
+{"at":"n5tedxbrkz3","x":5617,"y":3711,"w":340,"h":592}
+{"at":"n60dmre866p","x":1279,"y":298,"w":240,"h":112}
+{"at":"n6hp8rjx5gq","x":3831,"y":988,"w":280,"h":104}
+{"at":"n6j7s1eazpn","x":5833,"y":2858,"w":240,"h":219}
+{"at":"n7nr5s4phh5","x":2673,"y":2536,"w":2220,"h":1108}
+{"at":"n7xb202g7t5","x":35,"y":430,"w":796,"h":576}
+{"at":"n8yw2d698w1","x":51,"y":298,"w":360,"h":212}
+{"at":"n96m1qr1fqg","x":76,"y":330,"w":120,"h":132}
+{"at":"n99qeef076c","x":3831,"y":602,"w":200,"h":120}
+{"at":"n9zd0hft919","x":40,"y":304,"w":280,"h":96}
+{"at":"narzegtw0ad","x":76,"y":1182,"w":320,"h":160}
+{"at":"nb1d0y31smz","x":3531,"y":1201,"w":200,"h":120}
+{"at":"nb4gmtdndq3","x":6013,"y":3540,"w":200,"h":160}
+{"at":"nb8192s7zt7","x":4945,"y":3754,"w":340,"h":145}
+{"at":"nbascq569es","x":51,"y":114,"w":240,"h":112}
+{"at":"ncsj9kzhzbf","x":3199,"y":114,"w":360,"h":356}
+{"at":"nd2h714j203","x":467,"y":114,"w":756,"h":618}
+{"at":"nd85vrp8qet","x":5281,"y":3540,"w":280,"h":142}
+{"at":"ndghg90c3vg","x":2447,"y":114,"w":696,"h":495}
+{"at":"nec7r96aqgh","x":1695,"y":579,"w":200,"h":122}
+{"at":"nfpeqxa1mma","x":1375,"y":965,"w":420,"h":212}
+{"at":"nfs4qmp3vz9","x":3115,"y":1677,"w":200,"h":122}
+{"at":"nh93jees327","x":51,"y":1522,"w":1324,"h":813}
+{"at":"nhb136jr04q","x":5873,"y":3372,"w":280,"h":96}
+{"at":"nhg64pmzv65","x":3831,"y":1164,"w":340,"h":626}
+{"at":"nhyz88mdcff","x":76,"y":2584,"w":2537,"h":1803}
+{"at":"njnzg858v1f","x":5537,"y":2584,"w":240,"h":219}
+{"at":"nkdty8w56de","x":1279,"y":666,"w":360,"h":212}
+{"at":"nkzcftez085","x":5241,"y":3132,"w":240,"h":201}
+{"at":"nm3w02gec34","x":3019,"y":1201,"w":200,"h":120}
+{"at":"nmkant7nx23","x":5617,"y":3540,"w":340,"h":99}
+{"at":"nnb5yj2x174","x":1695,"y":114,"w":696,"h":393}
+{"at":"nnbt0gr9gct","x":1431,"y":1463,"w":360,"h":388}
+{"at":"nprdd708x4s","x":1847,"y":1946,"w":280,"h":240}
+{"at":"nr5fsyh65gx","x":1855,"y":1417,"w":420,"h":457}
+{"at":"nr85fg6nvy0","x":928,"y":126,"w":1032,"h":924}
+{"at":"nrg4amfesnw","x":1375,"y":1249,"w":240,"h":142}
+{"at":"nrq1tkgha17","x":307,"y":804,"w":756,"h":646}
+{"at":"nrqa7ca08ev","x":1279,"y":114,"w":240,"h":112}
+{"at":"nrxcchpdkmp","x":376,"y":76,"w":280,"h":96}
+{"at":"ns3tvyzspzr","x":1851,"y":965,"w":696,"h":380}
+{"at":"nsyce3xat2k","x":4945,"y":2875,"w":240,"h":219}
+{"at":"nv0cdz8fn3n","x":3831,"y":794,"w":200,"h":122}
+{"at":"nv8g5t1xxdq","x":376,"y":244,"w":340,"h":104}
+{"at":"nvrsp8vbymb","x":5241,"y":2841,"w":240,"h":219}
+{"at":"nwsy39rg5c5","x":5833,"y":3149,"w":240,"h":151}
+{"at":"nwz8y43e3jw","x":5241,"y":2584,"w":240,"h":185}
+{"at":"nx7hykg6vgh","x":3019,"y":681,"w":756,"h":448}
+{"at":"nxcw2j266zj","x":76,"y":126,"w":120,"h":132}
+{"at":"nxjs5x6z9z9","x":5833,"y":2584,"w":240,"h":202}
+{"at":"ny3sssrgfqg","x":39,"y":74,"w":200,"h":156}
+{"at":"ny59vrypafw","x":40,"y":472,"w":280,"h":96}
+{"at":"nz6v577b62s","x":4945,"y":2584,"w":240,"h":219}
