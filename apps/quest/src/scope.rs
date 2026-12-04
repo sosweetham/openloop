@@ -129,10 +129,10 @@ impl Spectrum {
             self.sample_rate = sample_rate;
             self.spans = spans(sample_rate);
         }
-        for i in 0..WINDOW {
-            self.re[i] = samples[i] * self.hann[i];
-            self.im[i] = 0.0;
+        for ((re, &sample), &weight) in self.re.iter_mut().zip(samples).zip(self.hann.iter()) {
+            *re = sample * weight;
         }
+        self.im.fill(0.0);
         fft(&mut self.re, &mut self.im, &self.twiddles);
         // A full-scale sine peaks at WINDOW / 4 through the Hann window.
         let full_scale = WINDOW as f32 / 4.0;

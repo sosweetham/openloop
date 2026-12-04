@@ -128,14 +128,15 @@ pub(super) fn draw(c: &mut Canvas, media: &Media, status: &Status, hover: Option
         c.text_centred(centre, 364.0, 24.0, CONTENT_W, detail, MUTED);
         return;
     }
-    let shown = media.viewer().map(|v| v.index);
+    // By path: the photo on show may be from another folder than the one listed.
+    let shown = media.viewer().map(|v| v.path.as_str());
     for (slot, (index, entry)) in media.on_page().enumerate() {
         let tile = Tile {
             rect: tile_rect(slot),
             entry,
             thumb: media.thumb(&entry.path),
             hovered: hover == Some(Target::Entry(index)),
-            shown: shown == Some(index),
+            shown: shown == Some(entry.path.as_str()),
         };
         tile.draw(c);
     }

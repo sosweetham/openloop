@@ -20,8 +20,9 @@ pub const PER_PAGE: usize = 10;
 pub const THUMB_SIZE: u16 = 256;
 pub const PHOTO_SIZE: u16 = 2048;
 pub const ART_SIZE: u16 = 512;
-/// Pictures asked for and not yet answered, at most: the Mac drops the oldest of a long queue,
-/// and a page turned past is not worth waiting for.
+/// Thumbnails asked for and not yet answered, at most: the Mac drops the oldest of a long queue,
+/// and a page turned past is not worth waiting for. A photo on show is asked for on top of these,
+/// one at a time.
 const MAX_ASKED: usize = 12;
 /// A picture not answered by then is taken to have none.
 const PICTURE_WAIT: Duration = Duration::from_secs(30);
@@ -354,12 +355,19 @@ impl Media {
             .map(|(&request, _)| request)
             .collect();
         for request in late {
-            self.pictured(request, None);
+            self.pictured(request, None, String::new(), now);
         }
     }
 
-    /// The Mac answered picture `request`.
-    pub fn pictured(&mut self, request: u32, picture: Option<Arc<Picture>>) {
+    /// The Mac answered picture `request`, by `now`; `note` says why there is no picture. Only a
+    /// photo's is the wearer's to read: a folder of thumbnails or a song without art is no news.
+    pub fn pictured(
+        &mut self,
+        request: u32,
+        picture: Option<Arc<Picture>>,
+        note: String,
+        now: Instant,
+    ) {
         let Some((purpose, _)) = self.asked.remove(&request) else {
             return;
         };
@@ -371,11 +379,20 @@ impl Media {
                 }
             }
             Purpose::Photo(path) => {
-                let Some(viewer) = self.viewer.as_mut().filter(|v| v.path == path) else {
+                let Some(viewer) = self.viewer.as_mut() else {
                     return;
                 };
+                if viewer.path != path {
+                    // The wearer moved on while it came: the photo now on show is asked for.
+                    let wanted = viewer.path.clone();
+                    self.ask_picture(Purpose::Photo(wanted.clone()), &wanted, PHOTO_SIZE, now);
+                    return;
+                }
                 viewer.missing = picture.is_none();
                 viewer.picture = picture;
+                if viewer.missing && !note.is_empty() {
+                    self.say(note);
+                }
             }
             Purpose::Art(session) => {
                 let Some(playback) = self.playback.as_mut().filter(|p| p.session == session) else {
@@ -421,7 +438,10 @@ impl Media {
             }
             Intent::Page(page) => self.page = page.min(self.pages() - 1),
             Intent::Photo(step) => {
-                let Some(from) = self.viewer.as_ref().map(|v| v.index) else {
+                // The photo's own folder only: the one listed may since have changed.
+                let Some(from) = self.viewer.as_ref().map(|v| v.index).filter(|&i| {
+                    self.entries().get(i).map(|e| &e.path) == self.viewer.as_ref().map(|v| &v.path)
+                }) else {
                     return;
                 };
                 let mut images = self
@@ -488,12 +508,20 @@ impl Media {
             picture,
             missing: false,
         });
-        self.ask_picture(
-            Purpose::Photo(entry.path.clone()),
-            &entry.path,
-            PHOTO_SIZE,
-            now,
-        );
+        // While a photo is coming, the one now on show is asked for once it has: stepping
+        // quickly through a folder asks for the photos it stops at, not every one it passes.
+        let coming = self
+            .asked
+            .values()
+            .any(|(purpose, _)| matches!(purpose, Purpose::Photo(_)));
+        if !coming {
+            self.ask_picture(
+                Purpose::Photo(entry.path.clone()),
+                &entry.path,
+                PHOTO_SIZE,
+                now,
+            );
+        }
     }
 
     /// A movie or a song started; it replaces whatever played.
@@ -881,9 +909,9 @@ mod tests {
         media.fetch_pictures(now);
         assert!(sent(&mut media).is_empty(), "waits for answers");
         for (request, _, _) in &asked[..4] {
-            media.pictured(*request, Some(picture(4)));
+            media.pictured(*request, Some(picture(4)), String::new(), now);
         }
-        media.pictured(asked[4].0, None);
+        media.pictured(asked[4].0, None, String::new(), now);
         media.fetch_pictures(now);
         let more = fetched(&sent(&mut media));
         assert_eq!(more.len(), 5);
@@ -921,22 +949,88 @@ mod tests {
         media.act(Intent::Photo(-1), T0, now);
         assert_eq!(media.viewer().unwrap().index, 0, "nothing before the first");
         media.act(Intent::Photo(1), T0, now);
+        assert!(sent(&mut media).is_empty(), "one photo comes at a time");
         let viewer = media.viewer().unwrap();
         assert_eq!(
             (viewer.index, viewer.name.as_str()),
             (PER_PAGE + 1, "b.png")
         );
         assert_eq!(media.page(), 1, "the grid follows");
-        media.pictured(first.0, Some(picture(8)));
+        media.pictured(first.0, Some(picture(8)), String::new(), now);
         assert!(
             media.viewer().unwrap().picture.is_none(),
             "the last photo's answer is not this one's"
         );
         let second = fetched(&sent(&mut media))[0].clone();
-        media.pictured(second.0, Some(picture(8)));
+        media.pictured(second.0, Some(picture(8)), String::new(), now);
         assert_eq!(media.viewer().unwrap().picture.as_ref().unwrap().width, 8);
         media.act(Intent::ClosePhoto, T0, now);
         assert!(media.viewer().is_none());
+    }
+
+    #[test]
+    fn stepping_quickly_asks_only_for_the_photo_stopped_at() {
+        let entries = (0..20)
+            .map(|i| entry(&format!("{i:02}.jpg"), MediaKind::Image))
+            .collect();
+        let mut media = at_home(entries);
+        let now = Instant::now();
+        media.act(Intent::Open(0), T0, now);
+        let first = fetched(&sent(&mut media));
+        assert_eq!(first.len(), 1);
+        for _ in 0..15 {
+            media.act(Intent::Photo(1), T0, now);
+        }
+        assert!(sent(&mut media).is_empty());
+        media.pictured(first[0].0, Some(picture(8)), String::new(), now);
+        let next = fetched(&sent(&mut media));
+        assert_eq!(next.len(), 1);
+        assert_eq!(
+            (next[0].1.as_str(), next[0].2),
+            ("/home/me/15.jpg", PHOTO_SIZE)
+        );
+        assert!(media.viewer().unwrap().picture.is_none());
+    }
+
+    #[test]
+    fn a_photo_the_mac_cannot_send_says_why() {
+        let mut media = at_home(vec![entry("big.jpg", MediaKind::Image)]);
+        let now = Instant::now();
+        media.act(Intent::Open(0), T0, now);
+        let asked = fetched(&sent(&mut media));
+        let why = "The picture is too large to send".to_owned();
+        media.pictured(asked[0].0, None, why.clone(), now);
+        assert!(media.viewer().unwrap().missing);
+        assert_eq!(media.note().map(|n| n.text.as_str()), Some(why.as_str()));
+    }
+
+    #[test]
+    fn a_missing_thumbnail_says_nothing() {
+        let mut media = at_home(vec![entry("a.jpg", MediaKind::Image)]);
+        let now = Instant::now();
+        media.fetch_pictures(now);
+        let asked = fetched(&sent(&mut media));
+        media.pictured(asked[0].0, None, "No picture".into(), now);
+        assert!(media.note().is_none());
+    }
+
+    #[test]
+    fn photos_do_not_step_through_another_folder() {
+        let mut media = at_home(vec![
+            entry("a.jpg", MediaKind::Image),
+            entry("b.jpg", MediaKind::Image),
+        ]);
+        let now = Instant::now();
+        media.act(Intent::Open(0), T0, now);
+        media.act(Intent::Up, T0, now);
+        let (request, _) = browsed(&sent(&mut media).pop().unwrap());
+        let other = vec![
+            entry("x.jpg", MediaKind::Image),
+            entry("y.jpg", MediaKind::Image),
+        ];
+        media.listed(listing(request, "/home", "", other));
+        media.act(Intent::Photo(1), T0, now);
+        assert_eq!(media.viewer().unwrap().path, "/home/me/a.jpg");
     }
 
     #[test]
@@ -1001,7 +1095,7 @@ mod tests {
             height: 2,
             rgba: [230, 10, 10, 255].repeat(4),
         });
-        media.pictured(asked[0].0, Some(red));
+        media.pictured(asked[0].0, Some(red), String::new(), now);
         let playback = media.playback().unwrap();
         assert!(playback.art.is_some());
         assert!(playback.palette[0][0] > 0.9 && playback.palette[0][2] < 0.1);

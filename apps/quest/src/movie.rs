@@ -72,15 +72,17 @@ impl Movie {
         // MediaCodec is not Send, so it is created and owned by its thread.
         thread::Builder::new()
             .name("openloop-movie".into())
-            .spawn(move || match open(&window, mime, width, height) {
-                Ok(codec) => {
-                    let _ = opened.send(Ok(()));
-                    Pacer::new(config).run(&codec, &rx, &shared);
-                }
-                Err(e) => {
-                    let _ = opened.send(Err(e));
-                }
-            })
+            .spawn(
+                move || match open(&window, mime, width, height, config.len()) {
+                    Ok(codec) => {
+                        let _ = opened.send(Ok(()));
+                        Pacer::new(config).run(&codec, &rx, &shared);
+                    }
+                    Err(e) => {
+                        let _ = opened.send(Err(e));
+                    }
+                },
+            )
             .map_err(|e| format!("movie thread: {e}"))?;
         first
             .recv()
@@ -115,7 +117,13 @@ impl Movie {
     }
 }
 
-fn open(window: &NativeWindow, mime: &str, width: i32, height: i32) -> Result<MediaCodec, String> {
+fn open(
+    window: &NativeWindow,
+    mime: &str,
+    width: i32,
+    height: i32,
+    config: usize,
+) -> Result<MediaCodec, String> {
     let codec =
         MediaCodec::from_decoder_type(mime).ok_or_else(|| format!("no decoder for {mime}"))?;
     let mut format = MediaFormat::new();
@@ -123,7 +131,7 @@ fn open(window: &NativeWindow, mime: &str, width: i32, height: i32) -> Result<Me
     format.set_i32("width", width);
     format.set_i32("height", height);
     // A keyframe of a film can outgrow the decoder's guess at its input buffers.
-    format.set_i32("max-input-size", (width * height).max(1 << 20));
+    format.set_i32("max-input-size", max_input_size(width, height, config));
     format.set_i32("priority", 0);
     // After a seek the run-up from the keyframe is decoded faster than it plays.
     format.set_i32("operating-rate", i16::MAX as i32);
@@ -132,6 +140,15 @@ fn open(window: &NativeWindow, mime: &str, width: i32, height: i32) -> Result<Me
         .map_err(|e| format!("configure {mime} {width}x{height}: {e:?}"))?;
     codec.start().map_err(|e| format!("start: {e:?}"))?;
     Ok(codec)
+}
+
+/// Room for any access unit of a `width` by `height` picture with `config` bytes of parameter
+/// sets in front: H.264 and HEVC bound a coded picture by its raw 4:2:0 samples (a picture of
+/// PCM blocks), half again a byte a pixel, and the slack covers slice and NAL headers.
+fn max_input_size(width: i32, height: i32, config: usize) -> i32 {
+    let raw = i64::from(width.max(0)) * i64::from(height.max(0)) * 3 / 2;
+    let size = raw + raw / 16 + (64 << 10) + config as i64;
+    i32::try_from(size.max(1 << 20)).unwrap_or(i32::MAX)
 }
 
 struct Pacer {
@@ -260,27 +277,53 @@ impl Pacer {
             let config: &[u8] = if self.with_config { &self.config } else { &[] };
             let dst = buffer.buffer_mut();
             let wanted = config.len() + unit.data.len();
+            let pts = u64::try_from(unit.pts_us).unwrap_or(0);
             if wanted > dst.len() {
+                // A cut unit would be decoded as garbage, and so would everything referring to
+                // it: the buffer goes back empty and the movie picks up at the next keyframe.
                 log::warn!(
-                    "a movie unit of {wanted} bytes is cut to the decoder's {} bytes",
+                    "a movie unit of {wanted} bytes outgrows the decoder's {} bytes; skipping to \
+                     the next keyframe",
                     dst.len()
                 );
+                if let Err(e) = codec.queue_input_buffer(buffer, 0, 0, pts, 0) {
+                    log::warn!("movie queue input: {e:?}");
+                }
+                self.skip_to_key();
+                continue;
             }
             let mut len = 0;
             for part in [config, &unit.data] {
-                let n = part.len().min(dst.len() - len);
-                // SAFETY: `len + n` fits `dst`; MaybeUninit<u8> has u8's layout.
+                // SAFETY: `wanted` fits `dst`, so `len + part.len()` does; MaybeUninit<u8> has
+                // u8's layout.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(part.as_ptr(), dst[len..].as_mut_ptr().cast(), n)
+                    std::ptr::copy_nonoverlapping(
+                        part.as_ptr(),
+                        dst[len..].as_mut_ptr().cast(),
+                        part.len(),
+                    )
                 };
-                len += n;
+                len += part.len();
             }
-            let pts = u64::try_from(unit.pts_us).unwrap_or(0);
             if let Err(e) = codec.queue_input_buffer(buffer, 0, len, pts, 0) {
-                log::warn!("movie queue input: {e:?}");
+                // The units after this one refer to it, so they go too.
+                log::warn!("movie queue input: {e:?}; skipping to the next keyframe");
+                self.skip_to_key();
+                return;
             }
             self.with_config = false;
             self.waiting.pop_front();
         }
+    }
+
+    /// Drops the unit at the front and those that depend on it, up to the next keyframe, which
+    /// goes with the parameter sets.
+    fn skip_to_key(&mut self) {
+        self.waiting.pop_front();
+        while self.waiting.front().is_some_and(|unit| !unit.keyframe) {
+            self.waiting.pop_front();
+        }
+        self.want_key = self.waiting.is_empty();
+        self.with_config = true;
     }
 }

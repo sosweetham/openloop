@@ -30,8 +30,15 @@ impl Picture {
     }
 }
 
-/// A picture the Mac answered with, decoded; `None` when it had none or it would not decode.
-pub type Answer = (u32, Option<Arc<Picture>>);
+/// A picture the Mac answered with, decoded.
+#[derive(Debug, PartialEq)]
+pub struct Answer {
+    pub request: u32,
+    /// `None` when the Mac had none or it would not decode.
+    pub picture: Option<Arc<Picture>>,
+    /// Why there is no picture, for the wearer; empty when there is one, or the entry has none.
+    pub note: String,
+}
 
 /// Decodes `jpeg`, shrinking it to at most `max_side` pixels a side if it is larger.
 pub fn decode(jpeg: &[u8], max_side: usize) -> Result<Picture, String> {
@@ -98,14 +105,7 @@ pub fn start(deliver: impl Fn(Answer) -> bool + Send + 'static) -> Sender<MediaP
         .name("openloop-pictures".into())
         .spawn(move || {
             for answer in rx {
-                let picture = (!answer.jpeg.is_empty())
-                    .then(|| decode(&answer.jpeg, MAX_SIDE))
-                    .and_then(|decoded| {
-                        decoded
-                            .inspect_err(|e| log::warn!("a picture from the Mac: {e}"))
-                            .ok()
-                    });
-                if !deliver((answer.request, picture.map(Arc::new))) {
+                if !deliver(decoded(answer)) {
                     return;
                 }
             }
@@ -114,6 +114,26 @@ pub fn start(deliver: impl Fn(Answer) -> bool + Send + 'static) -> Sender<MediaP
         log::error!("pictures thread: {e}");
     }
     tx
+}
+
+/// `answer` with its JPEG decoded, and the Mac's note kept for the wearer.
+fn decoded(answer: MediaPicture) -> Answer {
+    let (picture, note) = if answer.jpeg.is_empty() {
+        (None, answer.note)
+    } else {
+        match decode(&answer.jpeg, MAX_SIDE) {
+            Ok(picture) => (Some(Arc::new(picture)), String::new()),
+            Err(e) => {
+                log::warn!("a picture from the Mac: {e}");
+                (None, "The picture would not open".to_owned())
+            }
+        }
+    };
+    Answer {
+        request: answer.request,
+        picture,
+        note,
+    }
 }
 
 /// Linear RGB.
@@ -223,6 +243,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_answer_keeps_why_it_has_no_picture() {
+        let answer = |jpeg: Vec<u8>, note: &str| {
+            decoded(MediaPicture {
+                request: 7,
+                jpeg,
+                note: note.into(),
+            })
+        };
+        let none = answer(Vec::new(), "No album art");
+        assert_eq!(none.request, 7);
+        assert!(none.picture.is_none());
+        assert_eq!(none.note, "No album art");
+        let broken = answer(vec![0xff, 0xd8, 0], "");
+        assert!(broken.picture.is_none());
+        assert!(!broken.note.is_empty());
+        let good = answer(jpeg(8, 8, |_, _| [0, 0, 0]), "");
+        assert!(good.picture.is_some() && good.note.is_empty());
+    }
+
+    #[test]
     fn a_jpeg_decodes_to_opaque_rgba() {
         let picture = decode(&jpeg(64, 48, |_, _| [200, 40, 30]), MAX_SIDE).unwrap();
         assert_eq!((picture.width, picture.height), (64, 48));
@@ -265,10 +305,13 @@ pub(crate) mod tests {
                 .unwrap();
         }
         let answers: Vec<_> = (0..3).map(|_| rx.recv().unwrap()).collect();
-        assert_eq!(answers[0].0, 1);
-        assert_eq!(answers[0].1.as_ref().unwrap().width, 8);
-        assert_eq!(answers[1], (2, None));
-        assert_eq!(answers[2], (3, None));
+        assert_eq!(answers[0].request, 1);
+        assert_eq!(answers[0].picture.as_ref().unwrap().width, 8);
+        let requests = answers.iter().map(|a| (a.request, a.picture.is_none()));
+        assert_eq!(
+            requests.collect::<Vec<_>>(),
+            [(1, false), (2, true), (3, true)]
+        );
     }
 
     fn solid(width: usize, height: usize, colour: impl Fn(usize) -> [u8; 3]) -> Picture {

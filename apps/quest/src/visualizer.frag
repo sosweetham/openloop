@@ -73,7 +73,8 @@ vec3 stars(vec3 d) {
     }
     vec3 centre = cell + 0.5 + 0.3 * (vec3(hash(cell + 1.3), hash(cell + 2.7), hash(cell + 4.1)) - 0.5);
     float twinkle = 0.65 + 0.35 * sin(u_time * (1.5 + 3.0 * h) + h * 50.0);
-    float light = smoothstep(0.45, 0.0, length(p - centre)) * twinkle * (h - 0.992) * 125.0;
+    // smoothstep's edges go low to high: GLSL ES leaves them reversed undefined.
+    float light = (1.0 - smoothstep(0.0, 0.45, length(p - centre))) * twinkle * (h - 0.992) * 125.0;
     return vec3(0.9, 0.95, 1.0) * light * (1.0 + u_levels.z);
 }
 
@@ -134,7 +135,7 @@ vec4 bar(vec3 p) {
     float level = band(float(half_k) / float(BARS / 2 - 1));
     float top = 0.06 + 2.4 * level * level;
     float across = abs(fract(around) - 0.5);
-    float inside = smoothstep(0.32, 0.26, across);
+    float inside = 1.0 - smoothstep(0.26, 0.32, across);
     vec3 tint = mix(u_palette[0], u_palette[1], smoothstep(0.0, 1.8, p.y));
     tint = mix(tint, u_palette[2], smoothstep(1.4, 2.5, p.y));
     float lit = 0.8 + 1.2 * u_levels.w;
@@ -148,19 +149,22 @@ vec4 bar(vec3 p) {
 // A ring of bars around the wearer, one per band, standing on a dark floor that reflects them.
 vec3 bars(vec3 o, vec3 d) {
     vec3 col = night(d);
+    // The floor's rings, measured where every pixel is still in step: fwidth is undefined inside
+    // a branch that pixels take or not by their own direction. A ray that never meets the floor
+    // is taken to meet it far off, and does not use them.
+    float floor_t = -o.y / min(d.y, -1e-4);
+    float f = length((o + floor_t * d).xz) * 1.2;
+    float edge = max(1.5 * fwidth(f), 1e-5);
     float t = ring(o, d);
     if (t > 0.0) {
         vec4 hit = bar(o + t * d);
         col = mix(col + hit.rgb, hit.rgb, hit.a);
     }
     if (d.y < 0.0) {
-        float floor_t = -o.y / d.y;
         if (floor_t > 0.0 && (t < 0.0 || floor_t < t)) {
             vec3 p = o + floor_t * d;
-            float r = length(p.xz);
             vec3 floor_col = vec3(0.002, 0.0025, 0.005);
-            float f = r * 1.2;
-            float rings = 1.0 - smoothstep(0.0, 1.5 * fwidth(f), abs(fract(f + 0.5) - 0.5));
+            float rings = 1.0 - smoothstep(0.0, edge, abs(fract(f + 0.5) - 0.5));
             floor_col += u_palette[1] * rings * 0.04 * (0.3 + u_levels.x);
             vec3 bounced = vec3(d.x, -d.y, d.z);
             float back = ring(p, bounced);

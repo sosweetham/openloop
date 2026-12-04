@@ -34,8 +34,11 @@ impl MulticastLock {
                     &[JValue::Object(&tag)],
                 )?
                 .l()?;
+            // The global reference comes first: once acquired, the lock must have an owner whose
+            // drop releases it.
+            let lock = env.new_global_ref(lock)?;
             env.call_method(&lock, jni_str!("acquire"), jni_sig!("()V"), &[])?;
-            Ok(Self(env.new_global_ref(lock)?))
+            Ok(Self(lock))
         })
     }
 }

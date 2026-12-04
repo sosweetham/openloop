@@ -77,8 +77,10 @@ enum Showing {
 }
 
 impl Showing {
-    fn wanted(media: &Media, movie: Option<u32>) -> Self {
-        if let Some(picture) = media.viewer().and_then(|v| v.picture.clone()) {
+    /// What `media` asks the screen to show, passing over a photo that is `refused`.
+    fn wanted(media: &Media, movie: Option<u32>, refused: Option<&Arc<Picture>>) -> Self {
+        let photo = media.viewer().and_then(|v| v.picture.clone());
+        if let Some(picture) = photo.filter(|p| refused.is_none_or(|r| !Arc::ptr_eq(r, p))) {
             return Self::Photo(picture);
         }
         match media.playback() {
@@ -105,6 +107,9 @@ pub struct Cinema {
     pose: Option<Pose>,
     size_m: (f32, f32),
     photo: Option<glow::Texture>,
+    /// The photo whose texture could not be made: it is not tried again, and the screen shows
+    /// what it would without it.
+    refused: Option<Arc<Picture>>,
     movie: Option<(u32, Movie)>,
     video: VideoTexture,
     /// The movie's picture in [`Cinema::video`], `[u, v, width, height]`, once there is one.
@@ -130,6 +135,7 @@ impl Cinema {
             pose: None,
             size_m: screen::MAX_SIZE_M,
             photo: None,
+            refused: None,
             movie: None,
             video,
             picture: None,
@@ -218,7 +224,8 @@ impl Cinema {
         let wanted = if next_photo && matches!(self.showing, Showing::Photo(_)) {
             self.showing.clone()
         } else {
-            Showing::wanted(media, self.movie.as_ref().map(|(s, _)| *s))
+            let movie = self.movie.as_ref().map(|(s, _)| *s);
+            Showing::wanted(media, movie, self.refused.as_ref())
         };
         if !wanted.same(&self.showing) {
             self.show(renderer, session, &wanted, media)?;
@@ -281,19 +288,22 @@ impl Cinema {
         match wanted {
             Showing::Nothing => {}
             Showing::Photo(picture) => {
+                // SAFETY: the context is current; the upload is the texture's size.
+                let texture = match unsafe { upload(gl, picture) } {
+                    Ok(texture) => texture,
+                    Err(e) => {
+                        log::error!("photo texture: {e}");
+                        self.refused = Some(picture.clone());
+                        self.showing = Showing::Nothing;
+                        return Ok(());
+                    }
+                };
+                // Kept from here, so that it goes with the next change of what shows.
+                self.photo = Some(texture);
                 let size = (picture.width as u32, picture.height as u32);
                 let mut surface = Surface::new(session, self.format, size)?;
-                // SAFETY: the context is current; the upload is the texture's size.
-                let texture = unsafe { upload(gl, picture) };
-                match texture {
-                    Ok(texture) => {
-                        surface.draw(|target, width, height| {
-                            renderer.photo(target, width, height, texture)
-                        })?;
-                        self.photo = Some(texture);
-                    }
-                    Err(e) => log::error!("photo texture: {e}"),
-                }
+                surface
+                    .draw(|target, width, height| renderer.photo(target, width, height, texture))?;
                 self.size_m = screen::size_m(picture.aspect());
                 self.surface = Some(surface);
             }

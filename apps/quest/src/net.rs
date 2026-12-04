@@ -27,7 +27,7 @@ use crate::device;
 use crate::library::{Library, Request, Requests, Shelf};
 use crate::macs::{Mac, Macs};
 use crate::multicast::MulticastLock;
-use crate::pictures::{self, Picture};
+use crate::pictures;
 use crate::route::{Foreground, LinkChoice, Peer, Route, STEADY};
 use crate::stats::{AudioTotals, Counters, Device, Reporter};
 use crate::usbnet::{self, Shared, UsbNet};
@@ -53,8 +53,8 @@ pub enum Event {
     /// A Mac on the Wi-Fi has not paired this headset.
     Unpaired,
     Disconnected,
-    /// The answer to picture request `.0`, decoded off the network thread; `None` for none.
-    Picture(u32, Option<Arc<Picture>>),
+    /// The answer to a picture request, decoded off the network thread.
+    Picture(pictures::Answer),
 }
 
 /// A link's byte stream: a TCP socket over USB, a QUIC stream over Wi-Fi.
@@ -187,9 +187,7 @@ impl Net {
         let (tx, events) = mpsc::channel();
         let pictures = {
             let tx = tx.clone();
-            pictures::start(move |(request, picture)| {
-                tx.send(Event::Picture(request, picture)).is_ok()
-            })
+            pictures::start(move |answer| tx.send(Event::Picture(answer)).is_ok())
         };
         let shared = writer.clone();
         let requests = Arc::new(Requests::default());

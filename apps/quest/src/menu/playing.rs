@@ -10,6 +10,7 @@ use super::{
 };
 use crate::media::{Intent, Media, Playback, SKIP_US, VISUALIZERS};
 use crate::pictures::Colour;
+use crate::pointer;
 use crate::ui::{Canvas, Rect, Rgba};
 
 const ART: Rect = (MARGIN, 160.0, 300.0, 300.0);
@@ -163,16 +164,8 @@ fn draw_art(c: &mut Canvas, playback: &Playback) {
 
 /// A palette colour at `level` of its brightness, as the canvas takes it.
 fn ink(colour: Colour, level: f32) -> Rgba {
-    let encode = |linear: f32| {
-        let v = (linear * level).clamp(0.0, 1.0);
-        let srgb = if v <= 0.003_130_8 {
-            v * 12.92
-        } else {
-            1.055 * v.powf(1.0 / 2.4) - 0.055
-        };
-        (srgb * 255.0).round() as u8
-    };
-    [encode(colour[0]), encode(colour[1]), encode(colour[2]), 255]
+    let [r, g, b] = colour.map(|linear| pointer::to_srgb(linear * level));
+    [r, g, b, 255]
 }
 
 fn draw_progress(c: &mut Canvas, playback: &Playback, hover: Option<Target>, now: ClientTime) {

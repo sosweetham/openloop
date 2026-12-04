@@ -88,8 +88,7 @@ pub fn draw_caption(canvas: &mut Canvas, text: &str) {
     canvas.clear();
     let (width, height) = (canvas.width as f32, canvas.height as f32);
     let room = width - 4.0 * CAPTION_PAD;
-    let lines = wrap(canvas, CAPTION_SIZE, text, room);
-    let lines = &lines[..lines.len().min(CAPTION_LINES)];
+    let lines = caption_lines(canvas, text, room);
     if lines.is_empty() {
         return;
     }
@@ -106,6 +105,17 @@ pub fn draw_caption(canvas: &mut Canvas, text: &str) {
         let baseline = top + CAPTION_PAD / 2.0 + (i as f32 + 1.0) * CAPTION_LINE - 14.0;
         canvas.text_centred(width / 2.0, baseline, CAPTION_SIZE, room, line, CAPTION_INK);
     }
+}
+
+/// `text` wrapped to at most [`CAPTION_LINES`] lines `room` wide: the lines past the last are
+/// joined to it, and what does not fit is cut from it with an ellipsis.
+fn caption_lines(canvas: &Canvas, text: &str, room: f32) -> Vec<String> {
+    let mut lines = wrap(canvas, CAPTION_SIZE, text, room);
+    if lines.len() > CAPTION_LINES {
+        let rest = lines.split_off(CAPTION_LINES - 1).join(" ");
+        lines.push(canvas.fit(CAPTION_SIZE, &rest, room).into_owned());
+    }
+    lines
 }
 
 /// `text` broken into lines no wider than `max` at `size`, at its own line breaks and between
@@ -211,6 +221,12 @@ mod tests {
         );
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert_eq!(lines[2], "and then some");
+        let many = "one two three four five six seven eight nine ten ".repeat(12);
+        let cut = caption_lines(&canvas, &many, 1500.0);
+        assert_eq!(cut.len(), CAPTION_LINES, "{cut:?}");
+        assert!(cut[CAPTION_LINES - 1].ends_with('…'), "{cut:?}");
+        assert!(canvas.measure(CAPTION_SIZE, &cut[CAPTION_LINES - 1]) <= 1500.0);
+        assert_eq!(caption_lines(&canvas, "and then some", 1500.0).len(), 1);
         draw_caption(&mut canvas, "Hello");
         let rows_with_ink = |c: &Canvas| {
             c.pixels

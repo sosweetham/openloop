@@ -492,7 +492,7 @@ pub fn dial(peer: &Peer) -> io::Result<TcpStream> {
     Ok(stream)
 }
 
-/// The `debug.openloop.link` system property: `auto` (or unset), `adb` or `ncm`.
+/// The `debug.openloop.link` system property: `auto` (or unset), `adb`, `ncm` or `wifi`.
 pub fn link_choice() -> LinkChoice {
     let mut value = [0 as libc::c_char; libc::PROP_VALUE_MAX as usize];
     // SAFETY: a NUL-terminated name and a buffer of PROP_VALUE_MAX bytes, as the call requires.
@@ -507,7 +507,7 @@ pub fn link_choice() -> LinkChoice {
         String::new()
     };
     LinkChoice::parse(&text).unwrap_or_else(|| {
-        log::warn!("debug.openloop.link is auto, adb or ncm, not {text:?}; using auto");
+        log::warn!("debug.openloop.link is auto, adb, ncm or wifi, not {text:?}; using auto");
         LinkChoice::Auto
     })
 }

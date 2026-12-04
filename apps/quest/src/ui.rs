@@ -145,7 +145,9 @@ impl Canvas {
             height,
         } = *image;
         let (x, y, w, h) = rect;
-        if width == 0 || height == 0 || rgba.len() < width * height * 4 || w <= 0.0 || h <= 0.0 {
+        let bytes = width.checked_mul(height).and_then(|n| n.checked_mul(4));
+        if width == 0 || height == 0 || bytes.is_none_or(|n| rgba.len() < n) || w <= 0.0 || h <= 0.0
+        {
             return;
         }
         let rect = self.to_pixels(x, y, w, h);
@@ -484,6 +486,19 @@ pub(crate) mod tests {
         c.picture((0.0, 0.0, 8.0, 4.0), 0.0, &image, [0.5, 0.0, 0.5, 1.0]);
         assert_eq!(pixel(&c, 0, 1), [0, 0, 255, 255]);
         assert_eq!(pixel(&c, 7, 2), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn a_picture_too_large_to_count_draws_nothing() {
+        let rgba = [255u8; 16];
+        let image = Image {
+            rgba: &rgba,
+            width: usize::MAX / 2,
+            height: 4,
+        };
+        let mut c = Canvas::with_font(4, 4, 1.0, None);
+        c.picture((0.0, 0.0, 4.0, 4.0), 0.0, &image, [0.0, 0.0, 1.0, 1.0]);
+        assert!(c.pixels.iter().all(|&p| p == 0));
     }
 
     #[test]

@@ -550,7 +550,14 @@ impl Headset {
                     self.assembler = Assembler::default();
                     self.cinema.ended(None);
                 }
-                Event::Picture(request, picture) => self.media.pictured(request, picture),
+                Event::Picture(answer) => {
+                    let pictures::Answer {
+                        request,
+                        picture,
+                        note,
+                    } = answer;
+                    self.media.pictured(request, picture, note, Instant::now());
+                }
                 Event::Message(Message::MediaListing(listing)) => self.media.listed(listing),
                 Event::Message(Message::MediaStarted(started)) => {
                     log::info!(
