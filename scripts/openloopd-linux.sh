@@ -13,16 +13,17 @@
 # OPENLOOP_USB_PORT, when set at install, moves its headset listeners off 47800 (and adb and USB
 # networking are then left alone); OPENLOOP_NCM=off leaves the headset on adb only;
 # OPENLOOP_WIFI=off serves no headset over Wi-Fi; OPENLOOP_AUDIO (synthetic or off; tap is macOS
-# only so far) sets where the app's sound comes from. Each becomes a flag in the unit, which wins
-# over the settings openloopd reads from $XDG_STATE_HOME/openloop/settings.json (the desktop
-# app's), so leave them unset to let the app's settings apply. Restart=always is what starts
-# openloopd again when the app restarts it.
+# only so far) sets where the app's sound comes from. Each goes into the unit, and wins over the
+# settings openloopd reads from $XDG_STATE_HOME/openloop/settings.json (the desktop app's), so
+# leave them unset to let the app's settings apply. Restart=always is what starts openloopd again
+# when the app restarts it.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 
 unit_name=openloopd.service
-state="${XDG_STATE_HOME:-$HOME/.local/state}/openloop"
+state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
+state="$state_home/openloop"
 binary="$state/openloopd"
 stamp="$state/openloopd.sha256"
 unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit_name"
@@ -61,26 +62,31 @@ render_unit() {
   if [[ -n "${OPENLOOP_AUDIO:-}" ]]; then
     exec+=" --audio $(quote "$OPENLOOP_AUDIO")"
   fi
-  case "${OPENLOOP_NCM:-}" in
-    "" | on) ;;
-    off) exec+=" --no-ncm" ;;
-    *)
-      say "OPENLOOP_NCM is on or off, not \"$OPENLOOP_NCM\""
-      return 1
-      ;;
-  esac
-  case "${OPENLOOP_WIFI:-}" in
-    "" | on) ;;
-    off) exec+=" --no-wifi" ;;
-    *)
-      say "OPENLOOP_WIFI is on or off, not \"$OPENLOOP_WIFI\""
-      return 1
-      ;;
-  esac
-  local env=""
-  if [[ -n "${ANDROID_HOME:-}" ]]; then
-    env="Environment=$(quote "ANDROID_HOME=$ANDROID_HOME")"
-  fi
+  # The state directory this install put the binary and log in, pinned: the user manager's own
+  # environment may lack a customised XDG_STATE_HOME, and openloopd would then use another
+  # directory's settings and control socket. on has no flag, so OPENLOOP_NCM and OPENLOOP_WIFI
+  # pass through as they are, which wins over a saved off just as a flag would.
+  local env
+  env="Environment=$(quote "XDG_STATE_HOME=$state_home")"
+  local name flag
+  for name in OPENLOOP_NCM OPENLOOP_WIFI; do
+    flag=--no-ncm
+    [[ "$name" == OPENLOOP_WIFI ]] && flag=--no-wifi
+    case "${!name:-}" in
+      "") ;;
+      on) env+=$'\n'"Environment=$(quote "$name=on")" ;;
+      off) exec+=" $flag" ;;
+      *)
+        say "$name is on or off, not \"${!name}\""
+        return 1
+        ;;
+    esac
+  done
+  for name in ANDROID_HOME ANDROID_SDK_ROOT; do
+    if [[ -n "${!name:-}" ]]; then
+      env+=$'\n'"Environment=$(quote "$name=${!name}")"
+    fi
+  done
   case "$log" in *$'\n'*) say "the log path has a newline"; return 1 ;; esac
   cat <<EOF
 [Unit]

@@ -618,7 +618,8 @@ The full text is in `LICENSE-APACHE` at the root of this repository.
 
 ### 4.4 Zlib (foldhash, slotmap)
 
-    Copyright (c) 2024 Orson Peters
+    Copyright (c) 2024 Orson Peters (foldhash)
+    Copyright (c) 2021 Orson Peters (slotmap)
 
     This software is provided 'as-is', without any express or implied warranty. In no
     event will the authors be held liable for any damages arising from the use of this

@@ -31,6 +31,11 @@ export function routeName(route: Route): string {
   return { adb: "adb", usb_network: "USB networking", wifi: "Wi-Fi" }[route];
 }
 
+/** The route a `link.route` telemetry value encodes, as openloopd's catalog numbers them. */
+export function telemetryRoute(code: number): Route | null {
+  return ({ 1: "adb", 2: "usb_network", 3: "wifi" } as const)[code] ?? null;
+}
+
 export function sameSettings(a: Settings, b: Settings): boolean {
   return (
     a.audio === b.audio &&

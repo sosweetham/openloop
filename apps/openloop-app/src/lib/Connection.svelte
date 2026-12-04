@@ -11,17 +11,15 @@
     onapply,
   }: { settings: Settings; onapply: (change: Partial<Settings>) => void } = $props();
 
-  let portError = $state("");
+  type PortKey = "usb_port" | "wifi_port";
 
-  function setPort(input: HTMLInputElement, key: "usb_port" | "wifi_port", fallback: number) {
+  let portErrors = $state<Record<PortKey, boolean>>({ usb_port: false, wifi_port: false });
+
+  function setPort(input: HTMLInputElement, key: PortKey, fallback: number) {
     const text = input.value.trim();
     const port = text === "" ? fallback : Number(text);
-    if (!Number.isInteger(port) || port < 0 || port > 65535) {
-      portError = "A port is a whole number from 0 to 65535.";
-      return;
-    }
-    portError = "";
-    if (port !== settings[key]) onapply({ [key]: port });
+    portErrors[key] = !Number.isInteger(port) || port < 0 || port > 65535;
+    if (!portErrors[key] && port !== settings[key]) onapply({ [key]: port });
   }
 
   function setInterface(input: HTMLInputElement) {
@@ -53,6 +51,11 @@
     />
     {#if !settings.adb && !settings.usb_network && !settings.wifi}
       <p class="note warning" role="note">With all three off, no headset can reach this Mac.</p>
+    {:else if settings.usb_port !== DEFAULT_PORT}
+      <p class="note warning" role="note">
+        On any port but {DEFAULT_PORT}, openloopd is a test instance: it leaves adb and Wi-Fi off,
+        and USB networking too unless an interface is named below.
+      </p>
     {/if}
     <details>
       <summary>Advanced</summary>
@@ -68,7 +71,7 @@
           max="65535"
           value={settings.usb_port}
           aria-describedby="usb-port-hint"
-          aria-invalid={portError !== ""}
+          aria-invalid={portErrors.usb_port}
           onchange={(e) => setPort(e.currentTarget, "usb_port", DEFAULT_PORT)}
         />
       </div>
@@ -84,11 +87,13 @@
           max="65535"
           value={settings.wifi_port}
           aria-describedby="wifi-port-hint"
-          aria-invalid={portError !== ""}
+          aria-invalid={portErrors.wifi_port}
           onchange={(e) => setPort(e.currentTarget, "wifi_port", DEFAULT_WIFI_PORT)}
         />
       </div>
-      {#if portError}<p class="note error" role="alert">{portError}</p>{/if}
+      {#if portErrors.usb_port || portErrors.wifi_port}
+        <p class="note error" role="alert">A port is a whole number from 0 to 65535.</p>
+      {/if}
       <div class="row stacked">
         <label for="ncm-interface">USB network interface</label>
         <input
