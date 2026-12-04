@@ -15,7 +15,7 @@ pub mod stats;
 pub mod time;
 pub mod video;
 
-pub use headset::{Change, Headset, HeadsetState, Observer, PIPELINE_LATENCY_NS, Tracked};
+pub use headset::{Change, Headset, HeadsetState, Observer, PIPELINE_LATENCY_NS, Reply, Tracked};
 pub use latency::DisplayLatency;
 pub use link::{
     Carried, Interfaces, Link, NcmTransport, Route, Scoped, Traffic, Transport, UsbTransport,

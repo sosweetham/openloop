@@ -239,7 +239,7 @@ pub fn decode(bytes: &[u8]) -> Result<Option<Message>, DecodeError> {
             let offset = r.u32()?;
             let total = r.u32()?;
             let len = r.u32()? as usize;
-            if len > MAX_MEDIA_CHUNK || offset as usize + len > total as usize {
+            if len > MAX_MEDIA_CHUNK || offset > total || len > (total - offset) as usize {
                 return Err(DecodeError::Malformed);
             }
             Message::MediaFrame(MediaFrame {
@@ -375,6 +375,23 @@ impl StreamDecoder {
     /// kind.
     pub fn skipped(&self) -> u64 {
         self.skipped
+    }
+}
+
+impl MediaListing {
+    /// How many of the entries, from the first, one listing carries: at most
+    /// [`MAX_MEDIA_ENTRIES`], together at most [`MAX_MEDIA_LISTING_BYTES`]. The encoder drops the
+    /// rest; a sender that cuts to this first can tell the wearer so in `note`.
+    pub fn sendable(&self) -> usize {
+        let mut bytes = 0;
+        self.entries
+            .iter()
+            .take(MAX_MEDIA_ENTRIES)
+            .take_while(|e| {
+                bytes += 4 + e.name.len() + 4 + e.path.len() + 1 + 8;
+                bytes <= MAX_MEDIA_LISTING_BYTES
+            })
+            .count()
     }
 }
 
@@ -545,7 +562,7 @@ impl Writer<'_> {
                 self.str(&l.path);
                 self.str(&l.title);
                 self.str(&l.parent);
-                let entries = &l.entries[..l.entries.len().min(MAX_MEDIA_ENTRIES)];
+                let entries = &l.entries[..l.sendable()];
                 self.u32(entries.len() as u32);
                 for e in entries {
                     self.str(&e.name);
@@ -1233,7 +1250,7 @@ mod tests {
                 MediaEntry {
                     name: "later".into(),
                     path: "/home/wearer/Pictures/later".into(),
-                    kind: MediaKind::Other(77),
+                    kind: MediaKind::from_code(77),
                     size: 1,
                 },
             ],
@@ -1393,11 +1410,15 @@ mod tests {
             assert_eq!(kind.code(), code);
             assert_eq!(MediaKind::from_code(code), kind);
         }
-        assert_eq!(MediaKind::from_code(77), MediaKind::Other(77));
-        assert!(MediaKind::Drive.is_folder() && !MediaKind::Other(1).is_folder());
+        let MediaKind::Other(unknown) = MediaKind::from_code(77) else {
+            panic!("77 is no kind this build knows");
+        };
+        assert_eq!((unknown.code(), MediaKind::Other(unknown).code()), (77, 77));
+        assert!(MediaKind::Drive.is_folder() && !MediaKind::Other(unknown).is_folder());
         assert_eq!(VideoCodec::from_code(1), VideoCodec::H264);
         assert_eq!(VideoCodec::from_code(2), VideoCodec::Hevc);
-        assert_eq!(VideoCodec::from_code(9), VideoCodec::Other(9));
+        assert_eq!(VideoCodec::from_code(9).code(), 9);
+        assert!(matches!(VideoCodec::from_code(9), VideoCodec::Other(_)));
     }
 
     #[test]
@@ -1423,6 +1444,29 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_of_long_names_is_cut_to_the_byte_limit() {
+        let name = "n".repeat(4096);
+        let entry = MediaEntry {
+            name: name.clone(),
+            path: name,
+            kind: MediaKind::Video,
+            size: 1,
+        };
+        let long = MediaListing {
+            entries: vec![entry; MAX_MEDIA_ENTRIES],
+            ..listing()
+        };
+        let kept = long.sendable();
+        assert!(kept < MAX_MEDIA_ENTRIES && kept > 0);
+        let bytes = encoded(&Message::MediaListing(long));
+        assert!(bytes.len() <= MAX_MESSAGE);
+        let Ok(Some(Message::MediaListing(read))) = decode(&bytes) else {
+            panic!("a cut listing decodes");
+        };
+        assert_eq!(read.entries.len(), kept);
+    }
+
+    #[test]
     fn a_media_frame_piece_must_fit_its_unit_and_the_chunk_limit() {
         let frame = |offset, total, len| {
             encoded(&Message::MediaFrame(MediaFrame {
@@ -1437,6 +1481,11 @@ mod tests {
         };
         assert!(matches!(decode(&frame(0, 10, 10)), Ok(Some(_))));
         assert_eq!(decode(&frame(4, 10, 7)), Err(DecodeError::Malformed));
+        assert_eq!(decode(&frame(11, 10, 0)), Err(DecodeError::Malformed));
+        assert_eq!(
+            decode(&frame(u32::MAX, u32::MAX, 1)),
+            Err(DecodeError::Malformed)
+        );
         let big = MAX_MEDIA_CHUNK as u32 + 1;
         assert_eq!(
             decode(&frame(0, big, MAX_MEDIA_CHUNK + 1)),

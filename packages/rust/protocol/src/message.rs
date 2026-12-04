@@ -269,6 +269,23 @@ impl ClientStats {
     pub const UNKNOWN: u8 = u8::MAX;
 }
 
+/// A wire code this build does not know. Only decoding makes one, so a known code always
+/// arrives as its own variant and every value survives a round trip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Unknown(u8);
+
+impl Unknown {
+    pub fn code(self) -> u8 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for Unknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// What a [`MediaEntry`] is. A kind this build does not know arrives as `Other`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MediaKind {
@@ -278,7 +295,7 @@ pub enum MediaKind {
     Video,
     Audio,
     Image,
-    Other(u8),
+    Other(Unknown),
 }
 
 impl MediaKind {
@@ -289,7 +306,7 @@ impl MediaKind {
             MediaKind::Video => 3,
             MediaKind::Audio => 4,
             MediaKind::Image => 5,
-            MediaKind::Other(code) => code,
+            MediaKind::Other(unknown) => unknown.code(),
         }
     }
 
@@ -300,7 +317,7 @@ impl MediaKind {
             3 => MediaKind::Video,
             4 => MediaKind::Audio,
             5 => MediaKind::Image,
-            code => MediaKind::Other(code),
+            code => MediaKind::Other(Unknown(code)),
         }
     }
 
@@ -355,7 +372,7 @@ pub struct MediaPicture {
 pub enum VideoCodec {
     H264,
     Hevc,
-    Other(u8),
+    Other(Unknown),
 }
 
 impl VideoCodec {
@@ -363,7 +380,7 @@ impl VideoCodec {
         match self {
             VideoCodec::H264 => 1,
             VideoCodec::Hevc => 2,
-            VideoCodec::Other(code) => code,
+            VideoCodec::Other(unknown) => unknown.code(),
         }
     }
 
@@ -371,7 +388,7 @@ impl VideoCodec {
         match code {
             1 => VideoCodec::H264,
             2 => VideoCodec::Hevc,
-            code => VideoCodec::Other(code),
+            code => VideoCodec::Other(Unknown(code)),
         }
     }
 }
@@ -473,6 +490,9 @@ pub struct WifiHost {
 pub const MAX_WIFI_ADDRESSES: usize = 32;
 /// The most entries one [`MediaListing`] carries.
 pub const MAX_MEDIA_ENTRIES: usize = 20_000;
+/// The most bytes the entries of one [`MediaListing`] take on the wire: room to spare inside a
+/// framed message, however long their names.
+pub const MAX_MEDIA_LISTING_BYTES: usize = 16 << 20;
 /// The largest piece of an access unit one [`Message::MediaFrame`] carries.
 pub const MAX_MEDIA_CHUNK: usize = 256 << 10;
 /// The largest JPEG one [`MediaPicture`] carries.
@@ -581,8 +601,9 @@ pub enum Message {
         session: u32,
         note: String,
     },
-    /// Client → Mac, over USB: the key the headset's Wi-Fi node is known by, for the Mac to
-    /// pair; the Mac answers with [`Message::WifiHost`] (docs/ARCHITECTURE.md § Wi-Fi).
+    /// Client → Mac, after its hello on every route: the key the headset's Wi-Fi node is known
+    /// by. The Mac answers with [`Message::WifiHost`]; over USB it also pairs the key
+    /// (docs/ARCHITECTURE.md § Wi-Fi).
     PairWifi {
         key: [u8; 32],
     },

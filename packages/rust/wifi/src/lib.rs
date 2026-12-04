@@ -9,7 +9,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -75,25 +75,39 @@ impl FromStr for Key {
     }
 }
 
-/// The secret key kept in `path`, made the first time and saved readable by its owner alone.
+/// The secret key kept in `path`, made the first time and kept readable by its owner alone.
 pub fn secret_in(path: &Path) -> io::Result<[u8; 32]> {
-    match fs::read(path) {
-        Ok(bytes) => bytes.try_into().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{} does not hold a key", path.display()),
-            )
-        }),
+    match fs::File::open(path) {
+        Ok(mut file) => {
+            // A key restored from a backup or copied by hand may have come back readable by
+            // others.
+            if file.metadata()?.permissions().mode() & 0o077 != 0 {
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            let mut bytes = Vec::with_capacity(32);
+            file.read_to_end(&mut bytes)?;
+            bytes.try_into().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} does not hold a key", path.display()),
+                )
+            })
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let secret = SecretKey::generate().to_bytes();
             if let Some(dir) = path.parent() {
                 fs::create_dir_all(dir)?;
             }
             let partial = path.with_extension("partial");
+            // A file left by an earlier attempt keeps its own mode when reopened; only a new one
+            // takes 0o600.
+            match fs::remove_file(&partial) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
             let mut file = OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(0o600)
                 .open(&partial)?;
             file.write_all(&secret)?;
@@ -533,7 +547,6 @@ impl Closer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -626,6 +639,33 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         fs::remove_dir_all(&dir).unwrap();
         assert_ne!(key_of(&first), key_of(&SecretKey::generate().to_bytes()));
+    }
+
+    #[test]
+    fn a_secret_left_readable_by_others_is_closed_to_them() {
+        let dir = std::env::temp_dir().join(format!("openloop-wifi-loose-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key");
+        let secret = SecretKey::generate().to_bytes();
+        fs::write(&path, secret).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let partial = path.with_extension("partial");
+        fs::write(&partial, b"stale").unwrap();
+        fs::set_permissions(&partial, fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert_eq!(secret_in(&path).unwrap(), secret);
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        fs::remove_file(&path).unwrap();
+        secret_in(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "made anew, not over the stale partial file"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

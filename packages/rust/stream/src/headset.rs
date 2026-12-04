@@ -180,9 +180,23 @@ pub trait Observer: Send + Sync {
     /// The wearer's `BrowseMedia`, `FetchPicture`, `PlayMedia` or `ControlMedia`, told on the
     /// link thread without the state locked (docs/ARCHITECTURE.md § Media). It must not block.
     fn media(&self, _request: Message) {}
-    /// The headset's `PairWifi` with its key, and the route it came over, told as `media` is
-    /// (docs/ARCHITECTURE.md § Wi-Fi).
-    fn pair_wifi(&self, _key: [u8; 32], _route: Route) {}
+    /// The headset's `PairWifi` with its key, the route it came over and the way back to the link
+    /// that sent it, told as `media` is (docs/ARCHITECTURE.md § Wi-Fi).
+    fn pair_wifi(&self, _key: [u8; 32], _route: Route, _reply: Reply) {}
+}
+
+/// The link a request came over, for its answer: a link that has since been replaced or closed
+/// drops the answer rather than handing it to another headset.
+#[derive(Clone)]
+pub struct Reply(std::sync::Weak<dyn Link>);
+
+impl Reply {
+    /// Sends on the requesting link; `false` once that link is gone.
+    pub fn send(&self, message: &Message) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|link| link.send(message).is_ok())
+    }
 }
 
 /// Owns the transport and the current headset link; shared between its owner and its threads.
@@ -370,21 +384,27 @@ impl Headset {
     }
 
     fn handle(&self, link: &Arc<dyn Link>, route: Route, message: Message) {
-        if let Message::PairWifi { key } = message {
-            if let Some(observer) = &self.observer {
-                observer.pair_wifi(key, route);
-            }
-            return;
-        }
-        if matches!(
+        let request = matches!(
             message,
-            Message::BrowseMedia { .. }
+            Message::PairWifi { .. }
+                | Message::BrowseMedia { .. }
                 | Message::FetchPicture { .. }
                 | Message::PlayMedia { .. }
                 | Message::ControlMedia { .. }
-        ) {
+        );
+        if request {
+            // Only the current link's client, once it said hello in this protocol version.
+            let current = self.current().is_some_and(|c| Arc::ptr_eq(&c, link));
+            if !current || !self.state().greeted {
+                return;
+            }
             if let Some(observer) = &self.observer {
-                observer.media(message);
+                match message {
+                    Message::PairWifi { key } => {
+                        observer.pair_wifi(key, route, Reply(Arc::downgrade(link)));
+                    }
+                    request => observer.media(request),
+                }
             }
             return;
         }
@@ -550,6 +570,91 @@ mod tests {
         assert!(
             state.app_focused(),
             "a lost headset hands focus back to the app"
+        );
+    }
+
+    /// Plays `script` to the Mac and records what it sends back, until it is shut.
+    #[derive(Default)]
+    struct Scripted {
+        script: Mutex<std::collections::VecDeque<Message>>,
+        sent: Mutex<Vec<Message>>,
+        shut: std::sync::atomic::AtomicBool,
+    }
+
+    impl Link for Scripted {
+        fn send(&self, message: &Message) -> std::io::Result<()> {
+            if self.shut.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            self.sent.lock().unwrap().push(message.clone());
+            Ok(())
+        }
+        fn recv(&self) -> std::io::Result<Message> {
+            self.script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| std::io::ErrorKind::UnexpectedEof.into())
+        }
+        fn shutdown(&self) {
+            self.shut.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Default)]
+    struct Requests(Mutex<Vec<Message>>);
+
+    impl Observer for Requests {
+        fn changed(&self, _state: &HeadsetState, _change: Change) {}
+        fn media(&self, request: Message) {
+            self.0.lock().unwrap().push(request);
+        }
+        fn pair_wifi(&self, key: [u8; 32], _route: Route, reply: Reply) {
+            self.0.lock().unwrap().push(Message::PairWifi { key });
+            assert!(reply.send(&Message::StreamEnded));
+        }
+    }
+
+    fn served(script: Vec<Message>) -> (Vec<Message>, Vec<Message>) {
+        let requests = Arc::new(Requests::default());
+        let headset = Headset::observed(Some(requests.clone()));
+        let link = Arc::new(Scripted {
+            script: Mutex::new(script.into()),
+            ..Default::default()
+        });
+        headset.serve(link.clone(), Route::UsbNetwork);
+        let sent = link.sent.lock().unwrap().clone();
+        let requests = requests.0.lock().unwrap().clone();
+        (requests, sent)
+    }
+
+    fn hello(version: u16) -> Message {
+        Message::ClientHello(openloop_protocol::ClientHello {
+            version,
+            profile: DeviceProfile::default(),
+        })
+    }
+
+    #[test]
+    fn requests_wait_for_a_compatible_hello() {
+        let browse = Message::BrowseMedia {
+            request: 1,
+            path: String::new(),
+        };
+        let pair = Message::PairWifi { key: [7; 32] };
+
+        let (requests, sent) = served(vec![browse.clone(), pair.clone()]);
+        assert!(requests.is_empty(), "nothing is served before hello");
+        assert!(!sent.contains(&Message::StreamEnded));
+
+        let (requests, _) = served(vec![hello(PROTOCOL_VERSION + 1), browse.clone()]);
+        assert!(requests.is_empty(), "nor after a refused hello");
+
+        let (requests, sent) = served(vec![hello(PROTOCOL_VERSION), browse.clone(), pair.clone()]);
+        assert_eq!(requests, vec![browse, pair]);
+        assert!(
+            sent.contains(&Message::StreamEnded),
+            "the answer goes back on the requesting link"
         );
     }
 

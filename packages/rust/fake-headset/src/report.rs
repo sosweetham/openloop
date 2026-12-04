@@ -221,6 +221,7 @@ pub struct StartedEvent {
     pub path: String,
     pub title: String,
     pub artist: String,
+    pub album: String,
     pub duration_ms: u64,
     /// `(codec code, width, height, parameter set bytes)`.
     pub video: Option<(u8, u32, u32, usize)>,
@@ -269,12 +270,22 @@ pub struct EndedEvent {
     pub note: String,
 }
 
-/// An access unit whose pieces are still arriving.
+/// An access unit whose pieces are still arriving: its first piece's header, and how much of it
+/// has come. Only the count is kept, so a unit's declared size costs nothing.
 #[derive(Debug)]
 struct Assembling {
-    frame: MediaFrame,
+    head: MediaFrame,
+    received: u32,
     pieces: u32,
-    first_at: i64,
+}
+
+impl Assembling {
+    fn cut_short(&self) -> String {
+        format!(
+            "a media unit at {} µs stopped after {} of {} bytes",
+            self.head.pts_us, self.received, self.head.total
+        )
+    }
 }
 
 /// The app library as the Mac last listed it, and what came with it.
@@ -565,13 +576,20 @@ impl Recorder {
         });
     }
 
+    /// A picture carries a JPEG or a note saying why there is none, never both or neither.
     pub fn media_picture(&mut self, at: i64, picture: MediaPicture) {
         let size = jpeg_size(&picture.jpeg);
-        if !picture.jpeg.is_empty() && size.is_none() {
-            self.error(
+        let request = picture.request;
+        match (picture.jpeg.is_empty(), picture.note.is_empty()) {
+            (true, true) => self.error(at, format!("picture {request} has no JPEG and no note")),
+            (false, false) => self.error(
                 at,
-                format!("picture {} is not a baseline JPEG", picture.request),
-            );
+                format!("picture {request} has a JPEG and a note: {}", picture.note),
+            ),
+            (false, true) if size.is_none() => {
+                self.error(at, format!("picture {request} is not a baseline JPEG"));
+            }
+            _ => {}
         }
         let at_s = self.seconds(at);
         self.media.pictures.push(PictureEvent {
@@ -584,14 +602,15 @@ impl Recorder {
     }
 
     pub fn media_started(&mut self, at: i64, started: MediaStarted) {
+        self.abandon(at, |_| true);
         let at_s = self.seconds(at);
-        self.assembling = None;
         self.media.started.push(StartedEvent {
             at_s,
             session: started.session,
             path: started.path,
             title: started.title,
             artist: started.artist,
+            album: started.album,
             duration_ms: started.duration_ms,
             video: started
                 .video
@@ -601,28 +620,25 @@ impl Recorder {
         });
     }
 
+    /// An access unit still arriving that `abandoned` matches is an error: it never came whole.
+    fn abandon(&mut self, at: i64, abandoned: impl FnOnce(&MediaFrame) -> bool) {
+        if let Some(cut) = self.assembling.take_if(|a| abandoned(&a.head)) {
+            self.error(at, cut.cut_short());
+        }
+    }
+
     /// A unit's pieces come in order, each where the last ended, before any other message of
-    /// the stream's.
+    /// the stream's. A whole unit is timed by its last piece, when it could first be decoded.
     pub fn media_frame(&mut self, at: i64, at_client: ClientTime, piece: MediaFrame) {
         let continues = self.assembling.as_ref().is_some_and(|a| {
-            a.frame.session == piece.session
-                && a.frame.segment == piece.segment
-                && a.frame.pts_us == piece.pts_us
-                && a.frame.total == piece.total
-                && a.frame.data.len() == piece.offset as usize
+            a.head.session == piece.session
+                && a.head.segment == piece.segment
+                && a.head.pts_us == piece.pts_us
+                && a.head.total == piece.total
+                && a.received == piece.offset
         });
         if !continues {
-            if let Some(cut) = self.assembling.take() {
-                self.error(
-                    at,
-                    format!(
-                        "a media unit at {} µs stopped after {} of {} bytes",
-                        cut.frame.pts_us,
-                        cut.frame.data.len(),
-                        cut.frame.total
-                    ),
-                );
-            }
+            self.abandon(at, |_| true);
             if piece.offset != 0 {
                 self.error(
                     at,
@@ -634,30 +650,30 @@ impl Recorder {
                 return;
             }
             self.assembling = Some(Assembling {
-                frame: MediaFrame {
-                    data: Vec::with_capacity(piece.total as usize),
-                    ..piece.clone()
+                head: MediaFrame {
+                    data: Vec::new(),
+                    ..piece
                 },
+                received: 0,
                 pieces: 0,
-                first_at: at,
             });
         }
         let assembling = self.assembling.as_mut().expect("set above");
-        assembling.frame.data.extend_from_slice(&piece.data);
+        assembling.received = assembling.received.saturating_add(piece.data.len() as u32);
         assembling.pieces += 1;
-        if assembling.frame.data.len() < assembling.frame.total as usize {
+        if assembling.received < assembling.head.total {
             return;
         }
         let done = self.assembling.take().expect("set above");
-        let at_s = self.seconds(done.first_at);
+        let at_s = self.seconds(at);
         self.media.frames.push(MediaFrameEvent {
             at_s,
             at_client_ns: at_client.0,
-            session: done.frame.session,
-            segment: done.frame.segment,
-            pts_us: done.frame.pts_us,
-            keyframe: done.frame.keyframe,
-            bytes: done.frame.data.len(),
+            session: done.head.session,
+            segment: done.head.segment,
+            pts_us: done.head.pts_us,
+            keyframe: done.head.keyframe,
+            bytes: done.received as usize,
             pieces: done.pieces,
         });
     }
@@ -686,6 +702,7 @@ impl Recorder {
     }
 
     pub fn media_ended(&mut self, at: i64, session: u32, note: String) {
+        self.abandon(at, |unit| unit.session == session);
         let at_s = self.seconds(at);
         self.media.ended.push(EndedEvent {
             at_s,
@@ -775,6 +792,13 @@ impl Recorder {
         self.unknown_skipped += count;
     }
 
+    /// The session as it ends: a media unit still arriving never came whole.
+    pub fn finish(&mut self, now: i64) -> Report {
+        self.abandon(now, |_| true);
+        self.report(now)
+    }
+
+    /// The session so far.
     pub fn report(&self, now: i64) -> Report {
         Report {
             passed: self.errors.0 == 0,
@@ -847,6 +871,80 @@ mod tests {
         assert!((s.stddev - 28.866_070_047_722_12).abs() < 1e-9);
         assert_eq!(Stats::of(&[]), Stats::default());
         assert_eq!(Stats::of(&[3.0]).p99, 3.0);
+    }
+
+    fn recorder() -> Recorder {
+        Recorder::new(
+            0,
+            1,
+            DeviceProfile::default(),
+            ClockModel::default(),
+            (0, 1),
+        )
+    }
+
+    fn piece(session: u32, pts_us: i64, offset: u32, total: u32, len: usize) -> MediaFrame {
+        MediaFrame {
+            session,
+            segment: 1,
+            pts_us,
+            keyframe: false,
+            offset,
+            total,
+            data: vec![0; len],
+        }
+    }
+
+    #[test]
+    fn a_media_unit_is_counted_without_its_declared_size_and_timed_by_its_last_piece() {
+        let mut recorder = recorder();
+        recorder.media_frame(1_000_000_000, ClientTime(10), piece(1, 0, 0, u32::MAX, 4));
+        recorder.media_frame(2_000_000_000, ClientTime(20), piece(1, 0, 4, u32::MAX, 4));
+        recorder.media_frame(3_000_000_000, ClientTime(30), piece(1, 40, 0, 6, 2));
+        recorder.media_frame(4_000_000_000, ClientTime(40), piece(1, 40, 2, 6, 4));
+        let report = recorder.finish(5_000_000_000);
+        let frame = &report.media.frames[0];
+        assert_eq!(
+            (frame.at_s, frame.at_client_ns, frame.bytes, frame.pieces),
+            (4.0, 40, 6, 2)
+        );
+        assert_eq!(
+            report.errors,
+            ["3.000 s: a media unit at 0 µs stopped after 8 of 4294967295 bytes"]
+        );
+    }
+
+    #[test]
+    fn a_media_unit_cut_short_is_an_error_however_it_ends() {
+        let mut recorder = recorder();
+        recorder.media_frame(0, ClientTime(0), piece(1, 0, 0, 10, 4));
+        recorder.media_ended(1_000_000_000, 2, String::new());
+        assert!(recorder.report(0).passed, "another session's end");
+        recorder.media_ended(1_000_000_000, 1, String::new());
+        recorder.media_frame(0, ClientTime(0), piece(1, 40, 0, 10, 4));
+        recorder.media_started(2_000_000_000, MediaStarted::default());
+        recorder.media_frame(0, ClientTime(0), piece(2, 0, 0, 10, 4));
+        let report = recorder.finish(3_000_000_000);
+        assert_eq!(report.error_count, 3, "{:?}", report.errors);
+    }
+
+    #[test]
+    fn a_picture_carries_a_jpeg_or_a_note() {
+        let jpeg = vec![0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0, 2, 0, 3, 1, 1, 0x11, 0];
+        let picture = |jpeg: &[u8], note: &str| MediaPicture {
+            request: 1,
+            jpeg: jpeg.to_vec(),
+            note: note.into(),
+        };
+        let mut recorder = recorder();
+        recorder.media_picture(0, picture(&jpeg, ""));
+        recorder.media_picture(0, picture(&[], "no picture"));
+        assert!(recorder.report(0).passed, "{:?}", recorder.report(0).errors);
+        assert_eq!(recorder.report(0).media.pictures[0].size, Some((3, 2)));
+        recorder.media_picture(0, picture(&[], ""));
+        recorder.media_picture(0, picture(&jpeg, "too big"));
+        recorder.media_picture(0, picture(&[1, 2], ""));
+        assert_eq!(recorder.report(0).error_count, 3);
     }
 
     #[test]

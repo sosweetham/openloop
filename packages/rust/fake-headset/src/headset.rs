@@ -146,7 +146,7 @@ impl FakeHeadset {
 
     pub fn finish(mut self) -> Report {
         self.stop();
-        self.shared.report()
+        lock(&self.shared.recorder).finish(monotonic_ns())
     }
 
     fn stop(&mut self) {
