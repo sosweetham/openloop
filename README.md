@@ -118,6 +118,10 @@ Pre-release. Build from source. Planned work is tracked in the repository's
 - **The app library** (see [App library](#app-library)): apps and scripts registered with
   openloopd, which the OpenLoop app in the headset lists with their icons and starts, stops and
   brings to the front on the Mac. It is tested against a fake headset only.
+- **Your media, served to the headset** (see [Media](#media)): openloopd lists your home folder
+  and drives, makes pictures of photos, movies and songs, and plays movies and songs to the
+  headset, only ever reading them. It is tested against a fake headset; the Quest app has no
+  pages for it yet.
 
 ### Not yet
 
@@ -395,6 +399,8 @@ from the app takes effect when openloopd restarts, which the app offers to do; o
 | `OPENLOOP_AUDIO` | `scripts/openloopd.sh install` and `ensure` (so also `scripts/run.sh`); keep it set in your environment | `tap` (default), `synthetic` (a 440 Hz tone for every app, for tests) or `off` |
 | `OPENLOOP_USB_PORT` | `scripts/openloopd.sh install` and `ensure` (keep it set, as for `OPENLOOP_AUDIO`), or the app with `OPENLOOP_INPROCESS=1` | Moves the headset listeners off port 47800 (`0`: any free port) and leaves adb and USB networking alone; for tests |
 | `OPENLOOP_NCM` | `scripts/openloopd.sh install` and `ensure` (keep it set, as for `OPENLOOP_AUDIO`), which turn `off` into openloopd's `--no-ncm`; also openloopd itself, from its own environment | `on` (default) or `off`: openloopd does not listen on the headset's USB network, so the headset stays on adb (it still tries USB networking, which the Mac refuses) |
+| `OPENLOOP_MEDIA_CACHE` | openloopd | Moves the cache of pictures made of your media (default `~/Library/Caches/OpenLoop/media`, or `$XDG_CACHE_HOME/openloop/media` on Linux) |
+| `OPENLOOP_MEDIA_MOUNTS` | openloopd | The folders whose subfolders are drives the headset may browse, `:`-separated (default `/Volumes` on macOS; `/run/media/$USER` and `/media/$USER` on Linux) |
 | `debug.openloop.link` | the Quest app, once when it starts: `adb shell setprop debug.openloop.link adb`, then `adb shell am force-stop openloop.quest` and open the app again | `auto` (default: USB networking when it is up, else adb), `adb` (never USB networking: no question, nothing asked of Android) or `ncm` (USB networking only, with no adb fallback: the headset waits while USB networking is down); for comparing the two |
 | `OPENLOOP_INPROCESS=1` | `scripts/run.sh` | Runs the headset link inside the app, as before openloopd. Stop openloopd first (`scripts/openloopd.sh stop`). Kept for comparisons |
 | `OPENLOOP_SERVICE` | the app's process | Connects the runtime to another openloopd Mach service; used by tests |
@@ -553,6 +559,17 @@ instead when it has one. Anyone who can reach openloopd's control socket can mak
 program, but only your user can; anything that can connect to the headset's port on this Mac
 can start and stop the registered apps. See
 [App library](docs/ARCHITECTURE.md#app-library).
+
+## Media
+
+openloopd serves your files on the computer to the headset: your home folder, its Pictures,
+Videos, Movies, Music and Downloads, and drives as they are mounted. It lists the folders, sends
+pictures (a photo, a movie's poster or a frame of it, a song's album art) and plays movies and
+songs, converting what the headset cannot decode with `ffmpeg`. Install `ffmpeg` (with
+`ffprobe`) for it. It only ever reads your media: files are opened read-only, on Linux without
+touching their access times, nothing is written beside them, and hidden files and anything
+outside those places stay out of reach. The pictures it makes are kept in its own cache. The
+Quest app has no pages for it yet. See [Media](docs/ARCHITECTURE.md#media).
 
 ## Tests
 

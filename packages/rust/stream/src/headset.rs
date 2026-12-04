@@ -6,8 +6,8 @@ use std::thread;
 use std::time::Duration;
 
 use openloop_protocol::{
-    AudioFormat, AudioHeader, ClientStats, ControllerState, DeviceProfile, Message,
-    PROTOCOL_VERSION, ServerHello, Tracking, VideoHeader, View,
+    AudioFormat, AudioHeader, ClientStats, ControllerState, DeviceProfile, MediaFrameHeader,
+    Message, PROTOCOL_VERSION, ServerHello, Tracking, VideoHeader, View,
 };
 
 use crate::link::{Link, Route, Traffic, Transport};
@@ -177,6 +177,9 @@ pub enum Change {
 /// in order. It must not call back into the [`Headset`].
 pub trait Observer: Send + Sync {
     fn changed(&self, state: &HeadsetState, change: Change);
+    /// The wearer's `BrowseMedia`, `FetchPicture`, `PlayMedia` or `ControlMedia`, told on the
+    /// link thread without the state locked (docs/ARCHITECTURE.md § Media). It must not block.
+    fn media(&self, _request: Message) {}
 }
 
 /// Owns the transport and the current headset link; shared between its owner and its threads.
@@ -295,6 +298,13 @@ impl Headset {
             .is_some_and(|link| link.send_audio(header, samples).is_ok())
     }
 
+    /// Sends a piece of a media access unit without copying it; dropped when no headset is
+    /// connected.
+    pub fn send_media_frame(&self, header: MediaFrameHeader, data: &[u8]) -> bool {
+        self.current()
+            .is_some_and(|link| link.send_media_frame(header, data).is_ok())
+    }
+
     /// Tells the headset `stream` is over, if it is the one it was told about.
     pub fn end_audio(&self, stream: u16) {
         let mut state = self.state();
@@ -357,6 +367,18 @@ impl Headset {
     }
 
     fn handle(&self, link: &Arc<dyn Link>, message: Message) {
+        if matches!(
+            message,
+            Message::BrowseMedia { .. }
+                | Message::FetchPicture { .. }
+                | Message::PlayMedia { .. }
+                | Message::ControlMedia { .. }
+        ) {
+            if let Some(observer) = &self.observer {
+                observer.media(message);
+            }
+            return;
+        }
         let now = now_ns();
         let mut state = self.state();
         let change = match message {
@@ -425,7 +447,18 @@ impl Headset {
             | Message::AudioStop { .. }
             | Message::Library(_)
             | Message::AppIcon { .. }
-            | Message::AppNotice { .. } => return,
+            | Message::AppNotice { .. }
+            | Message::BrowseMedia { .. }
+            | Message::MediaListing(_)
+            | Message::FetchPicture { .. }
+            | Message::MediaPicture(_)
+            | Message::PlayMedia { .. }
+            | Message::ControlMedia { .. }
+            | Message::MediaStarted(_)
+            | Message::MediaFrame(_)
+            | Message::MediaClock(_)
+            | Message::MediaCue(_)
+            | Message::MediaEnded { .. } => return,
         };
         self.notify(&state, change);
     }

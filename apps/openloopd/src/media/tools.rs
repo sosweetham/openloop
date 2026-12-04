@@ -1,0 +1,249 @@
+//! `ffmpeg` and `ffprobe`, which read every media file for `openloopd` (docs/ARCHITECTURE.md
+//! § Media). A file reaches them only as their standard input, opened by
+//! [`super::places::open`], and they may open nothing else: the `fd` protocol is the only one
+//! allowed, so a playlist or a reference inside a file cannot lead them to another path.
+
+use std::io::Read;
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Keeps this much of a failed run's error output.
+const STDERR_TAIL: usize = 2048;
+
+#[derive(Clone, Debug)]
+pub struct Tools {
+    pub ffmpeg: PathBuf,
+    pub ffprobe: PathBuf,
+    /// The GPU's H.264 encoder, for movies the headset cannot decode as they are; `None`
+    /// encodes on the CPU.
+    pub encoder: Option<Encoder>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Encoder {
+    /// VA-API on this render node.
+    Vaapi(PathBuf),
+    VideoToolbox,
+}
+
+impl Tools {
+    /// Looks on `PATH`, then where Homebrew and distributions install them, since a service's
+    /// `PATH` is short.
+    pub fn find() -> Result<Tools, String> {
+        let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from))
+            .collect();
+        let find = |name: &str| {
+            dirs.iter()
+                .map(|d| d.join(name))
+                .find(|p| p.is_file())
+                .ok_or_else(|| format!("{name} is not installed"))
+        };
+        let mut tools = Tools {
+            ffmpeg: find("ffmpeg")?,
+            ffprobe: find("ffprobe")?,
+            encoder: None,
+        };
+        tools.encoder = tools.working_encoder();
+        Ok(tools)
+    }
+
+    /// `ffmpeg` with the options every run takes; the input is standard input.
+    pub fn ffmpeg(&self) -> Command {
+        let mut command = Command::new(&self.ffmpeg);
+        command.args(["-hide_banner", "-nostdin", "-v", "error"]);
+        command
+    }
+
+    pub fn ffprobe(&self) -> Command {
+        let mut command = Command::new(&self.ffprobe);
+        command.args(["-v", "error"]);
+        command
+    }
+
+    /// A GPU encoder that works, found by encoding two frames with each.
+    fn working_encoder(&self) -> Option<Encoder> {
+        let mut candidates = Vec::new();
+        if cfg!(target_os = "macos") {
+            candidates.push(Encoder::VideoToolbox);
+        } else if let Ok(entries) = std::fs::read_dir("/dev/dri") {
+            let mut nodes: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with("renderD"))
+                })
+                .collect();
+            nodes.sort();
+            candidates.extend(nodes.into_iter().map(Encoder::Vaapi));
+        }
+        candidates.into_iter().find(|encoder| {
+            let mut command = self.ffmpeg();
+            encoder.device_args(&mut command);
+            command
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=256x144:rate=25",
+                    "-frames:v",
+                    "2",
+                ])
+                .args(encoder.encode_args(""))
+                .args(["-f", "null", "-"])
+                .stdin(Stdio::null());
+            run(command, None, Duration::from_secs(10)).is_ok()
+        })
+    }
+}
+
+impl Encoder {
+    /// What goes before the input.
+    pub fn device_args(&self, command: &mut Command) {
+        if let Encoder::Vaapi(node) = self {
+            command.arg("-vaapi_device").arg(node);
+        }
+    }
+
+    /// The filters and encoder: `filters` (may be empty) run on the CPU first.
+    pub fn encode_args(&self, filters: &str) -> Vec<String> {
+        let join = |last: &str| {
+            if filters.is_empty() {
+                last.to_owned()
+            } else {
+                format!("{filters},{last}")
+            }
+        };
+        let args: &[&str] = match self {
+            Encoder::Vaapi(_) => &["-vf", &join("format=nv12,hwupload"), "-c:v", "h264_vaapi"],
+            Encoder::VideoToolbox => &[
+                "-vf",
+                &join("format=nv12"),
+                "-c:v",
+                "h264_videotoolbox",
+                "-b:v",
+                "20M",
+            ],
+        };
+        args.iter().map(|&a| a.to_owned()).collect()
+    }
+}
+
+/// Runs `command` with `input` as its standard input and returns what it wrote, or why it failed;
+/// a run past `limit` is killed.
+pub fn run(
+    mut command: Command,
+    input: Option<OwnedFd>,
+    limit: Duration,
+) -> Result<Vec<u8>, String> {
+    if let Some(input) = input {
+        command.stdin(Stdio::from(input));
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let program = program_name(command.get_program());
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("{program} did not start: {e}"))?;
+    let out = drain(child.stdout.take(), usize::MAX);
+    let err = drain(child.stderr.take(), STDERR_TAIL);
+    let status = wait(&mut child, limit);
+    let stdout = out.join().unwrap_or_default();
+    let stderr = err.join().unwrap_or_default();
+    match status {
+        Some(status) if status.success() => Ok(stdout),
+        Some(status) => Err(failure(&program, &stderr, &status.to_string())),
+        None => Err(format!("{program} took longer than {} s", limit.as_secs())),
+    }
+}
+
+/// Waits for `child` until `limit`, then kills it; its status, or `None` if it was killed.
+pub fn wait(child: &mut Child, limit: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Reads `from` to its end on a thread of its own, keeping at most the last `keep` bytes.
+pub fn drain(from: Option<impl Read + Send + 'static>, keep: usize) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut kept = Vec::new();
+        let Some(mut from) = from else {
+            return kept;
+        };
+        let mut buf = [0u8; 64 << 10];
+        while let Ok(n) = from.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            kept.extend_from_slice(&buf[..n]);
+            if kept.len() > keep {
+                kept.drain(..kept.len() - keep);
+            }
+        }
+        kept
+    })
+}
+
+/// The last line `program` wrote to its error output, or what became of it.
+pub fn failure(program: &str, stderr: &[u8], status: &str) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    match text.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
+        Some(line) => format!("{program}: {line}"),
+        None => format!("{program} failed ({status})"),
+    }
+}
+
+fn program_name(program: &std::ffi::OsStr) -> String {
+    Path::new(program)
+        .file_name()
+        .map_or_else(|| program.to_string_lossy(), |n| n.to_string_lossy())
+        .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_returns_its_output_or_its_last_error_line() {
+        let mut ok = Command::new("sh");
+        ok.args(["-c", "cat; echo done"]);
+        let (read, write) = std::io::pipe().unwrap();
+        drop(write);
+        assert_eq!(
+            run(ok, Some(read.into()), Duration::from_secs(5)).unwrap(),
+            b"done\n"
+        );
+        let mut bad = Command::new("sh");
+        bad.args(["-c", "echo first >&2; echo 'the real reason' >&2; exit 3"]);
+        assert_eq!(
+            run(bad, None, Duration::from_secs(5)).unwrap_err(),
+            "sh: the real reason"
+        );
+    }
+
+    #[test]
+    fn a_run_past_its_limit_is_killed() {
+        let mut slow = Command::new("sleep");
+        slow.arg("30");
+        let started = Instant::now();
+        let err = run(slow, None, Duration::from_millis(100)).unwrap_err();
+        assert!(err.contains("longer than"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+}

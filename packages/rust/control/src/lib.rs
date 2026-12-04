@@ -26,6 +26,10 @@ pub const SETTINGS_VAR: &str = "OPENLOOP_SETTINGS";
 pub const APPS_VAR: &str = "OPENLOOP_APPS";
 /// Moves the telemetry cache.
 pub const TELEMETRY_VAR: &str = "OPENLOOP_TELEMETRY";
+/// Moves the media picture cache.
+pub const MEDIA_CACHE_VAR: &str = "OPENLOOP_MEDIA_CACHE";
+/// The folders drives are mounted in, `:`-separated, in place of the system's (tests).
+pub const MEDIA_MOUNTS_VAR: &str = "OPENLOOP_MEDIA_MOUNTS";
 /// Moves the latency file (docs/ARCHITECTURE.md § Time).
 pub const LATENCY_VAR: &str = "OPENLOOP_LATENCY";
 /// The telemetry cache's size cap unless the settings say otherwise.
@@ -610,6 +614,24 @@ pub fn telemetry_dir() -> PathBuf {
         .filter(|dir| dir.is_absolute())
         .unwrap_or_else(|| home.join(".cache"))
         .join("openloop/telemetry")
+}
+
+/// Where `openloopd` keeps the pictures it made of the wearer's media: `MEDIA_CACHE_VAR`, else
+/// macOS's ~/Library/Caches/OpenLoop/media, else $XDG_CACHE_HOME/openloop/media, else
+/// ~/.cache/openloop/media.
+pub fn media_cache_dir() -> PathBuf {
+    if let Some(dir) = env::var_os(MEDIA_CACHE_VAR).filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let home = env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    if cfg!(target_os = "macos") {
+        return home.join("Library/Caches/OpenLoop/media");
+    }
+    env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| home.join(".cache"))
+        .join("openloop/media")
 }
 
 /// The latency file, which `openloopd` keeps while an app streams: `LATENCY_VAR`, else

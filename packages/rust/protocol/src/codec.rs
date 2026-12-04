@@ -34,6 +34,26 @@ mod kind {
     pub const STOP_APP: u8 = 18;
     pub const APP_NOTICE: u8 = 19;
     pub const CLIENT_STATS: u8 = 20;
+    pub const BROWSE_MEDIA: u8 = 21;
+    pub const MEDIA_LISTING: u8 = 22;
+    pub const FETCH_PICTURE: u8 = 23;
+    pub const MEDIA_PICTURE: u8 = 24;
+    pub const PLAY_MEDIA: u8 = 25;
+    pub const CONTROL_MEDIA: u8 = 26;
+    pub const MEDIA_STARTED: u8 = 27;
+    pub const MEDIA_FRAME: u8 = 28;
+    pub const MEDIA_CLOCK: u8 = 29;
+    pub const MEDIA_CUE: u8 = 30;
+    pub const MEDIA_ENDED: u8 = 31;
+}
+
+mod control {
+    pub const PAUSE: u8 = 1;
+    pub const RESUME: u8 = 2;
+    pub const SEEK: u8 = 3;
+    pub const NEXT: u8 = 4;
+    pub const PREVIOUS: u8 = 5;
+    pub const STOP: u8 = 6;
 }
 
 /// Appends `message` as `[kind][payload]`, the unit a datagram link would send.
@@ -62,6 +82,22 @@ fn framed(out: &mut Vec<u8>, body: impl FnOnce(&mut Writer<'_>)) {
     body(&mut Writer(out));
     let len = (out.len() - start - 4) as u32;
     out[start..start + 4].copy_from_slice(&len.to_le_bytes());
+}
+
+/// Everything in a [`MediaFrame`] but its data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MediaFrameHeader {
+    pub session: u32,
+    pub segment: u32,
+    pub pts_us: i64,
+    pub keyframe: bool,
+    pub offset: u32,
+    pub total: u32,
+}
+
+/// [`encode_framed`] for a piece of a media access unit that stays in the sender's own buffer.
+pub fn encode_media_frame_framed(header: MediaFrameHeader, data: &[u8], out: &mut Vec<u8>) {
+    framed(out, |w| w.media_frame(header, data));
 }
 
 /// Decodes one `[kind][payload]` unit. `Ok(None)` is a kind this build does not know, which the
@@ -151,6 +187,87 @@ pub fn decode(bytes: &[u8]) -> Result<Option<Message>, DecodeError> {
             text: r.str()?,
         },
         kind::CLIENT_STATS => Message::ClientStats(r.client_stats()?),
+        kind::BROWSE_MEDIA => Message::BrowseMedia {
+            request: r.u32()?,
+            path: r.str()?,
+        },
+        kind::MEDIA_LISTING => Message::MediaListing(r.media_listing()?),
+        kind::FETCH_PICTURE => Message::FetchPicture {
+            request: r.u32()?,
+            path: r.str()?,
+            size: r.u16()?,
+        },
+        kind::MEDIA_PICTURE => {
+            let request = r.u32()?;
+            let len = r.u32()? as usize;
+            if len > MAX_PICTURE_BYTES {
+                return Err(DecodeError::Malformed);
+            }
+            Message::MediaPicture(MediaPicture {
+                request,
+                jpeg: r.take(len)?.to_vec(),
+                note: r.str()?,
+            })
+        }
+        kind::PLAY_MEDIA => Message::PlayMedia {
+            path: r.str()?,
+            start_ms: r.u64()?,
+        },
+        kind::CONTROL_MEDIA => {
+            let session = r.u32()?;
+            let action = r.u8()?;
+            let position_ms = r.u64()?;
+            let control = match action {
+                control::PAUSE => MediaControl::Pause,
+                control::RESUME => MediaControl::Resume,
+                control::SEEK => MediaControl::Seek { position_ms },
+                control::NEXT => MediaControl::Next,
+                control::PREVIOUS => MediaControl::Previous,
+                control::STOP => MediaControl::Stop,
+                _ => return Err(DecodeError::Malformed),
+            };
+            Message::ControlMedia { session, control }
+        }
+        kind::MEDIA_STARTED => Message::MediaStarted(r.media_started()?),
+        kind::MEDIA_FRAME => {
+            let session = r.u32()?;
+            let segment = r.u32()?;
+            let pts_us = r.i64()?;
+            let keyframe = r.bool()?;
+            let offset = r.u32()?;
+            let total = r.u32()?;
+            let len = r.u32()? as usize;
+            if len > MAX_MEDIA_CHUNK || offset as usize + len > total as usize {
+                return Err(DecodeError::Malformed);
+            }
+            Message::MediaFrame(MediaFrame {
+                session,
+                segment,
+                pts_us,
+                keyframe,
+                offset,
+                total,
+                data: r.take(len)?.to_vec(),
+            })
+        }
+        kind::MEDIA_CLOCK => Message::MediaClock(MediaClock {
+            session: r.u32()?,
+            segment: r.u32()?,
+            position_us: r.i64()?,
+            at: ClientTime(r.i64()?),
+            paused: r.bool()?,
+        }),
+        kind::MEDIA_CUE => Message::MediaCue(MediaCue {
+            session: r.u32()?,
+            segment: r.u32()?,
+            start_us: r.i64()?,
+            end_us: r.i64()?,
+            text: r.str()?,
+        }),
+        kind::MEDIA_ENDED => Message::MediaEnded {
+            session: r.u32()?,
+            note: r.str()?,
+        },
         _ => return Ok(None),
     }))
 }
@@ -413,7 +530,132 @@ impl Writer<'_> {
                     self.u8(byte);
                 }
             }
+            Message::BrowseMedia { request, path } => {
+                self.u8(kind::BROWSE_MEDIA);
+                self.u32(*request);
+                self.str(path);
+            }
+            Message::MediaListing(l) => {
+                self.u8(kind::MEDIA_LISTING);
+                self.u32(l.request);
+                self.str(&l.path);
+                self.str(&l.title);
+                self.str(&l.parent);
+                let entries = &l.entries[..l.entries.len().min(MAX_MEDIA_ENTRIES)];
+                self.u32(entries.len() as u32);
+                for e in entries {
+                    self.str(&e.name);
+                    self.str(&e.path);
+                    self.u8(e.kind.code());
+                    self.u64(e.size);
+                }
+                self.str(&l.note);
+            }
+            Message::FetchPicture {
+                request,
+                path,
+                size,
+            } => {
+                self.u8(kind::FETCH_PICTURE);
+                self.u32(*request);
+                self.str(path);
+                self.u16(*size);
+            }
+            Message::MediaPicture(p) => {
+                self.u8(kind::MEDIA_PICTURE);
+                self.u32(p.request);
+                // A picture past the limit would be refused whole; it goes as none instead.
+                let jpeg: &[u8] = if p.jpeg.len() > MAX_PICTURE_BYTES {
+                    &[]
+                } else {
+                    &p.jpeg
+                };
+                self.u32(jpeg.len() as u32);
+                self.0.extend_from_slice(jpeg);
+                self.str(&p.note);
+            }
+            Message::PlayMedia { path, start_ms } => {
+                self.u8(kind::PLAY_MEDIA);
+                self.str(path);
+                self.u64(*start_ms);
+            }
+            Message::ControlMedia { session, control } => {
+                self.u8(kind::CONTROL_MEDIA);
+                self.u32(*session);
+                let (action, position_ms) = match *control {
+                    MediaControl::Pause => (control::PAUSE, 0),
+                    MediaControl::Resume => (control::RESUME, 0),
+                    MediaControl::Seek { position_ms } => (control::SEEK, position_ms),
+                    MediaControl::Next => (control::NEXT, 0),
+                    MediaControl::Previous => (control::PREVIOUS, 0),
+                    MediaControl::Stop => (control::STOP, 0),
+                };
+                self.u8(action);
+                self.u64(position_ms);
+            }
+            Message::MediaStarted(m) => {
+                self.u8(kind::MEDIA_STARTED);
+                self.u32(m.session);
+                self.str(&m.path);
+                self.str(&m.title);
+                self.str(&m.artist);
+                self.str(&m.album);
+                self.u64(m.duration_ms);
+                self.bool(m.video.is_some());
+                if let Some(v) = &m.video {
+                    self.u8(v.codec.code());
+                    self.u32(v.width);
+                    self.u32(v.height);
+                    self.u32(v.config.len() as u32);
+                    self.0.extend_from_slice(&v.config);
+                }
+                self.u16(m.track);
+                self.u16(m.tracks);
+            }
+            Message::MediaFrame(f) => self.media_frame(
+                MediaFrameHeader {
+                    session: f.session,
+                    segment: f.segment,
+                    pts_us: f.pts_us,
+                    keyframe: f.keyframe,
+                    offset: f.offset,
+                    total: f.total,
+                },
+                &f.data,
+            ),
+            Message::MediaClock(c) => {
+                self.u8(kind::MEDIA_CLOCK);
+                self.u32(c.session);
+                self.u32(c.segment);
+                self.i64(c.position_us);
+                self.i64(c.at.0);
+                self.bool(c.paused);
+            }
+            Message::MediaCue(c) => {
+                self.u8(kind::MEDIA_CUE);
+                self.u32(c.session);
+                self.u32(c.segment);
+                self.i64(c.start_us);
+                self.i64(c.end_us);
+                self.str(&c.text);
+            }
+            Message::MediaEnded { session, note } => {
+                self.u8(kind::MEDIA_ENDED);
+                self.u32(*session);
+                self.str(note);
+            }
         }
+    }
+    fn media_frame(&mut self, h: MediaFrameHeader, data: &[u8]) {
+        self.u8(kind::MEDIA_FRAME);
+        self.u32(h.session);
+        self.u32(h.segment);
+        self.i64(h.pts_us);
+        self.bool(h.keyframe);
+        self.u32(h.offset);
+        self.u32(h.total);
+        self.u32(data.len() as u32);
+        self.0.extend_from_slice(data);
     }
     fn u8(&mut self, v: u8) {
         self.0.push(v);
@@ -563,6 +805,68 @@ impl<'a> Reader<'a> {
             });
         }
         Ok(apps)
+    }
+    fn media_listing(&mut self) -> Result<MediaListing, DecodeError> {
+        let request = self.u32()?;
+        let path = self.str()?;
+        let title = self.str()?;
+        let parent = self.str()?;
+        let count = self.u32()? as usize;
+        if count > MAX_MEDIA_ENTRIES {
+            return Err(DecodeError::Malformed);
+        }
+        // Each entry takes at least 17 bytes, so a count the payload cannot hold reserves
+        // nothing.
+        let mut entries = Vec::with_capacity(count.min(self.0.len() / 17));
+        for _ in 0..count {
+            entries.push(MediaEntry {
+                name: self.str()?,
+                path: self.str()?,
+                kind: MediaKind::from_code(self.u8()?),
+                size: self.u64()?,
+            });
+        }
+        Ok(MediaListing {
+            request,
+            path,
+            title,
+            parent,
+            entries,
+            note: self.str()?,
+        })
+    }
+    fn media_started(&mut self) -> Result<MediaStarted, DecodeError> {
+        let session = self.u32()?;
+        let path = self.str()?;
+        let title = self.str()?;
+        let artist = self.str()?;
+        let album = self.str()?;
+        let duration_ms = self.u64()?;
+        let video = if self.bool()? {
+            let codec = VideoCodec::from_code(self.u8()?);
+            let width = self.u32()?;
+            let height = self.u32()?;
+            let len = self.u32()? as usize;
+            Some(MediaVideoFormat {
+                codec,
+                width,
+                height,
+                config: self.take(len)?.to_vec(),
+            })
+        } else {
+            None
+        };
+        Ok(MediaStarted {
+            session,
+            path,
+            title,
+            artist,
+            album,
+            duration_ms,
+            video,
+            track: self.u16()?,
+            tracks: self.u16()?,
+        })
     }
     fn f32s<const N: usize>(&mut self) -> Result<[f32; N], DecodeError> {
         let mut out = [0.0; N];
@@ -800,7 +1104,105 @@ mod tests {
                 text: "hello_xr could not start: no such file".into(),
             },
             Message::ClientStats(client_stats()),
+            Message::BrowseMedia {
+                request: 7,
+                path: "/home/wearer/Pictures".into(),
+            },
+            Message::MediaListing(listing()),
+            Message::FetchPicture {
+                request: 8,
+                path: "/home/wearer/Pictures/sea.jpg".into(),
+                size: 256,
+            },
+            Message::MediaPicture(MediaPicture {
+                request: 8,
+                jpeg: vec![0xff, 0xd8, 0xff, 0xd9],
+                note: String::new(),
+            }),
+            Message::PlayMedia {
+                path: "/run/media/wearer/Drive/film.mkv".into(),
+                start_ms: 90_000,
+            },
+            Message::ControlMedia {
+                session: 3,
+                control: MediaControl::Seek {
+                    position_ms: 61_500,
+                },
+            },
+            Message::MediaStarted(MediaStarted {
+                session: 3,
+                path: "/run/media/wearer/Drive/film.mkv".into(),
+                title: "Film".into(),
+                artist: String::new(),
+                album: String::new(),
+                duration_ms: 5_400_000,
+                video: Some(MediaVideoFormat {
+                    codec: VideoCodec::Hevc,
+                    width: 3840,
+                    height: 2160,
+                    config: vec![0, 0, 0, 1, 0x40, 0x01, 0x0c],
+                }),
+                track: 0,
+                tracks: 0,
+            }),
+            Message::MediaFrame(MediaFrame {
+                session: 3,
+                segment: 2,
+                pts_us: -41_708,
+                keyframe: true,
+                offset: 4,
+                total: 10,
+                data: vec![1, 2, 3, 4, 5, 6],
+            }),
+            Message::MediaClock(MediaClock {
+                session: 3,
+                segment: 2,
+                position_us: 61_500_000,
+                at: ClientTime(123_456_789),
+                paused: true,
+            }),
+            Message::MediaCue(MediaCue {
+                session: 3,
+                segment: 2,
+                start_us: 62_000_000,
+                end_us: 64_500_000,
+                text: "Hello there".into(),
+            }),
+            Message::MediaEnded {
+                session: 3,
+                note: "the file could not be read".into(),
+            },
         ]
+    }
+
+    fn listing() -> MediaListing {
+        MediaListing {
+            request: 7,
+            path: "/home/wearer/Pictures".into(),
+            title: "Pictures".into(),
+            parent: "/home/wearer".into(),
+            entries: vec![
+                MediaEntry {
+                    name: "walls".into(),
+                    path: "/home/wearer/Pictures/walls".into(),
+                    kind: MediaKind::Folder,
+                    size: 0,
+                },
+                MediaEntry {
+                    name: "sea.jpg".into(),
+                    path: "/home/wearer/Pictures/sea.jpg".into(),
+                    kind: MediaKind::Image,
+                    size: 1_234_567,
+                },
+                MediaEntry {
+                    name: "later".into(),
+                    path: "/home/wearer/Pictures/later".into(),
+                    kind: MediaKind::Other(77),
+                    size: 1,
+                },
+            ],
+            note: String::new(),
+        }
     }
 
     fn client_stats() -> ClientStats {
@@ -875,7 +1277,7 @@ mod tests {
     #[test]
     fn every_kind_keeps_its_number() {
         let kinds: Vec<u8> = samples().iter().map(|m| encoded(m)[0]).collect();
-        assert_eq!(kinds, (1..=20).collect::<Vec<u8>>());
+        assert_eq!(kinds, (1..=31).collect::<Vec<u8>>());
     }
 
     #[test]
@@ -941,6 +1343,147 @@ mod tests {
             [0x80, 0xbb, 0, 0, 2],
             "rate and channels last"
         );
+    }
+
+    #[test]
+    fn media_kinds_keep_their_codes_and_unknown_ones_survive() {
+        for (kind, code) in [
+            (MediaKind::Folder, 1),
+            (MediaKind::Drive, 2),
+            (MediaKind::Video, 3),
+            (MediaKind::Audio, 4),
+            (MediaKind::Image, 5),
+        ] {
+            assert_eq!(kind.code(), code);
+            assert_eq!(MediaKind::from_code(code), kind);
+        }
+        assert_eq!(MediaKind::from_code(77), MediaKind::Other(77));
+        assert!(MediaKind::Drive.is_folder() && !MediaKind::Other(1).is_folder());
+        assert_eq!(VideoCodec::from_code(1), VideoCodec::H264);
+        assert_eq!(VideoCodec::from_code(2), VideoCodec::Hevc);
+        assert_eq!(VideoCodec::from_code(9), VideoCodec::Other(9));
+    }
+
+    #[test]
+    fn a_listing_longer_than_the_limit_is_cut_when_sent_and_refused_when_read() {
+        let entry = listing().entries[1].clone();
+        let long = MediaListing {
+            entries: vec![entry; MAX_MEDIA_ENTRIES + 5],
+            ..listing()
+        };
+        let Ok(Some(Message::MediaListing(read))) = decode(&encoded(&Message::MediaListing(long)))
+        else {
+            panic!("a cut listing decodes");
+        };
+        assert_eq!(read.entries.len(), MAX_MEDIA_ENTRIES);
+        let mut forged = encoded(&Message::MediaListing(MediaListing {
+            entries: vec![],
+            ..listing()
+        }));
+        let count_at = forged.len() - 4 - 4;
+        forged[count_at..count_at + 4]
+            .copy_from_slice(&(MAX_MEDIA_ENTRIES as u32 + 1).to_le_bytes());
+        assert_eq!(decode(&forged), Err(DecodeError::Malformed));
+    }
+
+    #[test]
+    fn a_media_frame_piece_must_fit_its_unit_and_the_chunk_limit() {
+        let frame = |offset, total, len| {
+            encoded(&Message::MediaFrame(MediaFrame {
+                session: 1,
+                segment: 1,
+                pts_us: 0,
+                keyframe: false,
+                offset,
+                total,
+                data: vec![7; len],
+            }))
+        };
+        assert!(matches!(decode(&frame(0, 10, 10)), Ok(Some(_))));
+        assert_eq!(decode(&frame(4, 10, 7)), Err(DecodeError::Malformed));
+        let big = MAX_MEDIA_CHUNK as u32 + 1;
+        assert_eq!(
+            decode(&frame(0, big, MAX_MEDIA_CHUNK + 1)),
+            Err(DecodeError::Malformed)
+        );
+    }
+
+    #[test]
+    fn a_media_frame_framed_from_a_borrowed_buffer_is_the_message() {
+        let Message::MediaFrame(frame) = samples().swap_remove(27) else {
+            panic!("kind 28 is a media frame");
+        };
+        let header = MediaFrameHeader {
+            session: frame.session,
+            segment: frame.segment,
+            pts_us: frame.pts_us,
+            keyframe: frame.keyframe,
+            offset: frame.offset,
+            total: frame.total,
+        };
+        let mut borrowed = Vec::new();
+        encode_media_frame_framed(header, &frame.data, &mut borrowed);
+        assert_eq!(borrowed, framed(&[Message::MediaFrame(frame)]));
+    }
+
+    #[test]
+    fn a_picture_past_the_limit_goes_as_none_and_a_forged_length_is_refused() {
+        let huge = Message::MediaPicture(MediaPicture {
+            request: 4,
+            jpeg: vec![1; MAX_PICTURE_BYTES + 1],
+            note: String::new(),
+        });
+        assert_eq!(
+            decode(&encoded(&huge)),
+            Ok(Some(Message::MediaPicture(MediaPicture {
+                request: 4,
+                jpeg: vec![],
+                note: String::new(),
+            })))
+        );
+        let mut forged = vec![kind::MEDIA_PICTURE, 4, 0, 0, 0];
+        forged.extend_from_slice(&(MAX_PICTURE_BYTES as u32 + 1).to_le_bytes());
+        assert_eq!(decode(&forged), Err(DecodeError::Malformed));
+    }
+
+    #[test]
+    fn every_control_round_trips_and_an_unknown_one_is_malformed() {
+        for control in [
+            MediaControl::Pause,
+            MediaControl::Resume,
+            MediaControl::Seek { position_ms: 1 },
+            MediaControl::Next,
+            MediaControl::Previous,
+            MediaControl::Stop,
+        ] {
+            let message = Message::ControlMedia {
+                session: 9,
+                control,
+            };
+            assert_eq!(decode(&encoded(&message)), Ok(Some(message)));
+        }
+        let mut bytes = encoded(&Message::ControlMedia {
+            session: 9,
+            control: MediaControl::Stop,
+        });
+        bytes[5] = 99;
+        assert_eq!(decode(&bytes), Err(DecodeError::Malformed));
+    }
+
+    #[test]
+    fn sound_alone_starts_without_a_video_format() {
+        let song = Message::MediaStarted(MediaStarted {
+            session: 4,
+            path: "/home/wearer/Music/a.flac".into(),
+            title: "A".into(),
+            artist: "B".into(),
+            album: "C".into(),
+            duration_ms: 1,
+            video: None,
+            track: 2,
+            tracks: 11,
+        });
+        assert_eq!(decode(&encoded(&song)), Ok(Some(song)));
     }
 
     #[test]

@@ -13,8 +13,8 @@ mod codec;
 mod message;
 
 pub use codec::{
-    AudioPacketRef, DecodeError, StreamDecoder, decode, encode, encode_audio_framed, encode_framed,
-    encode_video_framed,
+    AudioPacketRef, DecodeError, MediaFrameHeader, StreamDecoder, decode, encode,
+    encode_audio_framed, encode_framed, encode_media_frame_framed, encode_video_framed,
 };
 pub use message::*;
 

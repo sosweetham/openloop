@@ -23,6 +23,8 @@ mod library;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod log;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod media;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod ncm;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod permission;
@@ -69,6 +71,7 @@ mod agent {
     use crate::launch::{self as launcher, Launcher};
     use crate::library::Library;
     use crate::log;
+    use crate::media;
     use crate::ncm::QuestInterfaces;
     use crate::permission::{self, Jobs};
     use crate::stage::Stage;
@@ -330,6 +333,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
         });
         let usb_network = ncm.as_ref().map(QuestInterfaces::current);
         let headset = Headset::observed(Some(hub.clone()));
+        hub.watch_media(media::start(headset.clone(), hub.media_playing()));
         let stage = Arc::new(Stage::new(headset.clone(), hub.clone()));
         let permission = Permission::in_dir(options.audio_state.clone());
         let audio = Audio::start(

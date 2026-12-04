@@ -116,6 +116,11 @@ impl FakeHeadset {
         })
     }
 
+    /// Sends `message` as the wearer would, such as a media request; `false` with no link.
+    pub fn send(&self, message: &Message) -> bool {
+        self.shared.send(message)
+    }
+
     /// Acts now, as a cue would.
     pub fn act(&self, action: Action) {
         self.shared.act(action, KeyframeReason::Caller);
@@ -391,6 +396,19 @@ impl Shared {
                 lock(&self.recorder).app_icon(arrival, id, size, rgba.len());
             }
             Message::AppNotice { id, text } => lock(&self.recorder).app_notice(arrival, id, text),
+            Message::MediaListing(listing) => lock(&self.recorder).media_listing(arrival, listing),
+            Message::MediaPicture(picture) => lock(&self.recorder).media_picture(arrival, picture),
+            Message::MediaStarted(started) => lock(&self.recorder).media_started(arrival, started),
+            Message::MediaFrame(piece) => {
+                lock(&self.recorder).media_frame(arrival, self.clock.at(arrival), piece);
+            }
+            Message::MediaClock(clock) => {
+                lock(&self.recorder).media_clock(arrival, self.clock.at(arrival), clock);
+            }
+            Message::MediaCue(cue) => lock(&self.recorder).media_cue(arrival, cue),
+            Message::MediaEnded { session, note } => {
+                lock(&self.recorder).media_ended(arrival, session, note);
+            }
             other @ (Message::ClientHello(_)
             | Message::LaunchApp { .. }
             | Message::StopApp { .. }
@@ -399,7 +417,11 @@ impl Shared {
             | Message::Recenter
             | Message::KeyframeRequest
             | Message::InputFocus { .. }
-            | Message::ClientStats(_)) => lock(&self.recorder).error(
+            | Message::ClientStats(_)
+            | Message::BrowseMedia { .. }
+            | Message::FetchPicture { .. }
+            | Message::PlayMedia { .. }
+            | Message::ControlMedia { .. }) => lock(&self.recorder).error(
                 arrival,
                 format!("the Mac sent {}, which only a headset sends", name(&other)),
             ),
@@ -577,5 +599,16 @@ fn name(message: &Message) -> &'static str {
         Message::StopApp { .. } => "StopApp",
         Message::AppNotice { .. } => "AppNotice",
         Message::ClientStats(_) => "ClientStats",
+        Message::BrowseMedia { .. } => "BrowseMedia",
+        Message::MediaListing(_) => "MediaListing",
+        Message::FetchPicture { .. } => "FetchPicture",
+        Message::MediaPicture(_) => "MediaPicture",
+        Message::PlayMedia { .. } => "PlayMedia",
+        Message::ControlMedia { .. } => "ControlMedia",
+        Message::MediaStarted(_) => "MediaStarted",
+        Message::MediaFrame(_) => "MediaFrame",
+        Message::MediaClock(_) => "MediaClock",
+        Message::MediaCue(_) => "MediaCue",
+        Message::MediaEnded { .. } => "MediaEnded",
     }
 }

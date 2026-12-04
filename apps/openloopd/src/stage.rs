@@ -159,7 +159,7 @@ impl Stage {
         host_time_ns: i64,
         samples: &[i16],
     ) -> Played {
-        if self.foreground() != Some(session) {
+        if self.foreground() != Some(session) || self.hub.media_has_sound() {
             return Played::Background;
         }
         let (ready, announced, present_at) = {

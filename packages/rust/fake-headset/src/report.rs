@@ -2,8 +2,9 @@
 //! quality gates are judged on. Serialises to the JSON the command line writes.
 
 use openloop_protocol::{
-    AudioFormat, AudioPacket, ClientTime, DeviceProfile, Haptics, LibraryApp, PROTOCOL_VERSION,
-    ServerHello, VideoFrame,
+    AudioFormat, AudioPacket, ClientTime, DeviceProfile, Haptics, LibraryApp, MediaClock, MediaCue,
+    MediaFrame, MediaListing, MediaPicture, MediaStarted, PROTOCOL_VERSION, ServerHello,
+    VideoFrame,
 };
 use serde::Serialize;
 
@@ -168,6 +169,104 @@ pub struct ActionEvent {
     pub action: String,
 }
 
+/// What the Mac's media library sent (docs/ARCHITECTURE.md § Media).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct MediaReport {
+    pub listings: Vec<ListingEvent>,
+    pub pictures: Vec<PictureEvent>,
+    pub started: Vec<StartedEvent>,
+    /// Whole access units, reassembled from their pieces.
+    pub frames: Vec<MediaFrameEvent>,
+    pub clocks: Vec<ClockEvent>,
+    pub cues: Vec<CueEvent>,
+    pub ended: Vec<EndedEvent>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ListingEvent {
+    pub at_s: f64,
+    pub request: u32,
+    pub path: String,
+    pub title: String,
+    pub parent: String,
+    /// Every entry, as `(name, kind code, path)`.
+    pub entries: Vec<(String, u8, String)>,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PictureEvent {
+    pub at_s: f64,
+    pub request: u32,
+    pub bytes: usize,
+    /// From the JPEG's frame header; `None` when there is none.
+    pub size: Option<(u16, u16)>,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StartedEvent {
+    pub at_s: f64,
+    pub session: u32,
+    pub path: String,
+    pub title: String,
+    pub artist: String,
+    pub duration_ms: u64,
+    /// `(codec code, width, height, parameter set bytes)`.
+    pub video: Option<(u8, u32, u32, usize)>,
+    pub track: u16,
+    pub tracks: u16,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MediaFrameEvent {
+    pub at_s: f64,
+    /// When it arrived, headset clock.
+    pub at_client_ns: i64,
+    pub session: u32,
+    pub segment: u32,
+    pub pts_us: i64,
+    pub keyframe: bool,
+    pub bytes: usize,
+    pub pieces: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ClockEvent {
+    pub at_s: f64,
+    pub at_client_ns: i64,
+    pub session: u32,
+    pub segment: u32,
+    pub position_us: i64,
+    /// When `position_us` is presented, headset clock.
+    pub presented_at_ns: i64,
+    pub paused: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CueEvent {
+    pub session: u32,
+    pub segment: u32,
+    pub start_us: i64,
+    pub end_us: i64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct EndedEvent {
+    pub at_s: f64,
+    pub session: u32,
+    pub note: String,
+}
+
+/// An access unit whose pieces are still arriving.
+#[derive(Debug)]
+struct Assembling {
+    frame: MediaFrame,
+    pieces: u32,
+    first_at: i64,
+}
+
 /// The app library as the Mac last listed it, and what came with it.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct LibraryReport {
@@ -226,6 +325,7 @@ pub struct Report {
     pub haptics: Vec<HapticsEvent>,
     pub audio: AudioReport,
     pub library: LibraryReport,
+    pub media: MediaReport,
     pub tracking_sent: u64,
     pub client_stats_sent: u64,
     pub clock_pings: PingReport,
@@ -263,6 +363,8 @@ pub struct Recorder {
     stream_ended_at_s: Vec<f64>,
     haptics: Vec<HapticsEvent>,
     library: LibraryReport,
+    media: MediaReport,
+    assembling: Option<Assembling>,
     tracking_sent: u64,
     client_stats_sent: u64,
     pings: u64,
@@ -300,6 +402,8 @@ impl Recorder {
             stream_ended_at_s: Vec::new(),
             haptics: Vec::new(),
             library: LibraryReport::default(),
+            media: MediaReport::default(),
+            assembling: None,
             tracking_sent: 0,
             client_stats_sent: 0,
             pings: 0,
@@ -431,6 +535,152 @@ impl Recorder {
         self.library.icons.push(IconEvent { at_s, id, size });
     }
 
+    pub fn media_listing(&mut self, at: i64, listing: MediaListing) {
+        let at_s = self.seconds(at);
+        self.media.listings.push(ListingEvent {
+            at_s,
+            request: listing.request,
+            path: listing.path,
+            title: listing.title,
+            parent: listing.parent,
+            entries: listing
+                .entries
+                .into_iter()
+                .map(|e| (e.name, e.kind.code(), e.path))
+                .collect(),
+            note: listing.note,
+        });
+    }
+
+    pub fn media_picture(&mut self, at: i64, picture: MediaPicture) {
+        let size = jpeg_size(&picture.jpeg);
+        if !picture.jpeg.is_empty() && size.is_none() {
+            self.error(
+                at,
+                format!("picture {} is not a baseline JPEG", picture.request),
+            );
+        }
+        let at_s = self.seconds(at);
+        self.media.pictures.push(PictureEvent {
+            at_s,
+            request: picture.request,
+            bytes: picture.jpeg.len(),
+            size,
+            note: picture.note,
+        });
+    }
+
+    pub fn media_started(&mut self, at: i64, started: MediaStarted) {
+        let at_s = self.seconds(at);
+        self.assembling = None;
+        self.media.started.push(StartedEvent {
+            at_s,
+            session: started.session,
+            path: started.path,
+            title: started.title,
+            artist: started.artist,
+            duration_ms: started.duration_ms,
+            video: started
+                .video
+                .map(|v| (v.codec.code(), v.width, v.height, v.config.len())),
+            track: started.track,
+            tracks: started.tracks,
+        });
+    }
+
+    /// A unit's pieces come in order, each where the last ended, before any other message of
+    /// the stream's.
+    pub fn media_frame(&mut self, at: i64, at_client: ClientTime, piece: MediaFrame) {
+        let continues = self.assembling.as_ref().is_some_and(|a| {
+            a.frame.session == piece.session
+                && a.frame.segment == piece.segment
+                && a.frame.pts_us == piece.pts_us
+                && a.frame.total == piece.total
+                && a.frame.data.len() == piece.offset as usize
+        });
+        if !continues {
+            if let Some(cut) = self.assembling.take() {
+                self.error(
+                    at,
+                    format!(
+                        "a media unit at {} µs stopped after {} of {} bytes",
+                        cut.frame.pts_us,
+                        cut.frame.data.len(),
+                        cut.frame.total
+                    ),
+                );
+            }
+            if piece.offset != 0 {
+                self.error(
+                    at,
+                    format!(
+                        "a media unit at {} µs began at byte {}",
+                        piece.pts_us, piece.offset
+                    ),
+                );
+                return;
+            }
+            self.assembling = Some(Assembling {
+                frame: MediaFrame {
+                    data: Vec::with_capacity(piece.total as usize),
+                    ..piece.clone()
+                },
+                pieces: 0,
+                first_at: at,
+            });
+        }
+        let assembling = self.assembling.as_mut().expect("set above");
+        assembling.frame.data.extend_from_slice(&piece.data);
+        assembling.pieces += 1;
+        if assembling.frame.data.len() < assembling.frame.total as usize {
+            return;
+        }
+        let done = self.assembling.take().expect("set above");
+        let at_s = self.seconds(done.first_at);
+        self.media.frames.push(MediaFrameEvent {
+            at_s,
+            at_client_ns: at_client.0,
+            session: done.frame.session,
+            segment: done.frame.segment,
+            pts_us: done.frame.pts_us,
+            keyframe: done.frame.keyframe,
+            bytes: done.frame.data.len(),
+            pieces: done.pieces,
+        });
+    }
+
+    pub fn media_clock(&mut self, at: i64, at_client: ClientTime, clock: MediaClock) {
+        let at_s = self.seconds(at);
+        self.media.clocks.push(ClockEvent {
+            at_s,
+            at_client_ns: at_client.0,
+            session: clock.session,
+            segment: clock.segment,
+            position_us: clock.position_us,
+            presented_at_ns: clock.at.0,
+            paused: clock.paused,
+        });
+    }
+
+    pub fn media_cue(&mut self, _at: i64, cue: MediaCue) {
+        self.media.cues.push(CueEvent {
+            session: cue.session,
+            segment: cue.segment,
+            start_us: cue.start_us,
+            end_us: cue.end_us,
+            text: cue.text,
+        });
+    }
+
+    pub fn media_ended(&mut self, at: i64, session: u32, note: String) {
+        let at_s = self.seconds(at);
+        self.media.ended.push(EndedEvent {
+            at_s,
+            session,
+            note,
+        });
+    }
+
     pub fn app_notice(&mut self, at: i64, id: u32, text: String) {
         let at_s = self.seconds(at);
         self.library.notices.push(NoticeEvent { at_s, id, text });
@@ -518,6 +768,7 @@ impl Recorder {
             haptics: self.haptics.clone(),
             audio: self.audio.report(),
             library: self.library.clone(),
+            media: self.media.clone(),
             tracking_sent: self.tracking_sent,
             client_stats_sent: self.client_stats_sent,
             clock_pings: PingReport {
@@ -531,6 +782,28 @@ impl Recorder {
             warning_count: self.warnings.0,
             warnings: self.warnings.1.clone(),
         }
+    }
+}
+
+/// The width and height in a JPEG's first frame header, scanning its markers.
+fn jpeg_size(jpeg: &[u8]) -> Option<(u16, u16)> {
+    if jpeg.get(..2)? != [0xff, 0xd8] {
+        return None;
+    }
+    let mut at = 2;
+    loop {
+        let marker = jpeg.get(at..at + 4)?;
+        if marker[0] != 0xff {
+            return None;
+        }
+        let len = usize::from(u16::from_be_bytes([marker[2], marker[3]]));
+        if matches!(marker[1], 0xc0..=0xc3) {
+            let header = jpeg.get(at + 5..at + 9)?;
+            let height = u16::from_be_bytes([header[0], header[1]]);
+            let width = u16::from_be_bytes([header[2], header[3]]);
+            return Some((width, height));
+        }
+        at += 2 + len;
     }
 }
 

@@ -14,8 +14,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use openloop_protocol::{
-    AudioHeader, AudioPacket, DecodeError, Message, StreamDecoder, USB_PORT, VideoFrame,
-    VideoHeader, encode_audio_framed, encode_framed, encode_video_framed,
+    AudioHeader, AudioPacket, DecodeError, MediaFrame, MediaFrameHeader, Message, StreamDecoder,
+    USB_PORT, VideoFrame, VideoHeader, encode_audio_framed, encode_framed,
+    encode_media_frame_framed, encode_video_framed,
 };
 
 use crate::stats::Window;
@@ -71,6 +72,18 @@ pub trait Link: Send + Sync {
             data: data.to_vec(),
         }))
     }
+    /// Sends [`Message::MediaFrame`] with its piece of the access unit read in place.
+    fn send_media_frame(&self, header: MediaFrameHeader, data: &[u8]) -> io::Result<()> {
+        self.send(&Message::MediaFrame(MediaFrame {
+            session: header.session,
+            segment: header.segment,
+            pts_us: header.pts_us,
+            keyframe: header.keyframe,
+            offset: header.offset,
+            total: header.total,
+            data: data.to_vec(),
+        }))
+    }
     /// Blocks for the next message; an error means the headset is gone.
     fn recv(&self) -> io::Result<Message>;
     fn shutdown(&self);
@@ -86,7 +99,7 @@ pub enum Carried {
     /// Everything but audio and video: control, clock pings, haptics, the app library.
     Urgent,
     Audio,
-    /// Video frames and icons.
+    /// Video frames, icons and the media library's listings, pictures and movie frames.
     Video,
 }
 
@@ -95,7 +108,11 @@ impl Carried {
 
     fn of(message: &Message) -> Carried {
         match message {
-            Message::VideoFrame(_) | Message::AppIcon { .. } => Carried::Video,
+            Message::VideoFrame(_)
+            | Message::AppIcon { .. }
+            | Message::MediaListing(_)
+            | Message::MediaPicture(_)
+            | Message::MediaFrame(_) => Carried::Video,
             Message::Audio(_) => Carried::Audio,
             _ => Carried::Urgent,
         }
@@ -457,6 +474,12 @@ impl Link for StreamLink {
     fn send_video(&self, header: &VideoHeader, data: &[u8]) -> io::Result<()> {
         self.write(Lane::Video, Carried::Video, |out| {
             encode_video_framed(header, data, out)
+        })
+    }
+
+    fn send_media_frame(&self, header: MediaFrameHeader, data: &[u8]) -> io::Result<()> {
+        self.write(Lane::Video, Carried::Video, |out| {
+            encode_media_frame_framed(header, data, out)
         })
     }
 

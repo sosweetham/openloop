@@ -1,0 +1,297 @@
+//! The wearer's media on this computer, browsed and played in the headset (docs/ARCHITECTURE.md
+//! § Media): the home folder and the drives, listed a folder at a time; pictures of photos,
+//! movies and songs; movies and songs played. One thread answers the headset, two make
+//! pictures, and each playback has its own. Media is only ever read: every file is opened
+//! read-only, on a drive without touching its access time, and what OpenLoop makes of it is
+//! kept in its own cache.
+
+pub mod mkv;
+pub mod nal;
+pub mod picture;
+pub mod places;
+pub mod player;
+pub mod probe;
+pub mod srt;
+pub mod tools;
+
+use std::collections::VecDeque;
+use std::sync::atomic::AtomicU32;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
+
+use openloop_protocol::{
+    MAX_PICTURE_BYTES, MediaControl, MediaKind, MediaListing, MediaPicture, Message,
+};
+use openloop_stream::Headset;
+
+use self::picture::Pictures;
+use self::places::{Allowed, Places, kind_of};
+use self::player::Context;
+use self::tools::{Encoder, Tools};
+use crate::log;
+
+/// Picture requests waiting; past this the oldest, long scrolled away, are dropped.
+const MAX_PICTURE_JOBS: usize = 64;
+const PICTURE_WORKERS: usize = 2;
+
+/// What the media service is told.
+#[derive(Debug)]
+pub enum Event {
+    /// The headset's `BrowseMedia`, `FetchPicture`, `PlayMedia` or `ControlMedia`.
+    Request(Message),
+    /// The link came or went: whatever plays stops.
+    Link,
+}
+
+/// Starts the media service. `playing` is the playback that holds the headset's sound, 0 for
+/// none, which the apps' sound waits for.
+pub fn start(headset: Arc<Headset>, playing: Arc<AtomicU32>) -> Sender<Event> {
+    let (events, receiver) = mpsc::channel();
+    let spawned = thread::Builder::new()
+        .name("openloopd-media".into())
+        .spawn(move || serve(&headset, playing, &receiver));
+    if let Err(e) = spawned {
+        log!("cannot start the media service: {e}");
+    }
+    events
+}
+
+fn serve(headset: &Arc<Headset>, playing: Arc<AtomicU32>, events: &Receiver<Event>) {
+    let places = Places::for_user().map_err(|e| format!("The home folder cannot be found: {e}"));
+    let tools = Tools::find();
+    match &tools {
+        Ok(tools) => log!(
+            "media: {} converts with {}",
+            tools.ffmpeg.display(),
+            match &tools.encoder {
+                Some(Encoder::Vaapi(node)) => format!("VA-API on {}", node.display()),
+                Some(Encoder::VideoToolbox) => "VideoToolbox".to_owned(),
+                None => "the CPU".to_owned(),
+            }
+        ),
+        Err(e) => log!("media: {e}; pictures and playback are off until it is installed"),
+    }
+    let (ctx, unavailable) = match (&places, tools) {
+        (Ok(places), Ok(tools)) => {
+            let ctx = Context::new(headset.clone(), places.clone(), tools, playing);
+            (Some(Arc::new(ctx)), String::new())
+        }
+        (Err(e), _) => (None, e.clone()),
+        (_, Err(e)) => (None, format!("Pictures and playback need {e}")),
+    };
+    let jobs = ctx.as_ref().map(|ctx| {
+        let pictures = Arc::new(Pictures::new(
+            ctx.tools.clone(),
+            openloop_control::media_cache_dir(),
+        ));
+        let jobs = Arc::new(Jobs::default());
+        for _ in 0..PICTURE_WORKERS {
+            let (jobs, pictures, ctx) = (jobs.clone(), pictures.clone(), ctx.clone());
+            let spawned = thread::Builder::new()
+                .name("openloopd-pictures".into())
+                .spawn(move || make_pictures(&jobs, &pictures, &ctx));
+            if let Err(e) = spawned {
+                log!("cannot start a picture worker: {e}");
+            }
+        }
+        jobs
+    });
+    let mut player: Option<Sender<MediaControl>> = None;
+    for event in events {
+        match event {
+            Event::Link => {
+                if let Some(ctx) = &ctx {
+                    ctx.silence();
+                }
+                player = None;
+                if let Some(jobs) = &jobs {
+                    jobs.clear();
+                }
+            }
+            Event::Request(Message::BrowseMedia { request, path }) => {
+                if let Some(jobs) = &jobs {
+                    jobs.clear();
+                }
+                let listing = match &places {
+                    Ok(places) => browse(places, request, &path),
+                    Err(note) => MediaListing {
+                        request,
+                        path,
+                        note: note.clone(),
+                        ..MediaListing::default()
+                    },
+                };
+                headset.send(&Message::MediaListing(listing));
+            }
+            Event::Request(Message::FetchPicture {
+                request,
+                path,
+                size,
+            }) => {
+                let job = match (&ctx, &jobs) {
+                    (Some(ctx), Some(jobs)) => ctx.places.resolve(&path).map(|path| {
+                        (
+                            jobs,
+                            Job {
+                                request,
+                                path,
+                                size,
+                            },
+                        )
+                    }),
+                    _ => Err(unavailable.clone()),
+                };
+                match job {
+                    Ok((jobs, job)) => jobs.push(job),
+                    Err(note) => {
+                        headset.send(&Message::MediaPicture(MediaPicture {
+                            request,
+                            jpeg: Vec::new(),
+                            note,
+                        }));
+                    }
+                }
+            }
+            Event::Request(Message::PlayMedia { path, start_ms }) => {
+                let Some(ctx) = &ctx else {
+                    headset.send(&Message::MediaEnded {
+                        session: 0,
+                        note: unavailable.clone(),
+                    });
+                    continue;
+                };
+                // A new playback number first, so the one playing stops without a word.
+                let session = ctx.begin();
+                player = None;
+                match playable(&ctx.places, &path) {
+                    Ok(path) => player = Some(player::start(ctx.clone(), session, path, start_ms)),
+                    Err(note) => ctx.end(session, &note),
+                }
+            }
+            Event::Request(Message::ControlMedia { session, control }) => {
+                if let (Some(ctx), Some(player)) = (&ctx, &player)
+                    && ctx.is_current(session)
+                {
+                    let _ = player.send(control);
+                }
+            }
+            Event::Request(other) => log!("media: not a media request: {other:?}"),
+        }
+    }
+}
+
+fn browse(places: &Places, request: u32, path: &str) -> MediaListing {
+    if path.is_empty() {
+        return places.list_places(request);
+    }
+    match places.resolve(path) {
+        Ok(dir) => places.list(request, &dir),
+        Err(note) => MediaListing {
+            request,
+            path: path.to_owned(),
+            note,
+            ..MediaListing::default()
+        },
+    }
+}
+
+fn playable(places: &Places, path: &str) -> Result<Allowed, String> {
+    let allowed = places.resolve(path)?;
+    match kind_of(&allowed.text()) {
+        Some(MediaKind::Video | MediaKind::Audio) => Ok(allowed),
+        _ => Err(format!("{path} is not a movie or a song")),
+    }
+}
+
+struct Job {
+    request: u32,
+    path: Allowed,
+    size: u16,
+}
+
+/// Picture requests, newest first: the wearer is looking at what they asked for last.
+#[derive(Default)]
+struct Jobs {
+    queue: Mutex<VecDeque<Job>>,
+    ready: Condvar,
+}
+
+impl Jobs {
+    fn push(&self, job: Job) {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if queue.len() >= MAX_PICTURE_JOBS {
+            queue.pop_front();
+        }
+        queue.push_back(job);
+        self.ready.notify_one();
+    }
+
+    fn clear(&self) {
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    fn take(&self) -> Job {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(job) = queue.pop_back() {
+                return job;
+            }
+            queue = self
+                .ready
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+fn make_pictures(jobs: &Jobs, pictures: &Pictures, ctx: &Context) {
+    loop {
+        let job = jobs.take();
+        let (jpeg, note) = match pictures.picture(&ctx.places, &job.path, job.size) {
+            Ok(jpeg) if jpeg.len() <= MAX_PICTURE_BYTES => (jpeg, String::new()),
+            Ok(_) => (Vec::new(), "The picture is too large to send".to_owned()),
+            Err(note) => (Vec::new(), note),
+        };
+        ctx.headset.send(&Message::MediaPicture(MediaPicture {
+            request: job.request,
+            jpeg,
+            note,
+        }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(request: u32) -> Job {
+        Job {
+            request,
+            path: Allowed {
+                path: "/".into(),
+                place: "/".into(),
+                drive: false,
+            },
+            size: 256,
+        }
+    }
+
+    #[test]
+    fn pictures_are_made_newest_first_and_the_oldest_dropped() {
+        let jobs = Jobs::default();
+        for request in 0..MAX_PICTURE_JOBS as u32 + 2 {
+            jobs.push(job(request));
+        }
+        assert_eq!(jobs.take().request, MAX_PICTURE_JOBS as u32 + 1);
+        assert_eq!(jobs.take().request, MAX_PICTURE_JOBS as u32);
+        let left = jobs.queue.lock().unwrap().len();
+        assert_eq!(left, MAX_PICTURE_JOBS - 2, "two dropped, two taken");
+        assert_eq!(jobs.queue.lock().unwrap().front().unwrap().request, 2);
+        jobs.clear();
+        assert!(jobs.queue.lock().unwrap().is_empty());
+    }
+}

@@ -23,6 +23,7 @@ This page is the design that R2 completes; [`ROADMAP.md`](ROADMAP.md) § R2 stag
  openloopd (per-user launchd agent)
    headset link · USB networking or adb tunnel · clock sync · tracking · frame pacing
    Metal compositor → VideoToolbox HEVC · Core Audio process tap
+   media service: the wearer's folders, pictures, movies and songs
    transports: USB | Wi-Fi (UDP)
    │
    ▼  video, audio, haptics           ▲ poses, input, display timing
@@ -479,6 +480,48 @@ runs `audio-permission --prompt-answered`. `--audio off` (`OPENLOOP_AUDIO=off` a
 the sound on the Mac; `--audio synthetic` sends a 440 Hz tone for every app, which is what the
 tests use.
 
+## Media
+
+`openloopd` serves the wearer's own media to the headset over any route: folders listed one at
+a time, pictures of photos, movies and songs, and movies and songs played
+(`apps/openloopd/src/media/`). One thread answers the headset, two make pictures, and each
+playback has its own.
+
+- **Places.** `BrowseMedia` with an empty path lists the places: the home folder, those of its
+  well-known folders that exist (Pictures, Videos, Movies, Music, Downloads), and the removable
+  drives as they are mounted (`/Volumes` on macOS; `/run/media/<user>` and `/media/<user>` on
+  Linux; `OPENLOOP_MEDIA_MOUNTS` names others). Every path is resolved, links included, and
+  refused unless it lies under a place. Hidden entries and system folders are never listed or
+  opened, and a listing holds only folders and media, in natural order, at most 20 000 entries.
+- **Media is only ever read.** Every file is opened `O_RDONLY | O_CLOEXEC`, and on Linux
+  `O_NOATIME`, so browsing and playing leave a drive's access times as they were; macOS has no
+  `O_NOATIME`. `ffprobe` and `ffmpeg` get a file only as their standard input, with
+  `-protocol_whitelist fd`, so a playlist or a reference inside a file cannot lead them to
+  another path. What OpenLoop makes of the media goes to its own cache (`OPENLOOP_MEDIA_CACHE`,
+  else `~/Library/Caches/OpenLoop/media` on macOS or `$XDG_CACHE_HOME/openloop/media`), at most
+  512 MB, never beside the media.
+- **Pictures.** `FetchPicture` is answered with a JPEG at most `size` pixels on a side: a photo
+  itself; a movie's poster beside it (`<movie>-poster.jpg` and the like, or a folder's
+  `poster.jpg`), else a frame 15% in and at most five minutes; a song's own album art, else its
+  folder's (`cover.jpg`, `folder.jpg`, ...). Past 64 waiting requests the oldest, long scrolled
+  away, are dropped.
+- **Playback.** `PlayMedia` starts a playback session, which replaces any other. `ffprobe`
+  picks its streams; `ffmpeg` copies H.264 and HEVC video as it is and converts anything else
+  to H.264 (on the GPU where it can), decodes the sound to 48 kHz stereo PCM, and writes
+  Matroska to a pipe that the session's thread reads. Video goes as `MediaFrame`s, Annex-B access
+  units cut into 256 KB pieces so that sound and clock pings are not held up behind a keyframe.
+  Sound goes as an ordinary audio stream (ids from 0x8000) that holds the headset's sound while
+  it plays, the apps' waiting. `MediaClock` says which media time is shown at which client time:
+  at every start, seek, pause and resume and about once a second. Text subtitles, the movie's
+  own or a SubRip file beside it, go as `MediaCue`s. Each start and seek is a segment: a fresh
+  `ffmpeg` run from that position, starting at a keyframe. Pausing only stops reading, which
+  holds `ffmpeg` where it is. A song is followed by the rest of its folder's. `ControlMedia`
+  pauses, resumes, seeks, skips and stops, and `MediaEnded` ends the session, with a note when it
+  did not just end. A link going down stops whatever plays.
+
+The fake headset drives the service in `apps/openloopd/tests/media.rs`. The Quest client has no
+pages for it yet.
+
 ## Transports
 
 One session protocol with prioritized channels runs over either link:
@@ -776,6 +819,8 @@ R2 is at stage S2: `openloopd` owns the headset and plays the app's sound in it.
 - `openloopd` serves the [App library](#app-library) to the control API, `openloopd apps` and the
   headset. It has run against test instances and the fake headset only: no app has yet been
   started from the headset, nor brought to the front of a real session.
+- `openloopd` serves the wearer's [Media](#media). It has run against test instances and the fake
+  headset only; the Quest client has no pages for it yet.
 - `xrWaitFrame` still paces a local grid (S4) and no thread is real-time (S5). A `openloopd` that
   exits takes its sessions with it: the runtime queues `XR_SESSION_STATE_LOSS_PENDING` and the
   session's frame calls return `XR_SESSION_LOSS_PENDING` until the app destroys it. An app that
