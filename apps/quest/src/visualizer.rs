@@ -11,7 +11,7 @@ use crate::scope::Spectrum;
 
 const FRAGMENT: &str = include_str!("visualizer.frag");
 /// Of each eye's swapchain, which the compositor scales up: the scenes are soft, and every pixel
-/// of them is a ray march's worth of noise.
+/// of them costs up to nine octaves of 3D noise.
 pub const SCALE: f32 = 0.6;
 
 /// What a visualizer shows in one frame.
@@ -33,6 +33,7 @@ pub struct Visualizer {
     tan: Option<glow::UniformLocation>,
     time: Option<glow::UniformLocation>,
     bands: Option<glow::UniformLocation>,
+    peaks: Option<glow::UniformLocation>,
     levels: Option<glow::UniformLocation>,
     palette: Option<glow::UniformLocation>,
     mode: Option<glow::UniformLocation>,
@@ -52,6 +53,7 @@ impl Visualizer {
                 tan: at("u_tan"),
                 time: at("u_time"),
                 bands: at("u_bands[0]"),
+                peaks: at("u_peaks[0]"),
                 levels: at("u_levels"),
                 palette: at("u_palette[0]"),
                 mode: at("u_mode"),
@@ -102,6 +104,7 @@ impl Visualizer {
             );
             gl.uniform_1_f32(self.time.as_ref(), scene.time);
             gl.uniform_1_f32_slice(self.bands.as_ref(), &spectrum.bands);
+            gl.uniform_1_f32_slice(self.peaks.as_ref(), &spectrum.peaks);
             gl.uniform_4_f32(
                 self.levels.as_ref(),
                 spectrum.bass,

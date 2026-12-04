@@ -12,8 +12,9 @@ uniform vec3 u_eye;
 // The tangents of the field of view: left, right, down, up.
 uniform vec4 u_tan;
 uniform float u_time;
-// Loudness by band, low to high, 0..1.
+// Loudness by band, low to high, 0..1, and each band's held peak.
 uniform float u_bands[32];
+uniform float u_peaks[32];
 // Bass, mids, treble, and the beat, 0..1.
 uniform vec4 u_levels;
 uniform vec3 u_palette[3];
@@ -26,13 +27,27 @@ in vec2 v_pos;
 out vec4 color;
 
 const float TAU = 6.2831853;
-const float RING_M = 3.6;
-const int BARS = 64;
+const float PI = 3.1415927;
+const vec3 UP = vec3(0.0, 1.0, 0.0);
 
 float hash(vec3 p) {
     p = fract(p * vec3(0.1031, 0.1030, 0.0973));
     p += dot(p, p.yxz + 33.33);
     return fract((p.x + p.y) * p.z);
+}
+
+float hash(vec2 p) {
+    vec3 q = fract(vec3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+float noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x),
+        mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
 }
 
 float noise(vec3 p) {
@@ -54,7 +69,14 @@ float fbm(vec3 p) {
         p = p * 2.07 + 1.7;
         amplitude *= 0.5;
     }
-    return sum;
+    return sum / 0.875;
+}
+
+// The album's colours at full brightness: a dark cover still lights the scene in its own hues.
+vec3 hue(int i) {
+    vec3 c = max(u_palette[i], vec3(0.0));
+    float m = max(max(c.r, c.g), c.b);
+    return m > 1e-3 ? c / m : vec3(0.3, 0.4, 1.0);
 }
 
 // A band's level at x, 0..1 from the lowest band to the highest.
@@ -64,54 +86,140 @@ float band(float x) {
     return mix(u_bands[i], u_bands[min(i + 1, 31)], fract(f));
 }
 
-vec3 stars(vec3 d) {
-    vec3 p = d * 260.0;
+// A bell of `width` around 0: pow of a negative base is undefined in GLSL ES.
+float bell(float x, float width) {
+    x /= width;
+    return exp(-x * x);
+}
+
+// Seconds since the last beat, read back from its fall (scope.rs's BEAT_FADE_S).
+float since_beat() {
+    return -0.3 * log(max(u_levels.w, 0.01));
+}
+
+// The direction around the wearer, on the unit circle: noise of it has no seam behind them.
+vec2 around(vec3 d) {
+    return d.xz / max(length(d.xz), 1e-4);
+}
+
+// Stars on a grid of cells over the sky, `px` the angle a pixel spans. A star is never smaller
+// than a pixel, and dims as it widens, so it neither shimmers nor vanishes as the head turns.
+vec3 stars(vec3 d, float px) {
+    const float CELLS = 180.0;
+    vec3 p = d * CELLS;
     vec3 cell = floor(p);
     float h = hash(cell);
-    if (h < 0.992) {
+    if (h < 0.975) {
         return vec3(0.0);
     }
-    vec3 centre = cell + 0.5 + 0.3 * (vec3(hash(cell + 1.3), hash(cell + 2.7), hash(cell + 4.1)) - 0.5);
-    float twinkle = 0.65 + 0.35 * sin(u_time * (1.5 + 3.0 * h) + h * 50.0);
-    // smoothstep's edges go low to high: GLSL ES leaves them reversed undefined.
-    float light = (1.0 - smoothstep(0.0, 0.45, length(p - centre))) * twinkle * (h - 0.992) * 125.0;
-    return vec3(0.9, 0.95, 1.0) * light * (1.0 + u_levels.z);
+    float rank = (h - 0.975) / 0.025;
+    vec3 centre = cell + 0.5 + 0.35 * (vec3(hash(cell + 1.3), hash(cell + 2.7), hash(cell + 4.1)) - 0.5);
+    float size = 0.1;
+    float blur = max(size, 0.8 * px * CELLS);
+    float r = length(p - centre) / blur;
+    float twinkle = 0.85 + 0.15 * sin(u_time * (0.7 + 1.3 * rank) + h * 90.0);
+    float light = exp(-2.0 * r * r) * (size * size) / (blur * blur);
+    vec3 tint = mix(vec3(1.0, 0.82, 0.62), vec3(0.7, 0.82, 1.0), fract(h * 37.0));
+    return tint * light * twinkle * (0.05 + 1.6 * rank * rank * rank) * (1.0 + 0.6 * u_levels.z);
 }
 
-vec3 night(vec3 d) {
-    float up = d.y;
-    vec3 sky = mix(vec3(0.002, 0.003, 0.012), vec3(0.008, 0.014, 0.045), smoothstep(-0.1, 0.9, up));
-    return sky + stars(d) * smoothstep(0.0, 0.15, up);
+const vec3 HORIZON = vec3(0.006, 0.0075, 0.017);
+
+vec3 night(vec3 d, float px) {
+    float up = max(d.y, 0.0);
+    vec3 sky = mix(HORIZON, vec3(0.0008, 0.001, 0.003), sqrt(up));
+    return sky + stars(d, px) * smoothstep(0.0, 0.12, d.y);
 }
 
-// The curtains' light along `d`, which looks above the horizon.
-vec3 curtains(vec3 d) {
-    float azimuth = atan(d.x, -d.z);
-    float around = fract(azimuth / TAU + 0.5);
-    float elevation = asin(clamp(d.y, 0.0, 1.0));
-    float sway = u_time * 0.1;
-    float base = 0.2 + 0.06 * sin(azimuth * 2.0 + sway)
-        + 0.1 * (noise(vec3(azimuth * 2.5, sway, 0.0)) - 0.5);
-    float level = band(0.12 + 0.5 * abs(around * 2.0 - 1.0));
-    float energy = 0.1 + 0.65 * level + 0.45 * u_levels.w;
-    float rays = 0.2 + 0.8 * noise(vec3(azimuth * 22.0, u_time * 0.3, 1.0));
-    float height = elevation - base;
-    float fall = 5.5 - 2.5 * u_levels.y;
-    float curtain = exp(-max(height, 0.0) * fall) * smoothstep(-0.05, 0.03, height);
-    vec3 tint = mix(u_palette[0], u_palette[2], smoothstep(0.0, 0.3, height));
-    return tint * curtain * rays * rays * energy;
+// ---- Aurora --------------------------------------------------------------------------------
+
+// The far hills' height above the horizon, radians, at `u` around.
+float ridge(vec2 u) {
+    return 0.012 + 0.05 * noise(u * 2.6 + 7.0) + 0.02 * noise(u * 7.3 + 3.0) + 0.006 * noise(u * 23.0);
 }
 
-// Curtains of light over a still lake, swaying with the mids and flaring with the beat.
-vec3 aurora(vec3 d) {
-    float up = d.y;
-    float horizon = exp(-abs(up) * 18.0) * (0.03 + 0.1 * u_levels.x);
-    if (up >= 0.0) {
-        return night(d) + curtains(d) + u_palette[1] * horizon;
+// Three curtains of light, the nearest highest, each a lower rim with rays rising from it.
+vec3 curtains(vec3 d, vec2 u, float px) {
+    float elevation = asin(clamp(d.y, -1.0, 1.0));
+    float x = abs(atan(u.x, -u.y)) / PI;
+    float level = band(0.04 + 0.55 * x);
+    float rising = 0.08 + 0.1 * u_levels.y + 0.05 * level;
+    // The beat runs out along the curtains from straight ahead, both ways.
+    float wave = bell(x * PI - since_beat() * 3.0, 0.25) * u_levels.w;
+    float energy = 0.5 + 1.4 * level * level + 0.3 * u_levels.x;
+    vec3 sum = vec3(0.0);
+    for (int k = 0; k < 3; k++) {
+        float layer = float(k);
+        vec2 seed = vec2(3.1, 7.7) * (layer + 1.0);
+        vec2 drift = vec2(0.018, -0.011) * u_time * (1.0 - 0.25 * layer);
+        float fold = noise(u * 2.2 + seed + drift);
+        float ripple = noise(u * 6.5 + seed.yx - drift * 2.0);
+        float base = 0.24 - 0.07 * layer + 0.11 * (fold - 0.5) + 0.04 * (ripple - 0.5);
+        float h = elevation - base;
+        float presence = smoothstep(0.32, 0.72, noise(u * 1.7 + seed * 2.3 + drift * 0.6));
+        // The rays bunch where the curtain folds, so the fold shows as brighter streaks.
+        float twist = 1.6 * (fold - 0.5) + 0.5 * (ripple - 0.5);
+        vec2 along = vec2(u.x * cos(twist) - u.y * sin(twist), u.x * sin(twist) + u.y * cos(twist));
+        float rays = noise(along * 40.0 + seed + vec2(0.04 * u_time));
+        float fine = noise(along * 110.0 - seed);
+        float fine_fade = 1.0 - smoothstep(0.004, 0.01, px);
+        float streaks = 0.2 + 0.8 * rays * rays + 0.35 * (fine - 0.5) * fine_fade;
+        float below = exp(min(h, 0.0) / 0.015);
+        float above = exp(-max(h, 0.0) / (rising * (1.0 - 0.2 * layer)));
+        float rim = exp(-abs(h) / 0.03);
+        vec3 tint = mix(hue(2), hue(0), smoothstep(0.0, 0.08, h));
+        tint = mix(tint, hue(1), smoothstep(0.06, 0.28, h));
+        tint = mix(tint, vec3(1.0), 0.25 * rim);
+        float light = presence * streaks * below * (0.28 * above + 0.55 * rim * (1.0 + 1.5 * wave));
+        sum += tint * light * (1.0 - 0.3 * layer);
     }
-    vec3 mirrored = vec3(d.x, -up, d.z);
-    return (night(mirrored) + curtains(mirrored)) * 0.3 + u_palette[1] * horizon;
+    return sum * energy * 1.4;
 }
+
+// The sky over the lake: night, the curtains, the glow they cast low in the sky, the hills.
+vec3 aurora_sky(vec3 d, vec2 u, float hills, float px) {
+    vec3 lights = curtains(d, u, px);
+    vec3 col = night(d, px) + lights;
+    col += mix(hue(2), hue(0), 0.5) * 0.012 * (0.5 + u_levels.x) * exp(-max(d.y, 0.0) * 9.0);
+    float hill = 1.0 - smoothstep(hills - px, hills + px, d.y);
+    vec3 ground = vec3(0.0015, 0.0018, 0.003) + hue(2) * 0.006 * exp(-max(hills - d.y, 0.0) * 120.0);
+    return mix(col, ground, hill);
+}
+
+// Curtains of light over far hills and a still lake that mirrors them, the lake's ripples
+// stirred by the bass and the curtains flaring along their rim with the beat.
+vec3 aurora(vec3 o, vec3 d, float px) {
+    vec2 u = around(d);
+    float hills = ridge(u);
+    if (d.y >= 0.0) {
+        return aurora_sky(d, u, hills, px);
+    }
+    float t = o.y / max(-d.y, 1e-4);
+    vec2 q = (o + t * d).xz;
+    // Ripples fade with distance before they are finer than a pixel.
+    float a = (0.02 + 0.02 * u_levels.x) / (1.0 + 0.35 * t);
+    vec2 slope = vec2(0.0);
+    slope += vec2(0.8, 0.6) * cos(dot(q, vec2(0.8, 0.6)) * 2.1 + u_time * 0.9);
+    slope += vec2(-0.5, 0.86) * cos(dot(q, vec2(-0.5, 0.86)) * 3.3 + u_time * 1.3);
+    slope += vec2(0.2, -0.98) * 0.6 * cos(dot(q, vec2(0.2, -0.98)) * 5.7 + u_time * 1.7);
+    slope += vec2(-0.93, -0.37) * 0.4 * cos(dot(q, vec2(-0.93, -0.37)) * 8.9 + u_time * 2.3);
+    vec3 n = normalize(vec3(-a * slope.x, 1.0, -a * slope.y));
+    vec3 r = reflect(d, n);
+    r.y = max(r.y, 1e-3);
+    float facing = clamp(-dot(d, n), 0.0, 1.0);
+    float fresnel = 0.03 + 0.97 * pow(1.0 - facing, 5.0);
+    vec3 deep = vec3(0.0008, 0.0011, 0.0022);
+    vec3 col = deep + aurora_sky(r, u, hills, px * 2.0) * (0.12 + 0.75 * fresnel);
+    float mist = exp(-(-d.y) * 30.0);
+    return col + mix(hue(2), hue(0), 0.5) * mist * 0.01 * (0.5 + u_levels.x);
+}
+
+// ---- Bars ----------------------------------------------------------------------------------
+
+const float RING_M = 3.0;
+const int SLOTS = 64;
+const float PILL_M = 0.085;
+const float CAP_M = 0.045;
 
 // Where `o + t d` leaves the ring's cylinder, or -1.
 float ring(vec3 o, vec3 d) {
@@ -125,81 +233,241 @@ float ring(vec3 o, vec3 d) {
     return (-b + sqrt(disc)) / a;
 }
 
-// A bar's colour where the ray meets the ring at `p`, or its glow above it; alpha is how much of
-// the bar itself is there.
-vec4 bar(vec3 p) {
-    float around = fract(atan(p.x, -p.z) / TAU + 0.5) * float(BARS);
-    int k = int(floor(around));
-    // The bands rise around the ring and come back down, so its two halves mirror.
-    int half_k = k < BARS / 2 ? k : BARS - 1 - k;
-    float level = band(float(half_k) / float(BARS / 2 - 1));
-    float top = 0.06 + 2.4 * level * level;
-    float across = abs(fract(around) - 0.5);
-    float inside = 1.0 - smoothstep(0.26, 0.32, across);
-    vec3 tint = mix(u_palette[0], u_palette[1], smoothstep(0.0, 1.8, p.y));
-    tint = mix(tint, u_palette[2], smoothstep(1.4, 2.5, p.y));
-    float lit = 0.8 + 1.2 * u_levels.w;
-    if (p.y >= 0.0 && p.y <= top) {
-        return vec4(tint * lit * (0.35 + 0.65 * p.y / max(top, 0.01)), inside);
-    }
-    float glow = exp(-max(p.y - top, 0.0) * 3.0) * inside * 0.1 * level;
-    return vec4(tint * glow * lit, 0.0);
+// The slot around the ring nearest the direction of `p`, and how far past its middle.
+int slot(vec2 p, out float past) {
+    float s = (atan(p.x, -p.y) / TAU) * float(SLOTS);
+    past = fract(s) - 0.5;
+    return (int(floor(s)) + SLOTS) % SLOTS;
 }
 
-// A ring of bars around the wearer, one per band, standing on a dark floor that reflects them.
-vec3 bars(vec3 o, vec3 d) {
-    vec3 col = night(d);
-    // The floor's rings, measured where every pixel is still in step: fwidth is undefined inside
-    // a branch that pixels take or not by their own direction. A ray that never meets the floor
-    // is taken to meet it far off, and does not use them.
-    float floor_t = -o.y / min(d.y, -1e-4);
-    float f = length((o + floor_t * d).xz) * 1.2;
-    float edge = max(1.5 * fwidth(f), 1e-5);
-    float t = ring(o, d);
-    if (t > 0.0) {
-        vec4 hit = bar(o + t * d);
-        col = mix(col + hit.rgb, hit.rgb, hit.a);
-    }
-    if (d.y < 0.0) {
-        if (floor_t > 0.0 && (t < 0.0 || floor_t < t)) {
-            vec3 p = o + floor_t * d;
-            vec3 floor_col = vec3(0.002, 0.0025, 0.005);
-            float rings = 1.0 - smoothstep(0.0, edge, abs(fract(f + 0.5) - 0.5));
-            floor_col += u_palette[1] * rings * 0.04 * (0.3 + u_levels.x);
-            vec3 bounced = vec3(d.x, -d.y, d.z);
-            float back = ring(p, bounced);
-            if (back > 0.0) {
-                vec4 seen = bar(p + back * bounced);
-                floor_col += seen.rgb * seen.a * 0.22 * exp(-back * 0.35);
-            }
-            col = floor_col;
-        }
+// The bands rise around the ring from the front both ways and meet behind.
+int band_at(int k) {
+    return k < SLOTS / 2 ? k : SLOTS - 1 - k;
+}
+
+vec3 slot_centre(int k) {
+    float a = (float(k) + 0.5) / float(SLOTS) * TAU;
+    return vec3(sin(a), 0.0, -cos(a)) * RING_M;
+}
+
+float pill_top(float level) {
+    return PILL_M * 2.0 + 0.06 + 2.0 * pow(level, 1.35);
+}
+
+vec3 pill_tint(int b) {
+    float x = float(b) / 31.0;
+    vec3 c = mix(hue(0), hue(1), smoothstep(0.0, 0.55, x));
+    c = mix(c, hue(2), smoothstep(0.5, 1.0, x));
+    return c;
+}
+
+// One pill of glass lit from inside and its peak's bead: premultiplied colour and cover, the
+// distance along the ray in `t`, and the glow around them added to `glow`. `soft` widens the
+// edges, blurring what the floor reflects.
+vec4 pill(vec3 o, vec3 d, int k, float px, float soft, out float t, inout vec3 glow) {
+    int b = band_at(k);
+    float level = u_bands[b];
+    float top = pill_top(level);
+    vec3 base = slot_centre(k);
+    vec3 a = base + vec3(0.0, PILL_M, 0.0);
+    float span = top - 2.0 * PILL_M;
+    // The nearest points of the ray and the pill's axis.
+    vec3 oa = o - a;
+    float bard = d.y;
+    float s = clamp((oa.y - bard * dot(d, oa)) / max(1.0 - bard * bard, 1e-4), 0.0, span);
+    float along = max(s * bard - dot(d, oa), 0.0);
+    vec3 axis = a + vec3(0.0, s, 0.0);
+    vec3 off = o + along * d - axis;
+    float dist = length(off);
+    float edge = px * along + soft;
+    // smoothstep's edges go low to high: GLSL ES leaves them reversed undefined.
+    float cover = 1.0 - smoothstep(PILL_M - edge, PILL_M + edge, dist);
+    float x = clamp(dist / PILL_M, 0.0, 1.0);
+    float facing = sqrt(1.0 - x * x);
+    vec3 side_axis = normalize(cross(UP, d) + vec3(1e-5));
+    float side = dot(off, side_axis) / PILL_M;
+    vec3 tint = pill_tint(b);
+    float fill = smoothstep(-0.2, 1.0, (axis.y - PILL_M) / max(top, 0.2));
+    float lit = (0.08 + 0.55 * level) * (0.45 + 0.9 * fill) * (1.0 + 0.4 * u_levels.w * fill);
+    vec3 body = tint * lit * (0.45 + 0.75 * facing);
+    body += tint * pow(1.0 - facing, 3.0) * (0.12 + 0.6 * level);
+    body += mix(tint, vec3(1.0), 0.6) * bell(side + 0.45, 0.13) * (0.06 + 0.3 * level);
+    glow += tint * exp(-max(dist - PILL_M, 0.0) / 0.06) * (0.06 + 0.3 * level * level) * (1.0 - cover);
+
+    float peak = max(u_peaks[b], level);
+    vec3 bead = base + vec3(0.0, pill_top(peak) + 0.07, 0.0);
+    vec3 ob = bead - o;
+    float bead_t = max(dot(ob, d), 0.0);
+    float bead_dist = length(ob - bead_t * d);
+    float bead_edge = px * bead_t + soft;
+    float bead_cover = (1.0 - smoothstep(CAP_M - bead_edge, CAP_M + bead_edge, bead_dist)) * smoothstep(0.0, 0.05, peak);
+    vec3 bead_tint = mix(tint, vec3(1.0), 0.45) * (0.25 + 1.1 * peak);
+    glow += tint * exp(-bead_dist / 0.05) * 0.12 * peak * (1.0 - bead_cover);
+
+    vec4 col = vec4(body * cover, cover);
+    t = along;
+    if (bead_cover > 0.0 && (cover < 0.5 || bead_t < along)) {
+        col = vec4(mix(col.rgb, bead_tint, bead_cover), max(col.a, bead_cover));
+        t = cover < 0.5 ? bead_t : t;
     }
     return col;
 }
 
-// Clouds of the album's colours in the dark, slowly folding, brightening with the music.
-vec3 nebula(vec3 d) {
-    vec3 p = d * 2.4 + vec3(0.0, u_time * 0.02, u_time * 0.035);
+// The two pills either side of where the ray crosses the ring, nearer over farther.
+vec4 pills(vec3 o, vec3 d, float px, float soft, out float t, inout vec3 glow) {
+    t = -1.0;
+    float exit = ring(o, d);
+    if (exit < 0.0) {
+        return vec4(0.0);
+    }
+    float past;
+    int k = slot((o + exit * d).xz, past);
+    int other = (k + (past > 0.0 ? 1 : SLOTS - 1)) % SLOTS;
+    float t0;
+    float t1;
+    vec4 near = pill(o, d, k, px, soft, t0, glow);
+    vec4 far = pill(o, d, other, px, soft, t1, glow);
+    if (t1 < t0 && far.a > 0.0) {
+        vec4 swap = near;
+        near = far;
+        far = swap;
+        t0 = t1;
+    }
+    t = t0;
+    return vec4(near.rgb + far.rgb * (1.0 - near.a), 1.0 - (1.0 - near.a) * (1.0 - far.a));
+}
+
+// Glowing mist lying on the floor, integrated along the ray to `t_end`.
+vec3 mist(vec3 o, vec3 d, float t_end) {
+    const float HEIGHT = 0.35;
+    t_end = min(t_end, 40.0);
+    float y_end = o.y + d.y * t_end;
+    float thick = abs(d.y) < 1e-3
+        ? t_end * exp(-o.y / HEIGHT)
+        : HEIGHT * (exp(-o.y / HEIGHT) - exp(-y_end / HEIGHT)) / d.y;
+    // Seen edge on, the layer would glow as a hard line along the horizon.
+    return mix(hue(0), hue(1), 0.4) * min(thick, 1.5) * 0.02 * (0.35 + 0.8 * u_levels.x);
+}
+
+// A ring of glass pills around the wearer, one per band, each with its peak floating over it,
+// standing in low mist on a black mirror floor.
+vec3 bars(vec3 o, vec3 d, float px) {
+    vec3 haze = mix(hue(0), hue(1), 0.5) * 0.02;
+    vec3 col = night(d, px) + haze * exp(-max(d.y, 0.0) * 7.0);
+    float end = 1e4;
+    if (d.y < 0.0) {
+        float t = o.y / -d.y;
+        end = t;
+        vec3 p = o + t * d;
+        float past;
+        int k = slot(p.xz, past);
+        float level = u_bands[band_at(k)];
+        float from_pill = length(p.xz - slot_centre(k).xz);
+        float spill = exp(-from_pill * 2.2) * (0.05 + 0.6 * level * level);
+        float halo = bell(length(p.xz) - RING_M, 0.9);
+        col = vec3(0.0025, 0.0028, 0.004);
+        col += pill_tint(band_at(k)) * (spill * 0.25 + halo * 0.012 * (0.4 + u_levels.x));
+        vec3 r = vec3(d.x, -d.y, d.z);
+        float facing = -d.y;
+        float fresnel = 0.04 + 0.96 * pow(1.0 - facing, 5.0);
+        if (length(p.xz) < RING_M) {
+            float seen;
+            vec3 glow = vec3(0.0);
+            vec4 mirrored = pills(p, r, px, 0.01 + 0.03 * t, seen, glow);
+            float fade = exp(-max(seen, 0.0) * r.y * 0.9);
+            col += (mirrored.rgb + glow * 0.6) * fade * (0.18 + 0.5 * fresnel);
+        }
+        col = mix(col, HORIZON + haze, 1.0 - exp(-t * 0.15));
+    }
+    float hit;
+    vec3 glow = vec3(0.0);
+    vec4 front = pills(o, d, px, 0.0, hit, glow);
+    if (hit > 0.0 && front.a > 0.0 && hit < end) {
+        end = hit;
+    }
+    col = front.rgb + col * (1.0 - front.a) + glow;
+    return col + mist(o, d, end);
+}
+
+// ---- Nebula --------------------------------------------------------------------------------
+
+// Bright dust drifting on a sphere of `radius` around the wearer, near enough to stand out in
+// stereo.
+vec3 motes(vec3 o, vec3 d, float radius, float cells, float px) {
+    vec3 oc = o - vec3(0.0, 1.5, 0.0);
+    float b = dot(oc, d);
+    float t = -b + sqrt(max(b * b - dot(oc, oc) + radius * radius, 0.0));
+    vec3 s = (oc + t * d) / radius;
+    float spin = u_time * 0.012 * (4.0 / radius);
+    s.xz = vec2(s.x * cos(spin) - s.z * sin(spin), s.x * sin(spin) + s.z * cos(spin));
+    vec3 p = s * cells;
+    vec3 cell = floor(p);
+    float h = hash(cell + radius);
+    if (h < 0.9) {
+        return vec3(0.0);
+    }
+    vec3 centre = cell + 0.5 + 0.5 * (vec3(hash(cell + 2.1), hash(cell + 5.3), hash(cell + 8.9)) - 0.5);
+    float size = 0.08;
+    float blur = max(size, 0.8 * px * t * cells / radius);
+    float r = length(p - centre) / blur;
+    float light = exp(-2.0 * r * r) * (size * size) / (blur * blur);
+    vec3 tint = mix(hue(int(h * 300.0) % 3), vec3(1.0), 0.6);
+    return tint * light * (0.6 + 0.4 * sin(u_time * 0.5 + h * 60.0)) * (0.15 + 0.9 * u_levels.z);
+}
+
+// Clouds of the album's colours, lit from within and crossed by dark dust, slowly folding; the
+// bass swells them and each beat runs out through them from straight ahead.
+vec3 nebula(vec3 o, vec3 d, float px) {
+    vec3 p = d * 1.6 + vec3(0.0, u_time * 0.01, u_time * 0.017);
     vec2 q = vec2(fbm(p), fbm(p + vec3(5.2, 1.3, 2.8)));
-    float n = fbm(p + 2.4 * vec3(q, q.x) + u_levels.x * 0.5);
-    vec3 col = mix(u_palette[0], u_palette[1], smoothstep(0.35, 0.65, q.x));
-    col = mix(col, u_palette[2], smoothstep(0.55, 0.75, n));
-    float cloud = smoothstep(0.3, 0.75, n);
-    float light = cloud * cloud * cloud * (0.35 + 0.9 * u_levels.y + 0.7 * u_levels.w);
-    return col * light + night(d);
+    // fbm of three octaves rarely strays far from its middle: stretch it.
+    q = smoothstep(0.2, 0.8, q);
+    float n = fbm(p * 2.3 + 1.4 * vec3(q, q.y) + 0.1 * u_levels.y);
+    n = smoothstep(0.22, 0.78, n);
+    float body = smoothstep(0.35, 0.95, 0.6 * q.x + 0.4 * n);
+    // Ridges of the detail field, where it crosses its middle, are the gas's filaments.
+    float filament = pow(1.0 - abs(2.0 * n - 1.0), 6.0) * body;
+    float core = smoothstep(0.5, 1.0, n) * body * body;
+    float dust = smoothstep(0.55, 0.85, q.y) * (1.0 - core);
+    vec3 tint = mix(hue(0), hue(1), smoothstep(0.3, 0.75, q.y));
+    vec3 strand = mix(tint, hue(2), 0.5 * smoothstep(0.5, 0.9, q.x));
+    float ahead = acos(clamp(-d.z, -1.0, 1.0));
+    float wave = bell(ahead - since_beat() * 2.6, 0.3) * u_levels.w;
+    float swell = (0.6 + 0.5 * u_levels.x + 0.3 * u_levels.y) * (1.0 + 0.7 * wave);
+    vec3 light = tint * body * body * 0.03;
+    light += strand * filament * (0.16 + 0.24 * u_levels.y);
+    light += mix(strand, hue(1), 0.3) * core * core * 0.7;
+    light *= swell * (1.0 - 0.85 * dust);
+    vec3 col = night(d, px) * (1.0 - 0.9 * body) + light;
+    col += motes(o, d, 3.0, 30.0, px) + motes(o, d, 6.0, 50.0, px);
+    return col;
+}
+
+// Ordered noise of a triangular spread across about two steps of the 8-bit swapchain, so dark
+// gradients do not band.
+vec3 dither(vec3 col) {
+    vec2 f = gl_FragCoord.xy;
+    float a = fract(52.9829189 * fract(dot(f, vec2(0.06711056, 0.00583715))));
+    float b = fract(52.9829189 * fract(dot(f + vec2(47.0, 17.0), vec2(0.06711056, 0.00583715))));
+    vec3 encoded = pow(max(col, vec3(0.0)), vec3(1.0 / 2.2)) + (a + b - 1.0) / 255.0;
+    return pow(max(encoded, vec3(0.0)), vec3(2.2));
 }
 
 void main() {
     vec2 tangent = vec2(mix(u_tan.x, u_tan.y, v_pos.x), mix(u_tan.z, u_tan.w, v_pos.y));
     vec3 d = normalize(u_orient * vec3(tangent, -1.0));
+    // Measured where every pixel is still in step: fwidth is undefined inside a branch that
+    // pixels take or not by their own direction.
+    float px = length(fwidth(d));
     vec3 col;
     if (u_mode == 0) {
-        col = aurora(d);
+        col = aurora(u_eye, d, px);
     } else if (u_mode == 1) {
-        col = bars(u_eye, d);
+        col = bars(u_eye, d, px);
     } else {
-        col = nebula(d);
+        col = nebula(u_eye, d, px);
     }
-    color = vec4(mix(u_rest, col, u_fade), 1.0);
+    // A soft shoulder, so the brightest light rolls off instead of clipping to a flat colour.
+    col = col / (1.0 + max(max(col.r, col.g), col.b) * 0.35);
+    color = vec4(dither(mix(u_rest, col, u_fade)), 1.0);
 }
