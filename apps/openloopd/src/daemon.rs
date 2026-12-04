@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
 use openloop_ipc::control::{Hello, Peer, Service, SessionGrant, Status, Welcome};
 use openloop_ipc::now_ns;
@@ -278,7 +279,7 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn new(hub: Arc<Hub>, stage: Arc<Stage>, audio: Audio, reports: PathBuf) -> Daemon {
-        let registry_id = MTLCreateSystemDefaultDevice().map_or(0, |device| device.registryID());
+        let registry_id = gpu_registry_id();
         Daemon {
             hub,
             stage,
@@ -356,6 +357,18 @@ impl Daemon {
     }
 }
 
+/// The GPU this openloopd would share images on, as `hello` tells the runtime.
+#[cfg(target_os = "macos")]
+fn gpu_registry_id() -> u64 {
+    MTLCreateSystemDefaultDevice().map_or(0, |device| device.registryID())
+}
+
+/// None: no image crosses processes on Linux.
+#[cfg(not(target_os = "macos"))]
+fn gpu_registry_id() -> u64 {
+    0
+}
+
 fn owner(peer: &Peer) -> Owner {
     Owner {
         pid: peer.pid,
@@ -410,13 +423,18 @@ impl Service for Daemon {
             }
         }
         let id = self.next_session.fetch_add(1, Ordering::Relaxed);
-        let audio_pid = peer.audit_token.map(|token| token.pid().0);
+        let audio_pid = match peer.audit_token {
+            Some(token) => Some(token.pid().0),
+            // No audit token on Linux: the pid the kernel gave when the runtime connected.
+            None if cfg!(target_os = "linux") => Some(peer.pid),
+            None => None,
+        };
         let session =
             Session::new(id, owner, app, engine, audio_pid, self.boot_id).map_err(|e| {
                 log!("cannot make a session region: {e}");
                 Status::Failed
             })?;
-        let region = session.region().to_xpc().map_err(|e| {
+        let region = session.region().share().map_err(|e| {
             log!("cannot share a session region: {e}");
             Status::Failed
         })?;

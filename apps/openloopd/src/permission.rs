@@ -1,22 +1,34 @@
 //! `openloopd audio-permission` and `openloopd audio-check`: the one-shot runs a person makes at the
-//! Mac (docs/ARCHITECTURE.md § Audio). They run openloopd's own binary, as a launchd job, because
+//! Mac (docs/ARCHITECTURE.md § Audio). macOS only: Linux asks no permission to capture audio. They run openloopd's own binary, as a launchd job, because
 //! TCC was seen keying a bare binary's grants on its path and code requirement, and holds a
 //! process started from a shell to the shell's app. `scripts/openloopd.sh audio-permission`
 //! and `audio-check` start them, and so does [`submit`], for the control API, the same way.
 //! Either one that receives audio writes the grant file the agent waits for before it taps any
 //! app.
 
+#[cfg(target_os = "macos")]
 use std::fs;
+#[cfg(target_os = "macos")]
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Output, Stdio};
+#[cfg(target_os = "macos")]
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::ExitCode;
+#[cfg(target_os = "macos")]
+use std::process::{Command, Output, Stdio};
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "macos")]
 use std::thread;
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
 use openloop_audiotap::probe::{Outcome, ProbeOptions, live_check, request_permission};
 
+#[cfg(target_os = "macos")]
 use crate::audio::Permission;
+#[cfg(target_os = "macos")]
 use crate::log::local_time;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,6 +54,7 @@ impl Mode {
     }
 
     /// How long a run may take: the permission prompt waits for a person.
+    #[cfg(target_os = "macos")]
     fn limit(self) -> Duration {
         match self {
             Mode::Permission => Duration::from_secs(300),
@@ -53,6 +66,7 @@ impl Mode {
 /// What the control API's audio requests run: the binary launchd runs as `openloopd`, under its
 /// label.
 #[derive(Clone, Debug)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct Jobs {
     pub binary: PathBuf,
     /// openloopd's own launchd label; a run is `<label>.audio-<mode>`.
@@ -64,11 +78,14 @@ pub struct Jobs {
 }
 
 /// One run at a time, from the control API.
+#[cfg(target_os = "macos")]
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "macos")]
 const LAUNCHCTL: &str = "/bin/launchctl";
 
 /// Counts UserNotificationCenter's windows, which is what a pending permission prompt is.
+#[cfg(target_os = "macos")]
 const ALERTS: &str = r#"
 ObjC.import("CoreGraphics");
 const windows = ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0));
@@ -83,6 +100,7 @@ alerts;"#;
 /// screen that may be a pending prompt (a tap operation issued while one was pending once wedged
 /// coreaudiod for hours). Nothing retries. A run still going at its limit is ended with SIGTERM,
 /// whose default action issues no further HAL call, and leaves the block file.
+#[cfg(target_os = "macos")]
 pub fn submit(jobs: &Jobs, mode: Mode) -> Result<String, String> {
     if RUNNING.swap(true, Ordering::AcqRel) {
         return Err("an audio-permission or audio-check run is already going".into());
@@ -211,6 +229,7 @@ pub fn submit(jobs: &Jobs, mode: Mode) -> Result<String, String> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn job_plist(job: &str, jobs: &Jobs, run_dir: &Path) -> String {
     let string = |text: &str| format!("<string>{}</string>", xml_escape(text));
     let path = |path: &Path| string(&path.to_string_lossy());
@@ -246,6 +265,7 @@ fn job_plist(job: &str, jobs: &Jobs, run_dir: &Path) -> String {
     )
 }
 
+#[cfg(target_os = "macos")]
 fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -253,6 +273,7 @@ fn xml_escape(text: &str) -> String {
 }
 
 /// Whether the job has run and stopped, waiting up to `limit`.
+#[cfg(target_os = "macos")]
 fn wait_until_done(domain: &str, job: &str, limit: Duration) -> bool {
     let deadline = Instant::now() + limit;
     loop {
@@ -270,6 +291,7 @@ fn wait_until_done(domain: &str, job: &str, limit: Duration) -> bool {
 }
 
 /// `launchctl print <domain>/<job>`, if it is loaded.
+#[cfg(target_os = "macos")]
 fn print(domain: &str, job: &str) -> Option<String> {
     let out = launchctl(&["print", &format!("{domain}/{job}")]).ok()?;
     out.status
@@ -278,6 +300,7 @@ fn print(domain: &str, job: &str) -> Option<String> {
 }
 
 /// A top-level `key = value` line of `launchctl print`.
+#[cfg(target_os = "macos")]
 fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     text.lines().find_map(|line| {
         line.strip_prefix('\t')?
@@ -287,11 +310,13 @@ fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
+#[cfg(target_os = "macos")]
 fn launchctl(args: &[&str]) -> io::Result<Output> {
     run_to_end(Command::new(LAUNCHCTL).args(args), Duration::from_secs(10))
 }
 
 /// Runs `command` to the end, killing it at `timeout`.
+#[cfg(target_os = "macos")]
 fn run_to_end(command: &mut Command, timeout: Duration) -> io::Result<Output> {
     let mut child = command
         .stdin(Stdio::null())
@@ -324,6 +349,7 @@ fn run_to_end(command: &mut Command, timeout: Duration) -> io::Result<Output> {
 }
 
 /// Exit status: 0 passed, 1 failed, 2 capture blocked, 3 not a launchd job, 64 bad arguments.
+#[cfg(target_os = "macos")]
 pub fn run(mode: Mode, mut args: impl Iterator<Item = String>, usage: &str) -> ExitCode {
     let (mut out_dir, mut state) = (None, Permission::default_dir());
     while let Some(flag) = args.next() {
@@ -393,7 +419,25 @@ pub fn run(mode: Mode, mut args: impl Iterator<Item = String>, usage: &str) -> E
     }
 }
 
-#[cfg(test)]
+/// What the control API answers on Linux, where no run applies.
+#[cfg(not(target_os = "macos"))]
+pub fn submit(_jobs: &Jobs, mode: Mode) -> Result<String, String> {
+    Err(format!(
+        "audio-{} is macOS's: Linux asks no permission to capture audio",
+        mode.word()
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn run(mode: Mode, _args: impl Iterator<Item = String>, _usage: &str) -> ExitCode {
+    eprintln!(
+        "openloopd audio-{}: macOS only; Linux asks no permission to capture audio",
+        mode.word()
+    );
+    ExitCode::from(2)
+}
+
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
+pub(crate) use crate::command::{Command, Watch};
 use crate::events::{BlockReason, EndReason, Event, HalCall, RestartReason};
 use crate::ioproc::IoContext;
 use crate::latch::Latch;
@@ -28,16 +29,6 @@ pub(crate) struct Status(pub i32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ListenerKey(pub u32);
-
-/// A property the control thread listens to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Watch {
-    ProcessList,
-    ServiceRestarted,
-    TapFormat,
-    SampleRate,
-    DeviceAlive,
-}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct TapFormat {
@@ -90,13 +81,6 @@ pub(crate) trait Hal {
     fn remove_listener(&mut self, key: ListenerKey) -> Result<(), Status>;
     /// Drops the registrations a restarted audio server has lost, without a HAL call.
     fn forget_listeners(&mut self);
-}
-
-pub(crate) enum Command {
-    Capture(i32),
-    Stop,
-    Changed(Watch),
-    Shutdown,
 }
 
 pub(crate) struct Settings {

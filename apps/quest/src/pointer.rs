@@ -112,7 +112,7 @@ pub fn paint_beam(pixels: &mut [u8], (width, height): (usize, usize)) {
         let along = 1.0 - (row as f32 + 0.5) / height as f32;
         let fade = smoothstep(0.0, 0.08, along) * (0.95 + (0.3 - 0.95) * along);
         let half = 0.5 * (1.0 + (0.5 - 1.0) * along);
-        for (column, texel) in line.chunks_exact_mut(4).enumerate() {
+        for (column, texel) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let s = ((column as f32 + 0.5) / width as f32 - 0.5) / half;
             let alpha = fade * (-4.0 * s * s).exp();
             let white = (-40.0 * s * s).exp();
@@ -206,7 +206,7 @@ mod tests {
             "fades towards the end: {near} {far}"
         );
         assert!(alpha(h / 2, 0) < alpha(h / 2, middle) / 4, "soft edges");
-        for texel in pixels.chunks_exact(4) {
+        for texel in pixels.as_chunks::<4>().0 {
             assert!(
                 texel[..3]
                     .iter()

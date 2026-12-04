@@ -107,6 +107,16 @@ identifier, signed by the team the runtime was built for, `OPENLOOP_TEAM_ID`, wh
 register a Mach service name, but not sign as `openloopd`. A build without a team checks the
 identifier alone.
 
+**On Linux.** The control plane is a `SOCK_SEQPACKET` Unix socket in `$XDG_RUNTIME_DIR/openloop`,
+a folder only its user can enter, named by `--service` (or given as a path), one request or reply
+to a packet. Each end checks the other's uid with `SO_PEERCRED`, which stands in for the
+code-signing requirement. The session region is a memfd passed with `SCM_RIGHTS`, a waiting
+thread sleeps on a word in it with `futex(2)`, and `XrTime` is `CLOCK_MONOTONIC`. systemd runs
+`openloopd` as the user service `openloopd.service`, which `scripts/openloopd.sh install` sets up,
+started with the graphical session so the apps it launches find the display. The runtime is
+macOS only for now, with no Vulkan swapchains, compositor or encoder, so on Linux `openloopd`
+links the headset and serves it everything but an app's stream.
+
 ## Control API
 
 The desktop app (`apps/openloop-app`, crate `openloop-app`) is the client: it sees and changes
@@ -779,6 +789,12 @@ R2 is at stage S2: `openloopd` owns the headset and plays the app's sound in it.
   `~/Library/Logs/OpenLoop/openloopd.log`. `scripts/run.sh` runs its `ensure` before every app, which
   restarts `openloopd` only when its binary or plist changed, so the headset's link survives
   relaunching an app.
+- On Linux `scripts/openloopd.sh` hands over to `scripts/openloopd-linux.sh`, which installs
+  `openloopd` into `~/.local/state/openloop/` as the systemd user service `openloopd.service`,
+  logging to `~/.local/state/openloop/logs/openloopd.log` (see
+  [Runtime ↔ openloopd](#runtime--openloopd)). There it captures no app's sound, the tap being Core
+  Audio's, and with no runtime it streams no app. Its tests pass on Linux and it has run as the
+  installed service, but no headset has yet linked to it.
 
 ## Repository layout
 

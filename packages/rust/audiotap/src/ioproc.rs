@@ -215,7 +215,7 @@ impl Layout {
             };
             return;
         }
-        for (i, frame) in dst.chunks_exact_mut(CHANNELS).enumerate() {
+        for (i, frame) in dst.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
             let n = offset + i;
             // SAFETY: frame `n` is in bounds for both channels.
             unsafe {

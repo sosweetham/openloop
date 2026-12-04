@@ -14,6 +14,9 @@ dependency and ships in nothing. The desktop app's Settings page is built from t
 these; regenerate them whenever `Cargo.lock` or `apps/openloop-app/pnpm-lock.yaml`
 changes, and ship this file with any binary release.
 
+openloopd for Linux (2026-12-04) links only crates its macOS build already does, so section 2 marks
+them "Linux" and gains no row.
+
 ## 1. In this repository
 
 ### OpenXR headers and registry
@@ -45,50 +48,50 @@ file and `LICENSES/` directory.
 
 ## 2. Rust crates linked into OpenLoop's binaries
 
-"macOS" means `libopenloop_runtime.dylib`, `openloopd` and `openloop-audiotap`. "Quest" means
-`libopenloop_quest.so` in the Quest app. Where a crate offers several licences, OpenLoop uses it
-under the one in "Used under". The texts are in section 4. For each MIT-licensed crate, the
-copyright line below is "the above copyright notice".
+"macOS" means `libopenloop_runtime.dylib`, `openloopd` and `openloop-audiotap`; "Linux" means
+`openloopd` built for Linux; "Quest" means `libopenloop_quest.so` in the Quest app. Where a crate
+offers several licences, OpenLoop uses it under the one in "Used under". The texts are in section 4.
+For each MIT-licensed crate, the copyright line below is "the above copyright notice".
 
 | Crate | Version | In | Offered | Used under | Copyright / authors |
 |---|---|---|---|---|---|
-| adler2 | 2.0.1 | macOS | 0BSD OR MIT OR Apache-2.0 | MIT | Copyright (C) Jonas Schievink |
+| adler2 | 2.0.1 | macOS+Linux | 0BSD OR MIT OR Apache-2.0 | MIT | Copyright (C) Jonas Schievink |
 | aho-corasick | 1.1.5 | Quest | Unlicense OR MIT | MIT | Copyright (c) 2015 Andrew Gallant |
 | allocator-api2 | 0.2.21 | Quest | MIT OR Apache-2.0 | MIT | the authors: Zakarum ¹ |
 | android_log-sys | 0.3.2 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016 The android_log_sys Developers |
 | android_logger | 0.15.1 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016 The android_logger Developers |
 | android-activity | 0.6.1 | Quest | MIT OR Apache-2.0 | MIT | the android-activity authors ¹ |
 | android-properties | 0.2.2 | Quest | MIT | MIT | Copyright (c) 2020 Mikhail Lappo |
-| bitflags | 2.13.2 | macOS+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
+| bitflags | 2.13.2 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
 | block2 | 0.6.2 | macOS | MIT | MIT | the authors: Mads Marquart ¹ |
 | bytes | 1.12.1 | Quest | MIT | MIT | Copyright (c) 2018 Carl Lerche |
-| cfg-if | 1.0.5 | macOS+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 Alex Crichton |
+| cfg-if | 1.0.5 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 Alex Crichton |
 | combine | 4.6.9 | Quest | MIT | MIT | Copyright (c) 2015 Markus Westerlind |
 | core_maths | 0.1.1 | Quest | MIT | MIT | Copyright (c) 2024 Robert Bastian |
-| crc32fast | 1.5.5 | macOS | MIT OR Apache-2.0 | MIT | Copyright (c) 2018 Sam Rijs, Alex Crichton and contributors |
+| crc32fast | 1.5.5 | macOS+Linux | MIT OR Apache-2.0 | MIT | Copyright (c) 2018 Sam Rijs, Alex Crichton and contributors |
 | dispatch2 | 0.3.1 | macOS | Zlib OR Apache-2.0 OR MIT | MIT | the authors: Mads Marquart; Mary ¹ |
 | env_filter | 0.1.4 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) Individual contributors |
 | equivalent | 1.0.3 | Quest | Apache-2.0 OR MIT | MIT | the equivalent authors ¹ |
-| fdeflate | 0.3.7 | macOS | MIT OR Apache-2.0 | MIT | the authors: The image-rs Developers ¹ |
-| flate2 | 1.1.11 | macOS | MIT OR Apache-2.0 | MIT | Copyright (c) 2014-2026 Alex Crichton |
+| fdeflate | 0.3.7 | macOS+Linux | MIT OR Apache-2.0 | MIT | the authors: The image-rs Developers ¹ |
+| flate2 | 1.1.11 | macOS+Linux | MIT OR Apache-2.0 | MIT | Copyright (c) 2014-2026 Alex Crichton |
 | foldhash | 0.1.5 | Quest | Zlib | Zlib | Copyright (c) 2024 Orson Peters |
 | fontdue | 0.9.5 | Quest | MIT OR Apache-2.0 OR Zlib | MIT | Copyright (c) 2019 Joe C (mooman219) |
-| glam | 0.34.3 | macOS+Quest | MIT OR Apache-2.0 | MIT | Copyright 2020 Cameron Hart |
+| glam | 0.34.3 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright 2020 Cameron Hart |
 | glow | 0.18.0 | Quest | MIT OR Apache-2.0 OR Zlib | MIT | the authors: Joshua Groves; Dzmitry Malyshau ¹ |
 | hashbrown | 0.15.5 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016 Amanieu d'Antras |
-| itoa | 1.0.19 | macOS | MIT OR Apache-2.0 | MIT | the authors: David Tolnay ¹ |
+| itoa | 1.0.19 | macOS+Linux | MIT OR Apache-2.0 | MIT | the authors: David Tolnay ¹ |
 | jni | 0.22.4 | Quest | MIT OR Apache-2.0 | MIT | the authors: jni team ¹ |
 | jni-sys | 0.3.1 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2015 The rust-jni-sys Developers |
 | jni-sys | 0.4.1 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2015 The rust-jni-sys Developers |
 | khronos-egl | 6.0.0 | Quest | MIT/Apache-2.0 | MIT | the authors: Timothée Haudebourg; Sean Kerr ¹ |
-| libc | 0.2.191 | macOS+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) The Rust Project Developers |
+| libc | 0.2.191 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) The Rust Project Developers |
 | libloading | 0.8.9 | Quest | ISC | ISC | Copyright © 2015, Simonas Kazlauskas |
 | libloading | 0.9.1 | Quest | ISC | ISC | Copyright © 2015, Simonas Kazlauskas |
 | libm | 0.2.16 | Quest | MIT | MIT | Copyright (c) 2018 Jorge Aparicio; Copyright © 2005-2020 Rich Felker, et al.; musl and FreeBSD msun authors (see libm notice below) |
 | log | 0.4.35 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
-| memchr | 2.8.3 | macOS+Quest | Unlicense OR MIT | MIT | Copyright (c) 2015 Andrew Gallant |
-| miniz_oxide | 0.8.9 | macOS | MIT OR Zlib OR Apache-2.0 | MIT | Copyright 2013-2014 RAD Game Tools and Valve Software |
-| miniz_oxide | 0.9.1 | macOS | MIT OR Zlib OR Apache-2.0 | MIT | Copyright 2013-2014 RAD Game Tools and Valve Software |
+| memchr | 2.8.3 | macOS+Linux+Quest | Unlicense OR MIT | MIT | Copyright (c) 2015 Andrew Gallant |
+| miniz_oxide | 0.8.9 | macOS+Linux | MIT OR Zlib OR Apache-2.0 | MIT | Copyright 2013-2014 RAD Game Tools and Valve Software |
+| miniz_oxide | 0.9.1 | macOS+Linux | MIT OR Zlib OR Apache-2.0 | MIT | Copyright 2013-2014 RAD Game Tools and Valve Software |
 | ndk | 0.9.0 | Quest | MIT OR Apache-2.0 | MIT | the authors: The Rust Mobile contributors ¹ |
 | ndk-context | 0.1.1 | Quest | MIT OR Apache-2.0 | MIT | the authors: The Rust Windowing contributors ¹ |
 | ndk-sys | 0.6.0+11769913 | Quest | MIT OR Apache-2.0 | MIT | the authors: The Rust Windowing contributors ¹ |
@@ -107,21 +110,21 @@ copyright line below is "the above copyright notice".
 | objc2-video-toolbox | 0.3.2 | macOS | Zlib OR Apache-2.0 OR MIT | MIT | the objc2-video-toolbox authors ¹ |
 | openxr | 0.22.0 | Quest | MIT OR Apache-2.0 | MIT | the authors: Benjamin Saunders ¹ |
 | openxr-sys | 0.14.0 | Quest | MIT OR Apache-2.0 | MIT | the authors: Benjamin Saunders ¹ |
-| png | 0.18.1 | macOS | MIT OR Apache-2.0 | MIT | Copyright (c) 2015 nwin |
+| png | 0.18.1 | macOS+Linux | MIT OR Apache-2.0 | MIT | Copyright (c) 2015 nwin |
 | raw-window-handle | 0.6.2 | Quest | MIT OR Apache-2.0 OR Zlib | MIT | Copyright (c) 2019-2020 Osspial |
 | regex | 1.13.1 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
 | regex-automata | 0.4.18 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
 | regex-syntax | 0.8.11 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
-| serde | 1.0.229 | macOS | MIT OR Apache-2.0 | MIT | the authors: Erick Tryzelaar; David Tolnay ¹ |
-| serde_core | 1.0.229 | macOS | MIT OR Apache-2.0 | MIT | the authors: Erick Tryzelaar; David Tolnay ¹ |
-| serde_json | 1.0.154 | macOS | MIT OR Apache-2.0 | MIT | the serde_json authors ¹ |
-| simd-adler32 | 0.3.10 | macOS | MIT | MIT | Copyright (c) 2021 Marvin Countryman |
+| serde | 1.0.229 | macOS+Linux | MIT OR Apache-2.0 | MIT | the authors: Erick Tryzelaar; David Tolnay ¹ |
+| serde_core | 1.0.229 | macOS+Linux | MIT OR Apache-2.0 | MIT | the authors: Erick Tryzelaar; David Tolnay ¹ |
+| serde_json | 1.0.154 | macOS+Linux | MIT OR Apache-2.0 | MIT | the serde_json authors ¹ |
+| simd-adler32 | 0.3.10 | macOS+Linux | MIT | MIT | Copyright (c) 2021 Marvin Countryman |
 | simd_cesu8 | 1.2.0 | Quest | Apache-2.0 OR MIT | MIT | the authors: Sean C. Roach ¹ |
 | simdutf8 | 0.1.5 | Quest | MIT OR Apache-2.0 | MIT | the authors: Hans Kratz ¹ |
 | thiserror | 1.0.69 | Quest | MIT OR Apache-2.0 | MIT | the authors: David Tolnay ¹ |
 | thiserror | 2.0.21 | Quest | MIT OR Apache-2.0 | MIT | the authors: David Tolnay ¹ |
 | ttf-parser | 0.25.1 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2018 Yevhenii Reizner |
-| zmij | 1.0.23 | macOS | MIT | MIT | the authors: David Tolnay ¹ |
+| zmij | 1.0.23 | macOS+Linux | MIT | MIT | the authors: David Tolnay ¹ |
 
 ¹ The crate's licence file has no copyright line, so the authors come from its `Cargo.toml`.
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds, signs and runs openloopd as a per-user launchd agent (dev.openloop.openloopd). Every command
-# is safe to repeat. See docs/ARCHITECTURE.md § Runtime ↔ openloopd.
+# is safe to repeat. See docs/ARCHITECTURE.md § Runtime ↔ openloopd. On Linux it hands over to
+# scripts/openloopd-linux.sh, which runs openloopd as a systemd user service.
 #   scripts/openloopd.sh install [--release]  build, sign, install and (re)start it
 #   scripts/openloopd.sh ensure [--release]   the same, but leaves an up-to-date running openloopd
 #                                           (and the headset's link) alone; scripts/run.sh uses it
@@ -24,6 +25,9 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
+if [[ "$(uname -s)" == Linux ]]; then
+  exec "$root/scripts/openloopd-linux.sh" "$@"
+fi
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 
 label=dev.openloop.openloopd
@@ -362,7 +366,7 @@ case "$command" in
   audio-permission) audio_job permission "$@" ;;
   audio-check) audio_job check "$@" ;;
   *)
-    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
     ;;
 esac

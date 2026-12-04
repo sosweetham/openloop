@@ -2,53 +2,53 @@
 //! reaches it over NSXPC and a shared-memory region (docs/ARCHITECTURE.md § Runtime ↔ openloopd);
 //! `scripts/openloopd.sh` builds, signs and installs it.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod adb;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod audio;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod cli;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod control;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod convert;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod daemon;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod icon;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod launch;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod library;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod log;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod ncm;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod permission;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod process;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod report;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod session;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod stage;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod telemetry;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod usb;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() -> std::process::ExitCode {
-    macos::main()
+    agent::main()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn main() {}
 
-#[cfg(target_os = "macos")]
-mod macos {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod agent {
     use std::path::PathBuf;
     use std::process::ExitCode;
     use std::sync::Arc;
@@ -85,16 +85,21 @@ usage: openloopd [--service NAME] [--usb-port PORT] [--no-adb] [--no-ncm]
                  [-- ARGS...]
        openloopd apps remove|launch|stop ID
 
-Owns the headset for every OpenXR app on this Mac. launchd runs it from
-~/Library/LaunchAgents/dev.openloop.openloopd.plist (scripts/openloopd.sh install).
+Owns the headset for every OpenXR app on this computer. On macOS launchd runs it from
+~/Library/LaunchAgents/dev.openloop.openloopd.plist, on Linux systemd from the user unit
+~/.config/systemd/user/openloopd.service; scripts/openloopd.sh install sets either up.
 
-It starts from the settings the OpenLoop app saves (OPENLOOP_SETTINGS, else
-~/Library/Application Support/OpenLoop/settings.json); the environment variables below and then
-the flags override them for this run. The app reaches it on the control socket
-(OPENLOOP_CONTROL_SOCKET, else control.sock beside the settings).
+STATE below is ~/Library/Application Support/OpenLoop on macOS and $XDG_STATE_HOME/openloop
+(else ~/.local/state/openloop) on Linux; LOGS is ~/Library/Logs/OpenLoop on macOS and STATE/logs
+on Linux.
 
-  --service NAME     the Mach service to check in for (default dev.openloop.openloopd); it must be
-                     one of the launchd plist's MachServices
+It starts from the settings the OpenLoop app saves (OPENLOOP_SETTINGS, else STATE/settings.json);
+the environment variables below and then the flags override them for this run. The app reaches
+it on the control socket (OPENLOOP_CONTROL_SOCKET, else control.sock beside the settings).
+
+  --service NAME     the service runtimes reach it as (default dev.openloop.openloopd): on macOS
+                     a Mach service, one of the launchd plist's MachServices; on Linux the name of
+                     its socket in $XDG_RUNTIME_DIR/openloop, or the socket's path
   --usb-port PORT    the port the headset connects to, on loopback through its adb reverse
                      tunnel and on its USB network (default OPENLOOP_USB_PORT, else the saved
                      usb_port, 47800 unless changed); 0 picks a free one
@@ -108,23 +113,22 @@ the flags override them for this run. The app reaches it on the control socket
                      (lo0) or a Quest the check misses. The headset protocol has no
                      authentication, so anything on NAME's link can then take the headset's
                      place: never name a shared network such as Wi-Fi
-  --reports DIR      where session reports go (default ~/Library/Logs/OpenLoop/sessions)
+  --reports DIR      where session reports go (default LOGS/sessions)
   --audio SOURCE     the app's sound in the headset (default OPENLOOP_AUDIO, else the saved
                      audio, tap unless changed): tap captures the app in front with Core Audio
-                     once audio-permission has passed; synthetic sends a test tone instead; off
-                     leaves sound on the Mac
+                     once audio-permission has passed, on macOS only so far; synthetic sends a
+                     test tone instead; off leaves sound on the computer
   --play-on-mac      with tap, the app is heard on the Mac as well as in the headset
-  --audio-state DIR  where the permission's grant and block files live (default
-                     ~/Library/Application Support/OpenLoop)
-  --app-logs DIR     where each library app's output goes, as ID.log (default
-                     ~/Library/Logs/OpenLoop/apps)
+  --audio-state DIR  where the permission's grant and block files live (default STATE)
+  --app-logs DIR     where each library app's output goes, as ID.log (default LOGS/apps)
 
-audio-permission asks once for the System Audio Recording permission by tapping a silent
+audio-permission asks once for macOS's System Audio Recording permission by tapping a silent
 afplay; audio-check captures a known tone and measures it. Both run only as a one-shot launchd
 job (scripts/openloopd.sh audio-permission | audio-check), so the grant is openloopd's own.
+Linux asks no such permission.
 
 apps talks to the running openloopd's app library (OPENLOOP_APPS, else apps.json beside the
-settings): the apps the headset lists and can start on this Mac. register adds an app or
+settings): the apps the headset lists and can start on this computer. register adds an app or
 replaces the one with its ID; --bundle starts a .app's executable, --command a program (a bare
 name is looked up on PATH) in --cwd, else the program's folder; ARGS are passed to either. Each
 app gets OpenLoop as its OpenXR runtime (the manifest OPENLOOP_RUNTIME_JSON names, else this
@@ -254,11 +258,15 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
         Ok(options)
     }
 
+    /// LOGS in the usage.
     fn logs_dir() -> PathBuf {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join("Library/Logs/OpenLoop")
+        if cfg!(target_os = "macos") {
+            return std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join("Library/Logs/OpenLoop");
+        }
+        openloop_control::state_dir().join("logs")
     }
 
     pub fn main() -> ExitCode {
@@ -373,7 +381,22 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
         telemetry.start(hub.clone(), headset.clone(), latency);
         let seen = options.adb.then(|| Arc::new(Seen::default()));
         listen(headset.clone(), options.port, seen.clone(), ncm);
+        #[cfg(target_os = "macos")]
         let _listener = Listener::mach_service(&options.service, daemon);
+        #[cfg(target_os = "linux")]
+        let _listener = match Listener::service(&options.service, daemon) {
+            Ok(listener) => {
+                log!("runtimes connect on {}", listener.path().display());
+                listener
+            }
+            Err(e) => {
+                log!(
+                    "cannot serve runtimes on {} ({e})",
+                    openloop_ipc::socket_path(&options.service).display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
 
         let live = Live {
             hub,
@@ -414,16 +437,15 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
     ) -> Option<Server> {
         let socket = openloop_control::socket_path();
         // SAFETY: getppid has no preconditions.
-        let launchd_job = unsafe { libc::getppid() } == 1;
+        let launchd_job = cfg!(target_os = "macos") && unsafe { libc::getppid() } == 1;
+        // systemd gives each run of a unit an INVOCATION_ID.
+        let systemd_unit = std::env::var_os("INVOCATION_ID").is_some_and(|id| !id.is_empty());
         let jobs = match std::env::current_exe() {
             Ok(binary) if launchd_job => Some(Jobs {
                 binary,
                 label: options.service.clone(),
                 state: options.audio_state.clone(),
-                logs: std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_default()
-                    .join("Library/Logs/OpenLoop/audio"),
+                logs: logs_dir().join("audio"),
             }),
             _ => None,
         };
@@ -435,6 +457,8 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                     "restarting at the control API's request{}",
                     if launchd_job {
                         "; launchd starts openloopd again"
+                    } else if systemd_unit {
+                        "; systemd starts openloopd again"
                     } else {
                         ""
                     }
@@ -516,7 +540,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                         }
                         .spawn(),
                         None => log!(
-                            "no adb in $ANDROID_HOME, ~/Library/Android/sdk or PATH; the headset \
+                            "no adb in $ANDROID_HOME, Android Studio's SDK or PATH; the headset \
                              needs `adb reverse tcp:{USB_PORT} tcp:{bound}` set by hand"
                         ),
                     }

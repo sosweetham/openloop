@@ -1,13 +1,15 @@
 //! A library app's icon as the headset gets it: 128 × 128 straight-alpha RGBA8, the image
 //! scaled to fit and centred on transparency (docs/ARCHITECTURE.md § App library).
 //!
-//! PNG is decoded here; anything else (JPEG, ICNS, ...) is first made a PNG by macOS's own
-//! `sips`, which reads every format ImageIO does, without linking ImageIO into `openloopd`.
+//! PNG is decoded here; anything else (JPEG, ICNS, ...) is first made a PNG by another program:
+//! macOS's own `sips`, which reads every format ImageIO does, without linking ImageIO into
+//! `openloopd`; on Linux `ffmpeg`, which reads JPEG, WebP, GIF, BMP, TIFF and SVG.
 
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use openloop_control::{Launch, RegisteredApp};
@@ -64,6 +66,30 @@ pub fn load(path: &Path) -> Result<Icon, String> {
 }
 
 /// The image at `path` as a PNG no larger than the icon.
+#[cfg(not(target_os = "macos"))]
+fn convert(path: &Path) -> Result<Vec<u8>, String> {
+    let output = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-vf"])
+        .arg(format!(
+            "scale={ICON_SIZE}:{ICON_SIZE}:force_original_aspect_ratio=decrease"
+        ))
+        .args(["-c:v", "png", "-f", "image2pipe", "-"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    match output {
+        Ok(output) if output.status.success() && output.stdout.starts_with(PNG_MAGIC) => {
+            Ok(output.stdout)
+        }
+        Ok(_) => Err(format!("ffmpeg cannot read {} as an image", path.display())),
+        Err(e) => Err(format!("cannot run ffmpeg: {e}")),
+    }
+}
+
+/// The image at `path` as a PNG no larger than the icon.
+#[cfg(target_os = "macos")]
 fn convert(path: &Path) -> Result<Vec<u8>, String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let out = std::env::temp_dir().join(format!(
@@ -109,11 +135,15 @@ pub fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let rgba = match frame.color_type {
         png::ColorType::Rgba => pixels.to_vec(),
         png::ColorType::Rgb => pixels
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[1], p[2], 255])
             .collect(),
         png::ColorType::GrayscaleAlpha => pixels
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[0], p[0], p[1]])
             .collect(),
         png::ColorType::Grayscale => pixels.iter().flat_map(|&v| [v, v, v, 255]).collect(),
@@ -224,6 +254,33 @@ pub mod tests {
         assert_eq!(pixel(&out, 64, 0)[3], 0);
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn jpeg_and_webp_go_through_ffmpeg() {
+        let dir = std::env::temp_dir().join(format!("olc-ffmpeg-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.png");
+        fs::write(&source, png(256, 256)).unwrap();
+        for format in ["jpg", "webp"] {
+            let out = dir.join(format!("icon.{format}"));
+            let made = Command::new("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-y", "-i"])
+                .arg(&source)
+                .arg(&out)
+                .status()
+                .unwrap();
+            assert!(made.success(), "ffmpeg made no {format}");
+            let icon = load(&out).unwrap();
+            let left = pixel(&icon.rgba, 10, 64);
+            assert!(
+                left[0] > 200 && left[1] < 60 && left[3] == 255,
+                "{format}: {left:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn jpeg_and_icns_go_through_sips() {
         let dir = std::env::temp_dir().join(format!("olc-sips-{}", std::process::id()));

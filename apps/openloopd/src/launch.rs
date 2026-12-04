@@ -136,9 +136,14 @@ impl Launcher {
         } else {
             ["release", "debug"]
         };
+        let file = format!(
+            "{}openloop_runtime{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        );
         let library = profiles
             .iter()
-            .map(|p| target.join(p).join("libopenloop_runtime.dylib"))
+            .map(|p| target.join(p).join(&file))
             .find(|p| p.is_file())
             .ok_or_else(|| {
                 format!(
@@ -265,6 +270,7 @@ fn signal_name(signal: i32) -> &'static str {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_bundle_starts_from_the_executable_its_plist_names() {
         let dir = std::env::temp_dir().join(format!("olc-bundle-{}", std::process::id()));

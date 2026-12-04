@@ -9,7 +9,7 @@ pub mod headset;
 pub mod latency;
 pub mod link;
 pub mod pose;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod shared;
 pub mod stats;
 pub mod time;

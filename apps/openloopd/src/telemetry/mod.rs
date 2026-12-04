@@ -109,7 +109,7 @@ impl Telemetry {
         let mut next = Instant::now();
         let mut last_flush = next;
         let mut failing = false;
-        for tick in 0u64.. {
+        for tick in 0u64..=u64::MAX {
             let now = Instant::now();
             let t_ms = log::unix_ms();
             let seen = sampler.look();

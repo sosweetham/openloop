@@ -5,14 +5,19 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::control::{Command, Controller, Settings};
+use crate::command::Command;
+#[cfg(target_os = "macos")]
+use crate::control::{Controller, Settings};
+#[cfg(target_os = "macos")]
 use crate::coreaudio::CoreAudio;
 use crate::events::Event;
+#[cfg(target_os = "macos")]
 use crate::latch;
 use crate::packetizer::Packetizer;
 use crate::ring::{CaptureRing, CaptureStats};
@@ -20,6 +25,7 @@ use crate::synthetic::{self, Tone};
 
 pub enum Source {
     /// A Core Audio process tap. Needs the System Audio Recording permission for this binary.
+    /// None exists on Linux yet: spawning one fails with `Unsupported`.
     Tap,
     Synthetic(Tone),
 }
@@ -58,6 +64,7 @@ impl Default for Config {
 }
 
 /// One tap control thread per process, so every HAL call is serialized on it.
+#[cfg(target_os = "macos")]
 static TAP_THREAD: AtomicBool = AtomicBool::new(false);
 
 pub struct AudioCapture {
@@ -143,6 +150,21 @@ impl Drop for AudioCapture {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn spawn_tap(
+    _ring: Arc<CaptureRing>,
+    _events: Sender<Event>,
+    _notify: Sender<Command>,
+    _commands: Receiver<Command>,
+    _config: Config,
+) -> io::Result<JoinHandle<()>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "no app-audio capture on this platform yet; use Source::Synthetic",
+    ))
+}
+
+#[cfg(target_os = "macos")]
 fn spawn_tap(
     ring: Arc<CaptureRing>,
     events: Sender<Event>,

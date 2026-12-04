@@ -182,7 +182,9 @@ impl<'a> AudioPacketRef<'a> {
     /// Interleaved, `header.format.channels` per frame.
     pub fn samples(&self) -> impl ExactSizeIterator<Item = i16> + use<'a> {
         let pcm: &'a [u8] = self.pcm;
-        pcm.chunks_exact(2)
+        pcm.as_chunks::<2>()
+            .0
+            .iter()
             .map(|b| i16::from_le_bytes([b[0], b[1]]))
     }
 

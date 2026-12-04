@@ -754,12 +754,33 @@ fn serve(control: &Control, stream: UnixStream) {
 }
 
 /// The socket's permissions already keep other users out; this checks the peer as well.
+#[cfg(target_os = "macos")]
 fn same_user(stream: &UnixStream) -> bool {
     let (mut uid, mut gid) = (0, 0);
     // SAFETY: a connected socket and valid out pointers.
     let read = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } == 0;
     // SAFETY: geteuid has no preconditions.
     read && uid == unsafe { libc::geteuid() }
+}
+
+/// The socket's permissions already keep other users out; this checks the peer as well.
+#[cfg(target_os = "linux")]
+fn same_user(stream: &UnixStream) -> bool {
+    // SAFETY: an out struct the kernel fills.
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: a connected socket and an out buffer of `len` bytes.
+    let read = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut credentials).cast(),
+            &mut len,
+        )
+    } == 0;
+    // SAFETY: geteuid has no preconditions.
+    read && credentials.uid == unsafe { libc::geteuid() }
 }
 
 static SOCKET: OnceLock<CString> = OnceLock::new();
@@ -770,8 +791,8 @@ fn remember_for_signals(path: &Path) {
     }
 }
 
-/// On SIGTERM (`launchctl bootout`, `kickstart -k`), removes the socket, then dies of the
-/// signal as before.
+/// On SIGTERM (`launchctl bootout`, `kickstart -k`, `systemctl stop`), removes the socket, then
+/// dies of the signal as before.
 pub fn unlink_on_terminate() {
     extern "C" fn terminated(signal: libc::c_int) {
         // SAFETY: unlink, signal and raise are async-signal-safe; the path was set before the
@@ -793,7 +814,17 @@ pub fn unlink_on_terminate() {
     }
 }
 
+/// The file this process's stderr goes to (systemd's `StandardError=append:`), if it is one.
+#[cfg(target_os = "linux")]
+pub fn stderr_file() -> Option<PathBuf> {
+    let path = fs::read_link("/proc/self/fd/2").ok()?;
+    fs::metadata(&path)
+        .is_ok_and(|m| m.is_file())
+        .then_some(path)
+}
+
 /// The file this process's stderr goes to (launchd's `StandardErrorPath`), if it is one.
+#[cfg(target_os = "macos")]
 pub fn stderr_file() -> Option<PathBuf> {
     let mut buffer = [0u8; libc::PATH_MAX as usize];
     // SAFETY: F_GETPATH fills a buffer of at least MAXPATHLEN bytes.

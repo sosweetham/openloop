@@ -590,6 +590,7 @@ pub fn state_dir() -> PathBuf {
     }
     env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
         .unwrap_or_else(|| home.join(".local/state"))
         .join("openloop")
 }
@@ -606,6 +607,7 @@ pub fn telemetry_dir() -> PathBuf {
     }
     env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
         .unwrap_or_else(|| home.join(".cache"))
         .join("openloop/telemetry")
 }

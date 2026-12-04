@@ -19,7 +19,15 @@ use crate::records::{
 };
 use crate::ring::SpscRing;
 use crate::snapshot::Snapshots;
+#[cfg(target_os = "macos")]
 use crate::xpc::{self, XpcObject};
+
+/// What a region travels as to the other process: an `xpc_shmem` object on macOS, a sealed
+/// memfd on Linux. Every copy maps the same memory.
+#[cfg(target_os = "macos")]
+pub type RegionHandle = XpcObject;
+#[cfg(target_os = "linux")]
+pub type RegionHandle = std::os::fd::OwnedFd;
 
 const MAGIC: u64 = u64::from_le_bytes(*b"TTHRSESS");
 
@@ -160,8 +168,14 @@ pub enum RegionError {
 impl fmt::Display for RegionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(target_os = "macos")]
             Self::NotShmem => write!(f, "the object is not an xpc_shmem region"),
+            #[cfg(target_os = "linux")]
+            Self::NotShmem => write!(f, "the descriptor is not a sealed memfd"),
+            #[cfg(target_os = "macos")]
             Self::MapFailed => write!(f, "xpc_shmem_map failed"),
+            #[cfg(target_os = "linux")]
+            Self::MapFailed => write!(f, "mmap of the region failed"),
             Self::TooSmall { len, needed } => {
                 write!(f, "the region has {len} bytes, the layout needs {needed}")
             }
@@ -201,8 +215,8 @@ impl SessionRegion {
     }
 
     /// The runtime: maps the region `openloopd` sent, and refuses one this build cannot read.
-    pub fn map(object: &XpcObject) -> Result<SessionRegion, RegionError> {
-        let memory = SharedMemory::map(object)?;
+    pub fn map(handle: &RegionHandle) -> Result<SessionRegion, RegionError> {
+        let memory = SharedMemory::map(handle)?;
         let needed = size_of::<SessionLayout>();
         if memory.len() < size_of::<Header>() {
             return Err(RegionError::TooSmall {
@@ -236,9 +250,9 @@ impl SessionRegion {
         Ok(SessionRegion { memory })
     }
 
-    /// The object to send over the connection; every copy maps the same memory.
-    pub fn to_xpc(&self) -> io::Result<XpcObject> {
-        self.memory.to_xpc()
+    /// What to send over the connection.
+    pub fn share(&self) -> io::Result<RegionHandle> {
+        self.memory.share()
     }
 
     pub fn layout(&self) -> &SessionLayout {
@@ -266,11 +280,14 @@ impl Deref for SessionRegion {
     }
 }
 
-/// Anonymous `MAP_SHARED` pages, the only memory `xpc_shmem_create` may box (`<xpc/xpc.h>`),
-/// unmapped on drop.
+/// `MAP_SHARED` pages, unmapped on drop: anonymous on macOS, the only memory `xpc_shmem_create`
+/// may box (`<xpc/xpc.h>`); a memfd on Linux, sealed against resizing so a peer can never shrink
+/// it under a mapping and fault the other process.
 pub struct SharedMemory {
     base: NonNull<u8>,
     len: usize,
+    #[cfg(target_os = "linux")]
+    fd: std::os::fd::OwnedFd,
 }
 
 // SAFETY: the pages are only reached through `&` and the atomics laid over them.
@@ -279,11 +296,16 @@ unsafe impl Send for SharedMemory {}
 unsafe impl Sync for SharedMemory {}
 
 impl SharedMemory {
-    /// Zeroed by the kernel, rounded up to whole pages.
-    pub fn new(len: usize) -> io::Result<SharedMemory> {
+    fn page_rounded(len: usize) -> usize {
         // SAFETY: no preconditions.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-        let len = len.max(1).div_ceil(page) * page;
+        len.max(1).div_ceil(page) * page
+    }
+
+    /// Zeroed by the kernel, rounded up to whole pages.
+    #[cfg(target_os = "macos")]
+    pub fn new(len: usize) -> io::Result<SharedMemory> {
+        let len = Self::page_rounded(len);
         // SAFETY: a fresh anonymous mapping; the result is checked.
         let base = unsafe {
             libc::mmap(
@@ -304,6 +326,7 @@ impl SharedMemory {
         })
     }
 
+    #[cfg(target_os = "macos")]
     pub fn map(object: &XpcObject) -> Result<SharedMemory, RegionError> {
         if !object.is_shmem() {
             return Err(RegionError::NotShmem);
@@ -317,13 +340,101 @@ impl SharedMemory {
         }
     }
 
-    pub fn to_xpc(&self) -> io::Result<XpcObject> {
+    #[cfg(target_os = "macos")]
+    pub fn share(&self) -> io::Result<XpcObject> {
         // SAFETY: the pages came from mmap(MAP_SHARED) and stay mapped while `self` lives; the
         // object holds its own reference to the memory once created.
         let object = unsafe { xpc::xpc_shmem_create(self.base.as_ptr().cast(), self.len) };
         // SAFETY: xpc_shmem_create returns a +1 reference or null.
         unsafe { XpcObject::from_owned(object) }
             .ok_or_else(|| io::Error::other("xpc_shmem_create failed"))
+    }
+
+    /// Zeroed by the kernel, rounded up to whole pages.
+    #[cfg(target_os = "linux")]
+    pub fn new(len: usize) -> io::Result<SharedMemory> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        let len = Self::page_rounded(len);
+        // SAFETY: a valid name; the result is checked.
+        let raw = unsafe {
+            libc::memfd_create(
+                c"openloop-region".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a fresh descriptor this function owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        // SAFETY: a valid descriptor.
+        if unsafe { libc::ftruncate(raw, len as libc::off_t) } != 0
+            || unsafe { libc::fcntl(raw, libc::F_ADD_SEALS, seals) } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Self::mapped(fd, len).map_err(|e| match e {
+            RegionError::Io(e) => e,
+            e => io::Error::other(e.to_string()),
+        })
+    }
+
+    /// Maps a memfd sent by the other process; one that could still shrink is refused.
+    #[cfg(target_os = "linux")]
+    pub fn map(fd: &std::os::fd::OwnedFd) -> Result<SharedMemory, RegionError> {
+        use std::os::fd::AsRawFd;
+
+        let raw = fd.as_raw_fd();
+        // SAFETY: a valid descriptor.
+        let seals = unsafe { libc::fcntl(raw, libc::F_GET_SEALS) };
+        if seals < 0 || seals & libc::F_SEAL_SHRINK == 0 {
+            return Err(RegionError::NotShmem);
+        }
+        // SAFETY: an out struct the kernel fills.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid descriptor and out pointer.
+        if unsafe { libc::fstat(raw, &mut stat) } != 0 {
+            return Err(RegionError::Io(io::Error::last_os_error()));
+        }
+        let len = usize::try_from(stat.st_size).map_err(|_| RegionError::MapFailed)?;
+        if len == 0 {
+            return Err(RegionError::MapFailed);
+        }
+        let own = fd.try_clone().map_err(RegionError::Io)?;
+        Self::mapped(own, len)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mapped(fd: std::os::fd::OwnedFd, len: usize) -> Result<SharedMemory, RegionError> {
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: a valid descriptor of at least `len` bytes, sealed against shrinking; the
+        // result is checked.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            return Err(RegionError::Io(io::Error::last_os_error()));
+        }
+        Ok(SharedMemory {
+            base: NonNull::new(base.cast()).ok_or(RegionError::MapFailed)?,
+            len,
+            fd,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn share(&self) -> io::Result<std::os::fd::OwnedFd> {
+        self.fd.try_clone()
     }
 
     pub fn as_ptr(&self) -> *mut u8 {
@@ -409,7 +520,7 @@ mod tests {
 
     fn mapped_twice() -> (SessionRegion, SessionRegion) {
         let created = SessionRegion::create(7, 99, now_ns()).unwrap();
-        let mapped = SessionRegion::map(&created.to_xpc().unwrap()).unwrap();
+        let mapped = SessionRegion::map(&created.share().unwrap()).unwrap();
         (created, mapped)
     }
 
@@ -451,7 +562,7 @@ mod tests {
         let (created, _) = mapped_twice();
         let header = &created.layout().header.0;
         let refused = |expect: fn(&RegionError) -> bool| {
-            let error = SessionRegion::map(&created.to_xpc().unwrap())
+            let error = SessionRegion::map(&created.share().unwrap())
                 .err()
                 .expect("mapped");
             assert!(expect(&error), "{error}");
@@ -483,17 +594,17 @@ mod tests {
         refused(|e| matches!(e, RegionError::NotARegion));
         header.magic.store(MAGIC, Ordering::Relaxed);
 
-        assert!(SessionRegion::map(&created.to_xpc().unwrap()).is_ok());
+        assert!(SessionRegion::map(&created.share().unwrap()).is_ok());
     }
 
     #[test]
     fn refuses_memory_too_small_for_the_layout() {
         let small = SharedMemory::new(1).unwrap();
-        let error = SessionRegion::map(&small.to_xpc().unwrap()).err().unwrap();
+        let error = SessionRegion::map(&small.share().unwrap()).err().unwrap();
         assert!(matches!(error, RegionError::NotARegion), "{error}");
         // SAFETY: a page holds a header, all atomics.
         unsafe { &*small.as_ptr().cast::<Header>() }.stamp(1, 1, 0);
-        let error = SessionRegion::map(&small.to_xpc().unwrap()).err().unwrap();
+        let error = SessionRegion::map(&small.share().unwrap()).err().unwrap();
         assert!(matches!(error, RegionError::TooSmall { .. }), "{error}");
     }
 }

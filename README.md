@@ -154,7 +154,8 @@ been tested on one setup:
 | Intel Macs | Not tested |
 | Quest 2, Quest Pro and Quest 3S | Declared by the Quest app; not tested |
 | Wi-Fi | Planned; not started |
-| Hosts on Linux or Windows | Planned; not started |
+| Linux hosts | openloopd and the Quest app build, openloopd's tests pass and it runs as a systemd user service; no headset has yet linked to it, and no app streams from Linux, the runtime being macOS only |
+| Windows hosts | Planned; not started |
 | A Linux client for Steam Frame; an Apple Vision Pro client | Planned; not started |
 
 ## Help wanted
@@ -204,6 +205,11 @@ On the Mac:
   `apksigner` needs; and the Android debug keystore, `~/.android/debug.keystore`.
 - Optional: Godot 4.7 or later as `godot` on your `PATH` for the Godot example, and
   `bindgen-cli` to regenerate the OpenXR bindings.
+
+On Linux only openloopd and the Quest app build so far, since the runtime is macOS only: Rust as
+above, systemd for openloopd's user service, and for the Quest app the same Android SDK, in
+`~/Android/Sdk` or at `ANDROID_HOME`, and a Java runtime (`scripts/quest-apk.sh` makes the debug
+keystore when there is none).
 
 On the headset:
 
@@ -416,6 +422,10 @@ Every `scripts/openloopd.sh` command is safe to repeat.
 | `sign <from> <to>` | Copy a openloopd binary and sign it as openloopd |
 | `audio-permission` | Once, at the Mac: the System Audio Recording prompt |
 | `audio-check` | Capture a 3 s test tone through the installed openloopd |
+
+On Linux the same script runs openloopd as the systemd user service `openloopd.service`, with the
+same commands but `sign`, `audio-permission` and `audio-check`: `status` shows systemd's view of
+it, and its log is `~/.local/state/openloop/logs/openloopd.log`.
 
 ## Desktop app
 

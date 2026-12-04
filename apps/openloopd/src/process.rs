@@ -1,8 +1,11 @@
 //! What a running process is, read from the kernel by pid: its executable, its arguments and its
-//! working folder. The control API turns an app's OpenXR session into a library registration
-//! with it (`Request::DraftApp`), and tells which registered app a session is a run of.
+//! working folder (libproc and sysctl on macOS, `/proc` on Linux). The control API turns an app's
+//! OpenXR session into a library registration with it (`Request::DraftApp`), and tells which
+//! registered app a session is a run of.
 
+#[cfg(target_os = "macos")]
 use std::ffi::{CStr, OsStr};
+#[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -10,7 +13,40 @@ use openloop_control::{Launch, RegisteredApp, valid_app_id};
 
 use crate::launch::bundle_executable;
 
+/// The process's executable, symlinks resolved.
+#[cfg(target_os = "linux")]
+pub fn executable(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+/// The process's arguments, its own name first.
+#[cfg(target_os = "linux")]
+pub fn arguments(pid: u32) -> Option<Vec<String>> {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .ok()
+        .map(|bytes| parse_cmdline(&bytes))
+}
+
+/// `/proc/PID/cmdline`: each argument NUL-terminated.
+#[cfg(target_os = "linux")]
+fn parse_cmdline(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .strip_suffix(&[0])
+        .unwrap_or(bytes)
+        .split(|&b| b == 0)
+        .filter(|_| !bytes.is_empty())
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect()
+}
+
+/// The process's working folder.
+#[cfg(target_os = "linux")]
+pub fn working_folder(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
 /// The process's executable, symlinks resolved (proc_pidpath).
+#[cfg(target_os = "macos")]
 pub fn executable(pid: u32) -> Option<PathBuf> {
     let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: the buffer is as large as the call is told it is.
@@ -26,6 +62,7 @@ pub fn executable(pid: u32) -> Option<PathBuf> {
 
 /// The process's arguments, its own name first (sysctl KERN_PROCARGS2: argc, the executable
 /// path, padding NULs, then argc NUL-terminated arguments).
+#[cfg(target_os = "macos")]
 pub fn arguments(pid: u32) -> Option<Vec<String>> {
     let mut max: libc::c_int = 0;
     let mut size = size_of::<libc::c_int>();
@@ -64,6 +101,7 @@ pub fn arguments(pid: u32) -> Option<Vec<String>> {
     parse_procargs(&buffer[..size])
 }
 
+#[cfg(target_os = "macos")]
 fn parse_procargs(bytes: &[u8]) -> Option<Vec<String>> {
     let argc = i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
     let mut rest = &bytes[4..];
@@ -82,6 +120,7 @@ fn parse_procargs(bytes: &[u8]) -> Option<Vec<String>> {
 }
 
 /// The process's working folder (proc_pidinfo PROC_PIDVNODEPATHINFO).
+#[cfg(target_os = "macos")]
 pub fn working_folder(pid: u32) -> Option<PathBuf> {
     let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
     let size = size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
@@ -206,6 +245,18 @@ fn unique_id(base: &str, taken: &[String]) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cmdline_gives_each_argument() {
+        assert_eq!(
+            parse_cmdline(b"godot\0--path\0/x y\0"),
+            ["godot", "--path", "/x y"].map(String::from)
+        );
+        assert_eq!(parse_cmdline(b"a\0\0b\0"), ["a", "", "b"].map(String::from));
+        assert!(parse_cmdline(b"").is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn procargs_give_the_arguments_after_the_executable_and_its_padding() {
         let mut bytes = 3i32.to_ne_bytes().to_vec();
