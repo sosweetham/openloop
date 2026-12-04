@@ -36,6 +36,17 @@ void main() {
 }
 "#;
 
+// A photo, uploaded to an sRGB texture with its rows top-down; sampling it linearises.
+const PHOTO: &str = r#"#version 300 es
+precision highp float;
+uniform sampler2D u_photo;
+in vec2 v_pos;
+out vec4 color;
+void main() {
+    color = vec4(texture(u_photo, vec2(v_pos.x, 1.0 - v_pos.y)).rgb, 1.0);
+}
+"#;
+
 /// # Safety
 /// The GLES context must be current.
 pub unsafe fn program(
@@ -67,10 +78,14 @@ pub unsafe fn program(
     }
 }
 
+/// Linear; the swapchain encodes it.
+pub const PLACEHOLDER: [f32; 3] = [0.06, 0.08, 0.11];
+
 pub struct Renderer {
     pub gl: glow::Context,
     framebuffer: glow::Framebuffer,
     program: glow::Program,
+    photo: glow::Program,
     vertex_array: glow::VertexArray,
     offset: Option<glow::UniformLocation>,
     scale: Option<glow::UniformLocation>,
@@ -83,12 +98,14 @@ impl Renderer {
             let framebuffer = gl.create_framebuffer()?;
             let vertex_array = gl.create_vertex_array()?;
             let program = program(&gl, VERTEX, FRAGMENT)?;
+            let photo = self::program(&gl, VERTEX, PHOTO)?;
             let offset = gl.get_uniform_location(program, "u_offset");
             let scale = gl.get_uniform_location(program, "u_scale");
             Ok(Self {
                 gl,
                 framebuffer,
                 program,
+                photo,
                 vertex_array,
                 offset,
                 scale,
@@ -98,12 +115,17 @@ impl Renderer {
 
     /// Shown while there is no video.
     pub fn placeholder(&self, target: u32, width: u32, height: u32) {
+        self.clear(target, width, height, PLACEHOLDER);
+    }
+
+    /// Fills `target` with `colour`, linear.
+    pub fn clear(&self, target: u32, width: u32, height: u32, [r, g, b]: [f32; 3]) {
         let gl = &self.gl;
         // SAFETY: `target` is a live swapchain texture name; the context is current.
         unsafe {
             self.bind_target(target);
             gl.viewport(0, 0, width as i32, height as i32);
-            gl.clear_color(0.06, 0.08, 0.11, 1.0);
+            gl.clear_color(r, g, b, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.flush();
@@ -137,6 +159,54 @@ impl Renderer {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.flush();
         }
+    }
+
+    /// Draws the whole decoded picture `[u, v, width, height]` of `video` into `target`.
+    pub fn picture(
+        &self,
+        target: u32,
+        width: u32,
+        height: u32,
+        video: glow::Texture,
+        picture: [f32; 4],
+    ) {
+        let [u, v, w, h] = picture;
+        let gl = &self.gl;
+        // SAFETY: live swapchain texture and video texture; the context is current.
+        unsafe {
+            self.bind_target(target);
+            gl.viewport(0, 0, width as i32, height as i32);
+            gl.use_program(Some(self.program));
+            gl.bind_vertex_array(Some(self.vertex_array));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(video));
+            gl.uniform_2_f32(self.offset.as_ref(), u, v);
+            gl.uniform_2_f32(self.scale.as_ref(), w, h);
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.flush();
+        }
+    }
+
+    /// Draws `photo`, an sRGB texture, over the whole of `target`.
+    pub fn photo(&self, target: u32, width: u32, height: u32, photo: glow::Texture) {
+        let gl = &self.gl;
+        // SAFETY: live swapchain texture and photo texture; the context is current.
+        unsafe {
+            self.bind_target(target);
+            gl.viewport(0, 0, width as i32, height as i32);
+            gl.use_program(Some(self.photo));
+            gl.bind_vertex_array(Some(self.vertex_array));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(photo));
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.flush();
+        }
+    }
+
+    pub fn vertex_array(&self) -> glow::VertexArray {
+        self.vertex_array
     }
 
     pub unsafe fn bind_target(&self, target: u32) {

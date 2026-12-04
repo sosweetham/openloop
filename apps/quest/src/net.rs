@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use openloop_playout::PacketWriter;
 use openloop_protocol::{
-    AudioPacketRef, ClientHello, ClientTime, DeviceProfile, Message, PROTOCOL_VERSION,
-    StreamDecoder, USB_PORT, WifiHost, decode, encode_framed,
+    AudioPacketRef, ClientHello, ClientTime, DeviceProfile, MediaPicture, Message,
+    PROTOCOL_VERSION, StreamDecoder, USB_PORT, WifiHost, decode, encode_framed,
 };
 use openloop_wifi::{Duplex, Key, Node, Options};
 
@@ -27,6 +27,7 @@ use crate::device;
 use crate::library::{Library, Request, Requests, Shelf};
 use crate::macs::{Mac, Macs};
 use crate::multicast::MulticastLock;
+use crate::pictures::{self, Picture};
 use crate::route::{Foreground, LinkChoice, Peer, Route, STEADY};
 use crate::stats::{AudioTotals, Counters, Device, Reporter};
 use crate::usbnet::{self, Shared, UsbNet};
@@ -52,6 +53,8 @@ pub enum Event {
     /// A Mac on the Wi-Fi has not paired this headset.
     Unpaired,
     Disconnected,
+    /// The answer to picture request `.0`, decoded off the network thread; `None` for none.
+    Picture(u32, Option<Arc<Picture>>),
 }
 
 /// A link's byte stream: a TCP socket over USB, a QUIC stream over Wi-Fi.
@@ -135,6 +138,8 @@ fn write(slot: &Slot, message: &Message) {
 pub struct Net {
     writer: Arc<Slot>,
     requests: Arc<Requests>,
+    /// Messages handed over by [`Net::post`], for a thread of their own to write.
+    posts: Sender<Message>,
     pub events: Receiver<Event>,
     _usbnet: UsbNet,
 }
@@ -180,6 +185,12 @@ impl Net {
         let usbnet = UsbNet::start(choice, foreground, kick);
         let links = usbnet.shared();
         let (tx, events) = mpsc::channel();
+        let pictures = {
+            let tx = tx.clone();
+            pictures::start(move |(request, picture)| {
+                tx.send(Event::Picture(request, picture)).is_ok()
+            })
+        };
         let shared = writer.clone();
         let requests = Arc::new(Requests::default());
         let asked = requests.clone();
@@ -189,6 +200,18 @@ impl Net {
                 .name("openloop-stats".into())
                 .spawn(move || report_stats(&writer, &stats, &*audio_totals))
                 .expect("spawning the stats thread");
+        }
+        let (posts, posted) = mpsc::channel::<Message>();
+        {
+            let writer = writer.clone();
+            thread::Builder::new()
+                .name("openloop-post".into())
+                .spawn(move || {
+                    for message in posted {
+                        write(&writer, &message);
+                    }
+                })
+                .expect("spawning the post thread");
         }
         thread::Builder::new()
             .name("openloop-net".into())
@@ -234,6 +257,7 @@ impl Net {
                             audio: &mut audio,
                             shelf: &mut shelf,
                             requests: &asked,
+                            pictures: &pictures,
                             stats: &stats,
                             wifi: wifi.as_mut(),
                             connected: false,
@@ -266,6 +290,7 @@ impl Net {
         Self {
             writer,
             requests,
+            posts,
             events,
             _usbnet: usbnet,
         }
@@ -275,6 +300,12 @@ impl Net {
     /// the Mac (at most a ping period away); never blocks.
     pub fn request(&self, request: Request) {
         self.requests.ask(request);
+    }
+
+    /// Has `message` sent by a thread of its own, in the order posted; never blocks, and drops
+    /// it while no link is up. For the wearer's media, which the render thread asks for.
+    pub fn post(&self, message: Message) {
+        let _ = self.posts.send(message);
     }
 
     /// Blocks for at most [`SEND_STALL`] of its own, after waiting out any write the net or the
@@ -548,6 +579,8 @@ struct Link<'a> {
     audio: &'a mut AudioFeed,
     shelf: &'a mut Shelf,
     requests: &'a Requests,
+    /// Decodes the Mac's pictures and hands them on as [`Event::Picture`]s.
+    pictures: &'a Sender<MediaPicture>,
     stats: &'a Counters,
     wifi: Option<&'a mut Wifi>,
     /// Set once the Mac has answered, which a Mac refusing a Wi-Fi link never does.
@@ -561,6 +594,7 @@ fn serve(conn: Conn, route: Route, profile: &DeviceProfile, link: &mut Link<'_>)
         audio,
         shelf,
         requests,
+        pictures,
         stats,
         wifi,
         connected,
@@ -667,6 +701,9 @@ fn serve(conn: Conn, route: Route, profile: &DeviceProfile, link: &mut Link<'_>)
                 }
                 Message::AudioStart(format) => audio.start(format.stream, arrived),
                 Message::AudioStop { stream } => audio.stop(stream, arrived),
+                Message::MediaPicture(picture) => {
+                    let _ = pictures.send(picture);
+                }
                 Message::WifiHost(host) => {
                     if let Some(wifi) = wifi.as_mut() {
                         wifi.learned(host);

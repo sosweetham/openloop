@@ -18,7 +18,9 @@ openloopd for Linux (2026-12-04) links only crates its macOS build already does,
 them "Linux" and gains no row. The Wi-Fi link (2026-12-04) adds iroh and the crates it brings to
 openloopd and the Quest app. Their rows were made with `cargo tree -e normal,no-proc-macro` for each
 binary's target, with the copyright line read from each crate's licence file, or its authors where
-that has none.
+that has none. The Quest app's media pages (2026-12-04) add `zune-jpeg` and `zune-core`, which
+decode the pictures it shows; `jpeg-encoder`, which makes the pictures its tests decode, is a
+development dependency and ships in nothing.
 
 ## 1. In this repository
 
@@ -330,6 +332,8 @@ For each MIT-licensed crate, the copyright line below is "the above copyright no
 | zerotrie | 0.2.5 | macOS+Linux+Quest | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
 | zerovec | 0.11.9 | macOS+Linux+Quest | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
 | zmij | 1.0.23 | macOS+Linux | MIT | MIT | the authors: David Tolnay ¹ |
+| zune-core | 0.5.4 | Quest | MIT OR Apache-2.0 OR Zlib | MIT | Copyright (c) zune-image developers |
+| zune-jpeg | 0.5.15 | Quest | MIT OR Apache-2.0 OR Zlib | MIT | Copyright (c) zune-image developers |
 
 ¹ The crate's licence file has no copyright line, so the authors come from its `Cargo.toml`.
 

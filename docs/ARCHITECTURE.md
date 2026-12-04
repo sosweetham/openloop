@@ -518,9 +518,29 @@ playback has its own.
   holds `ffmpeg` where it is. A song is followed by the rest of its folder's. `ControlMedia`
   pauses, resumes, seeks, skips and stops, and `MediaEnded` ends the session, with a note when it
   did not just end. A link going down stops whatever plays.
-
-The fake headset drives the service in `apps/openloopd/tests/media.rs` and, over Wi-Fi,
-`tests/wifi.rs`. The Quest client has no pages for it yet.
+- **The headset's side** (`apps/quest/src/media.rs` and the menu's Files and Playing pages;
+  `cinema.rs`, `movie.rs` and `visualizer.rs` on Android). The menu's Files page lists a folder
+  ten entries at a time, opening in the home folder, and asks for the thumbnails of the page on
+  show and the next, at most 12 at a time; JPEGs are decoded on a thread of their own, never the
+  network's or the render thread's, and what the menu asks for is written by another, so the
+  render thread never waits on the link. Photos and movies go on a screen of their own, a quad
+  layer 2.6 m ahead and at most 2.8 × 1.6 m, which the menu opens below; a photo stays up while
+  the next one comes. A movie's pieces are put back together into access units, which MediaCodec
+  decodes into an `AImageReader`; each picture is held until the media clock comes to it and only
+  then released to the reader, so the reader's newest image is the one to show. A picture is
+  released half a display frame before the render thread's measured lead, so it is seen within
+  half a frame of its time; of several due at once only the newest is shown. Pictures that come
+  before their segment's first clock are the run-up from the keyframe, and are let go as they
+  come so that the decoder never runs out of buffers. A new segment flushes the decoder, and the
+  parameter sets go in front of the next keyframe. Subtitles are a second quad along the bottom
+  of the picture. While a song plays, the Playing page shows its album art, and unless the stream
+  or passthrough is up the eyes show a visualizer (Aurora, Bars or Nebula): a fragment shader
+  draws the world around the wearer in each eye from its located view, in the album art's colours,
+  moving with a 32-band spectrum of what the headset plays, tapped in the audio callback without
+  locks or allocation. It is drawn into 60% of each eye's swapchain, which the compositor scales
+  up. The fake headset drives the service in `apps/openloopd/tests/media.rs` and, over Wi-Fi,
+  `tests/wifi.rs`; the client's state, pacing, layout and pages are tested on the host, and none
+  of it has yet run on a headset.
 
 ## Transports
 
@@ -870,7 +890,8 @@ R2 is at stage S2: `openloopd` owns the headset and plays the app's sound in it.
 - `openloopd` serves the wearer's [Media](#media) and serves headsets over [Wi-Fi](#wi-fi). Both have
   run against test instances and the fake headset only; the installed `openloopd` has also been
   found over mDNS by a probe on the local network, and refused it as unpaired. The Quest client
-  links over Wi-Fi and pairs, but has no media pages yet.
+  links over Wi-Fi, pairs, browses the media and plays it, tested on the host; none of it has yet
+  run on a headset.
 - `xrWaitFrame` still paces a local grid (S4) and no thread is real-time (S5). A `openloopd` that
   exits takes its sessions with it: the runtime queues `XR_SESSION_STATE_LOSS_PENDING` and the
   session's frame calls return `XR_SESSION_LOSS_PENDING` until the app destroys it. An app that

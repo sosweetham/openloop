@@ -28,7 +28,7 @@ updated: 2026-12-04T01:24:29.000Z
 
 ## What it decides
 
-Over Wi-Fi the headset and `openloopd` are two iroh nodes speaking QUIC on the local network, with no relay or discovery server (`presets::Minimal`). A link is one bidirectional QUIC stream carrying the same framed protocol as USB, which `openloopd` serves through the same `StreamLink` behind a `Transport` whose route is Wi-Fi ([docs/ARCHITECTURE.md § Wi-Fi](code:docs/ARCHITECTURE.md#L638-L683)).
+Over Wi-Fi the headset and `openloopd` are two iroh nodes speaking QUIC on the local network, with no relay or discovery server (`presets::Minimal`). A link is one bidirectional QUIC stream carrying the same framed protocol as USB, which `openloopd` serves through the same `StreamLink` behind a `Transport` whose route is Wi-Fi ([docs/ARCHITECTURE.md § Wi-Fi](code:docs/ARCHITECTURE.md#L658-L703)).
 
 Only paired keys link up: `openloopd` closes any other connection with code 403 straight after the handshake ([welcome](code:packages/rust/wifi/src/lib.rs#welcome)). A headset is paired by sending `PairWifi` over adb or USB networking, or by `openloopd wifi pair` at the computer ([Pairing](code:apps/openloopd/src/wifi.rs#Pairing)). `openloopd` listens on UDP 47801 and advertises over mDNS, the instance on port 47800 only; the headset dials Wi-Fi last, after USB networking and adb, and moves a Wi-Fi link onto USB networking as it does an adb one, which extends [the route order](sloppy:did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8634NRE9S5H1242T5NGZG1Q).
 
@@ -38,7 +38,7 @@ Only paired keys link up: `openloopd` closes any other connection with code 403 
 
 Asked for in these words: "make it so that the headset and the laptop connect over the iroh protocol and then openloop just serves the browser and streams the file over tcp or as iroh allows", for the media service and its file browser over Wi-Fi without the laptop rendering anything. A stream "over tcp or as iroh allows" is why a link is one reliable stream carrying the USB protocol unchanged.
 
-Pairing is there because the headset protocol has no authentication of its own, which this project already counts as an exposure ([the headset protocol is unauthenticated](sloppy:did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632RJ67125K0RVKR07GQGS)) and warns against carrying over a shared network such as Wi-Fi ([README § Settings, `ncm_interface`](code:README.md#L393)); over Wi-Fi the media service would otherwise hand the wearer's files to anyone on the network. That note's "Pairing (R7) is not started" no longer holds for Wi-Fi; USB links stay unauthenticated.
+Pairing is there because the headset protocol has no authentication of its own, which this project already counts as an exposure ([the headset protocol is unauthenticated](sloppy:did:syr:z6MkvZTKZvVdM3NkCn5LzHNCCVeg5FszRUeDqedeMad9WfQD/01M8632RJ67125K0RVKR07GQGS)) and warns against carrying over a shared network such as Wi-Fi ([README § Settings, `ncm_interface`](code:README.md#L394)); over Wi-Fi the media service would otherwise hand the wearer's files to anyone on the network. That note's "Pairing (R7) is not started" no longer holds for Wi-Fi; USB links stay unauthenticated.
 
 <!-- block 01M8ZAE7CM5BJP661PBYMJHR9D -->
 

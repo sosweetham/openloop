@@ -129,11 +129,18 @@ fn picture(image: &Image) -> [f32; 4] {
     ]
 }
 
-impl Drop for VideoTexture {
-    fn drop(&mut self) {
+impl VideoTexture {
+    /// Lets go of the image being sampled, so that its reader can go.
+    pub fn release(&mut self) {
         if let Some((_, image)) = self.current.take() {
             // SAFETY: created by this object on this display.
             unsafe { (self.destroy_image)(self.display, image) };
         }
+    }
+}
+
+impl Drop for VideoTexture {
+    fn drop(&mut self) {
+        self.release();
     }
 }

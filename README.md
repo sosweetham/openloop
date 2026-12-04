@@ -124,10 +124,11 @@ Pre-release. Build from source. Planned work is tracked in the repository's
   USB. Everything that runs over USB runs over it, as one reliable stream, which suits the media
   service and the library; it is not tuned for streaming apps (R5). openloopd's side is tested
   against a fake headset; the Quest app builds with it but has not yet run it.
-- **Your media, served to the headset** (see [Media](#media)): openloopd lists your home folder
-  and drives, makes pictures of photos, movies and songs, and plays movies and songs to the
-  headset, only ever reading them. It is tested against a fake headset; the Quest app has no
-  pages for it yet.
+- **Your media in the headset** (see [Media](#media)): openloopd lists your home folder and
+  drives, makes pictures of photos, movies and songs, and plays movies and songs to the headset,
+  only ever reading them; the Quest app browses them, shows photos and movies on a screen, and
+  plays music with its album art and a visualizer. openloopd's side is tested against a fake
+  headset and the app's on the host; the app's has not yet run on a headset.
 
 ### Not yet
 
@@ -573,14 +574,32 @@ can start and stop the registered apps. See
 
 ## Media
 
-openloopd serves your files on the computer to the headset: your home folder, its Pictures,
-Videos, Movies, Music and Downloads, and drives as they are mounted. It lists the folders, sends
+The OpenLoop app in the headset browses your files on the computer: your home folder, where it
+opens, its Pictures, Videos, Movies, Music and Downloads, and drives as they are mounted. It
+shows photos and plays movies, with their subtitles, on a large screen in front of you, and plays
+music with its album art and a visualizer all around you. openloopd lists the folders, sends
 pictures (a photo, a movie's poster or a frame of it, a song's album art) and plays movies and
-songs, converting what the headset cannot decode with `ffmpeg`. Install `ffmpeg` (with
-`ffprobe`) for it. It only ever reads your media: files are opened read-only, on Linux without
-touching their access times, nothing is written beside them, and hidden files and anything
-outside those places stay out of reach. The pictures it makes are kept in its own cache. The
-Quest app has no pages for it yet. See [Media](docs/ARCHITECTURE.md#media).
+songs, converting what the headset cannot decode with `ffmpeg`. Install `ffmpeg` (with `ffprobe`)
+for it. It only ever reads your media: files are opened read-only, on Linux without touching
+their access times, nothing is written beside them, and hidden files and anything outside those
+places stay out of reach. The pictures it makes are kept in its own cache.
+
+In the menu, **Files** shows a folder ten entries at a time: point and pull the trigger on a
+folder to open it, a photo to show it, a movie or a song to play it; **Up** goes to the folder
+above, and the thumbstick turns the pages. A song plays on through the rest of its folder.
+**Playing**, there while something plays, shows its art, where it is (pull on the bar to go
+there) and its buttons, among them the visualizer: Aurora, Bars, Nebula or Off. Opening a photo
+or a movie closes the menu; with the menu closed and no app streaming:
+
+| | A photo is up | A movie plays | A song plays |
+| --- | --- | --- | --- |
+| A or X | | Pause, resume | Pause, resume |
+| B or Y | Close it | Open the menu | Open the menu |
+| Thumbstick left, right | Previous, next photo | Back, forward 10 s | Previous, next song |
+| Thumbstick up, down | | | Next, previous visualizer |
+
+Recentering, from the system or the menu, brings the screen back in front of you. See
+[Media](docs/ARCHITECTURE.md#media).
 
 ## Wi-Fi
 

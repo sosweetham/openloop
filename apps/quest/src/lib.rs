@@ -1,12 +1,14 @@
 //! OpenLoop's headset client for Meta Quest. See `docs/ARCHITECTURE.md` § Quest client. Only
-//! `route`, `library`, `macs`, `menu`, `pointer`, `stats` and `ui` build off Android, so their
-//! tests run on the host.
+//! `route`, `library`, `macs`, `media`, `menu`, `pictures`, `pointer`, `scope`, `screen`, `stats`
+//! and `ui` build off Android, so their tests run on the host.
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
 #[cfg(target_os = "android")]
 mod aaudio;
 #[cfg(target_os = "android")]
 mod audio;
+#[cfg(target_os = "android")]
+mod cinema;
 #[cfg(target_os = "android")]
 mod decoder;
 #[cfg(target_os = "android")]
@@ -17,7 +19,10 @@ mod egl;
 mod headset;
 mod library;
 mod macs;
+mod media;
 mod menu;
+#[cfg(target_os = "android")]
+mod movie;
 #[cfg(target_os = "android")]
 mod multicast;
 #[cfg(target_os = "android")]
@@ -26,16 +31,21 @@ mod net;
 mod panel;
 #[cfg(target_os = "android")]
 mod passthrough;
+mod pictures;
 mod pointer;
 #[cfg(target_os = "android")]
 mod render;
 mod route;
+mod scope;
+mod screen;
 mod stats;
 mod ui;
 #[cfg(target_os = "android")]
 mod usbnet;
 #[cfg(target_os = "android")]
 mod video;
+#[cfg(target_os = "android")]
+mod visualizer;
 
 #[cfg(target_os = "android")]
 use std::error::Error;
