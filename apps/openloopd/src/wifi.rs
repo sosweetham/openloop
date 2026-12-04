@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use openloop_control::{WifiHeadset, WifiStatus};
 use openloop_protocol::{Message, WifiHost};
 use openloop_stream::link::{SILENCE_TIMEOUT, StreamLink, WRITE_TIMEOUT};
-use openloop_stream::{Headset, Link, Route, Transport};
+use openloop_stream::{Headset, Link, Reply, Route, Transport};
 use openloop_wifi::{Allow, Closer, Duplex, Key, Node, Options};
 
 use crate::log;
@@ -35,7 +35,9 @@ pub struct Wifi {
     /// What headsets show this computer as.
     name: String,
     headset: Weak<Headset>,
-    /// The links up now, to cut a headset off as it is unpaired.
+    /// The links up now, to cut a headset off as it is unpaired. Forgetting a key and taking a
+    /// link in both hold this lock, so a link the node let in just before its key was forgotten
+    /// is refused rather than kept.
     links: Mutex<Vec<(Key, Closer)>>,
 }
 
@@ -93,8 +95,8 @@ impl Wifi {
     }
 
     /// A headset's `PairWifi` over `route`: over USB its key is paired; over any route it is
-    /// told how to reach this computer.
-    pub fn asked(self: &Arc<Self>, key: [u8; 32], route: Route) {
+    /// told, on the link it asked over, how to reach this computer.
+    pub fn asked(self: &Arc<Self>, key: [u8; 32], route: Route, reply: Reply) {
         let wifi = self.clone();
         // Pairing saves a file, which the link thread the request came on must not wait for.
         let spawned = thread::Builder::new()
@@ -112,7 +114,7 @@ impl Wifi {
                         .unwrap_or_default();
                     wifi.pairing.pair(Key(key), &name, &format!("over {route}"));
                 }
-                headset.send(&Message::WifiHost(wifi.host()));
+                reply.send(&Message::WifiHost(wifi.host()));
             });
         if let Err(e) = spawned {
             log!("Wi-Fi: cannot pair a headset: {e}");
@@ -172,17 +174,25 @@ impl Wifi {
 
     /// `Request::WifiForget`; a link the headset has up is cut.
     pub fn forget(&self, key: &str) -> Result<String, String> {
+        let links = lock(&self.links);
         let (gone, message) = self.pairing.forget(key)?;
-        for (_, closer) in lock(&self.links).iter().filter(|(k, _)| *k == gone) {
+        for (_, closer) in links.iter().filter(|(k, _)| *k == gone) {
             closer.refuse();
         }
         Ok(message)
     }
 
-    fn linked(&self, key: Key, closer: Closer) {
+    /// Takes the link `key` came in on, unless its key was forgotten since the node let it in:
+    /// that one is refused, and `false`.
+    fn linked(&self, key: Key, closer: Closer) -> bool {
         let mut links = lock(&self.links);
         links.retain(|(_, c)| !c.closed());
+        if !self.pairing.is_paired(key) {
+            closer.refuse();
+            return false;
+        }
         links.push((key, closer));
+        true
     }
 }
 
@@ -191,21 +201,29 @@ struct Accept(Arc<Wifi>);
 
 impl Transport for Accept {
     fn accept(&mut self) -> io::Result<Box<dyn Link>> {
-        let Duplex {
-            key,
-            mut reader,
-            mut writer,
-            closer,
-        } = self.0.node.accept()?;
-        reader.set_timeout(Some(SILENCE_TIMEOUT));
-        writer.set_timeout(Some(WRITE_TIMEOUT));
-        log!("Wi-Fi: headset {} linked up", key.short());
-        self.0.linked(key, closer.clone());
-        Ok(Box::new(StreamLink::over(
-            Box::new(reader),
-            Box::new(writer),
-            Box::new(move || closer.close()),
-        )))
+        loop {
+            let Duplex {
+                key,
+                mut reader,
+                mut writer,
+                closer,
+            } = self.0.node.accept()?;
+            if !self.0.linked(key, closer.clone()) {
+                log!(
+                    "Wi-Fi: headset {} was unpaired as it linked up; cut off",
+                    key.short()
+                );
+                continue;
+            }
+            reader.set_timeout(Some(SILENCE_TIMEOUT));
+            writer.set_timeout(Some(WRITE_TIMEOUT));
+            log!("Wi-Fi: headset {} linked up", key.short());
+            return Ok(Box::new(StreamLink::over(
+                Box::new(reader),
+                Box::new(writer),
+                Box::new(move || closer.close()),
+            )));
+        }
     }
 
     fn route(&self) -> Route {
@@ -269,6 +287,10 @@ impl Pairing {
 
     fn count(&self) -> usize {
         lock(&self.state).paired.len()
+    }
+
+    fn is_paired(&self, key: Key) -> bool {
+        lock(&self.state).paired.iter().any(|p| p.key == key)
     }
 
     /// Whether `key` may link up; a key that may not is remembered for `openloopd wifi pair`.
@@ -393,13 +415,26 @@ impl Pairing {
         ))
     }
 
+    /// Unpairs the one key `text` starts and saves the list. The list is saved first: when it
+    /// cannot be, the key stays paired and nothing changes.
     fn forget(&self, text: &str) -> Result<(Key, String), String> {
         let mut state = lock(&self.state);
         let paired: Vec<Key> = state.paired.iter().map(|p| p.key).collect();
         let key = one_of(&paired, text, "paired")?;
-        state.paired.retain(|p| p.key != key);
-        save(&self.path, &state.paired)
-            .map_err(|e| format!("cannot save {} ({e})", self.path.display()))?;
+        let kept: Vec<Paired> = state
+            .paired
+            .iter()
+            .filter(|p| p.key != key)
+            .cloned()
+            .collect();
+        save(&self.path, &kept).map_err(|e| {
+            format!(
+                "cannot save {} ({e}); headset {} is still paired",
+                self.path.display(),
+                key.short()
+            )
+        })?;
+        state.paired = kept;
         log!("Wi-Fi: unpaired headset {}", key.short());
         Ok((
             key,
@@ -631,6 +666,18 @@ mod tests {
         assert_eq!(gone, key(0x11));
         assert!(!pairing.allows(key(0x11)));
         assert!(pairing.allows(key(0x12)));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_forget_that_cannot_be_saved_leaves_the_key_paired() {
+        let (pairing, dir) = pairing("unsaved");
+        pairing.pair(key(0x21), "", "over adb");
+        // A directory where the list's temporary file goes makes the save fail.
+        fs::create_dir_all(dir.join("wifi.json.partial")).unwrap();
+        let error = pairing.forget("2121").unwrap_err();
+        assert!(error.contains("still paired"), "{error}");
+        assert!(pairing.is_paired(key(0x21)));
         fs::remove_dir_all(dir).unwrap();
     }
 

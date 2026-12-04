@@ -15,7 +15,7 @@ use openloop_ipc::control::{Hello, Peer, Service, SessionGrant, Status, Welcome}
 use openloop_ipc::now_ns;
 use openloop_ipc::records::HeadsetInfo;
 use openloop_protocol::Message;
-use openloop_stream::{Change, HeadsetState, Observer, Route, shared};
+use openloop_stream::{Change, HeadsetState, Observer, Reply, Route, shared};
 
 use crate::audio::Audio;
 use crate::library;
@@ -235,9 +235,9 @@ impl Observer for Hub {
         self.tell_media(media::Event::Request(request));
     }
 
-    fn pair_wifi(&self, key: [u8; 32], route: Route) {
+    fn pair_wifi(&self, key: [u8; 32], route: Route, reply: Reply) {
         if let Some(wifi) = self.wifi.get() {
-            wifi.asked(key, route);
+            wifi.asked(key, route, reply);
         }
     }
 

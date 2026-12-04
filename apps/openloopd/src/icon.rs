@@ -3,7 +3,8 @@
 //!
 //! PNG is decoded here; anything else (JPEG, ICNS, ...) is first made a PNG by another program:
 //! macOS's own `sips`, which reads every format ImageIO does, without linking ImageIO into
-//! `openloopd`; on Linux `ffmpeg`, which reads JPEG, WebP, GIF, BMP, TIFF and SVG.
+//! `openloopd`; on Linux `ffmpeg`, which reads JPEG, WebP, GIF, BMP, TIFF and SVG, and which
+//! Linux hosts install for the media library too. Without it only PNG icons are shown.
 
 use std::fs;
 use std::io::Cursor;
@@ -68,7 +69,14 @@ pub fn load(path: &Path) -> Result<Icon, String> {
 /// The image at `path` as a PNG no larger than the icon.
 #[cfg(not(target_os = "macos"))]
 fn convert(path: &Path) -> Result<Vec<u8>, String> {
-    let output = Command::new("ffmpeg")
+    let ffmpeg = ffmpeg().ok_or_else(|| {
+        format!(
+            "{} is not a PNG, and ffmpeg, which makes other images PNGs on Linux, is not \
+             installed",
+            path.display()
+        )
+    })?;
+    let output = Command::new(ffmpeg)
         .args(["-nostdin", "-v", "error", "-i"])
         .arg(path)
         .args(["-frames:v", "1", "-vf"])
@@ -86,6 +94,26 @@ fn convert(path: &Path) -> Result<Vec<u8>, String> {
         Ok(_) => Err(format!("ffmpeg cannot read {} as an image", path.display())),
         Err(e) => Err(format!("cannot run ffmpeg: {e}")),
     }
+}
+
+/// `ffmpeg` on `PATH`, else where distributions and Homebrew install it, since a systemd
+/// user service's `PATH` is short.
+#[cfg(not(target_os = "macos"))]
+fn ffmpeg() -> Option<PathBuf> {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .chain(
+            [
+                "/usr/local/bin",
+                "/usr/bin",
+                "/home/linuxbrew/.linuxbrew/bin",
+            ]
+            .map(PathBuf::from),
+        )
+        .map(|dir| dir.join("ffmpeg"))
+        .find(|path| path.is_file())
 }
 
 /// The image at `path` as a PNG no larger than the icon.

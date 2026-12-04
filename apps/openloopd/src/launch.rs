@@ -110,8 +110,9 @@ impl Launcher {
     }
 
     /// OpenLoop's runtime manifest: `RUNTIME_JSON_VAR`; else the one `scripts/run.sh` writes
-    /// into the checkout's `build/`; else one written beside the app library for the runtime
-    /// built in the checkout's target folder.
+    /// into the checkout's `build/`; else, on macOS, one written beside the app library for the
+    /// runtime built in the checkout's target folder. The runtime is macOS-only: elsewhere its
+    /// library is an empty crate the loader cannot negotiate with, so it is never picked.
     pub fn runtime_manifest(&self) -> Result<PathBuf, String> {
         if let Some(path) = &self.runtime {
             return if path.is_file() {
@@ -128,6 +129,12 @@ impl Launcher {
         if written.is_file() {
             return Ok(written);
         }
+        if !cfg!(target_os = "macos") {
+            return Err(format!(
+                "no OpenLoop runtime to start it with: the runtime runs on macOS only, so set \
+                 {RUNTIME_JSON_VAR} in openloopd's environment to one"
+            ));
+        }
         let target = option_env!("CARGO_TARGET_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| checkout.join("target"));
@@ -136,14 +143,9 @@ impl Launcher {
         } else {
             ["release", "debug"]
         };
-        let file = format!(
-            "{}openloop_runtime{}",
-            std::env::consts::DLL_PREFIX,
-            std::env::consts::DLL_SUFFIX
-        );
         let library = profiles
             .iter()
-            .map(|p| target.join(p).join(&file))
+            .map(|p| target.join(p).join("libopenloop_runtime.dylib"))
             .find(|p| p.is_file())
             .ok_or_else(|| {
                 format!(

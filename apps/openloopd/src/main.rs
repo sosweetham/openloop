@@ -339,7 +339,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
             );
             Settings::default()
         });
-        let options = match parse(args.iter().cloned(), &env, &saved) {
+        let mut options = match parse(args.iter().cloned(), &env, &saved) {
             Ok(options) => options,
             Err(e) => {
                 if !e.is_empty() {
@@ -441,6 +441,8 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                 }
                 Err(e) => {
                     log!("no Wi-Fi: {e}");
+                    // What runs is off; the saved setting stays on, so a restart tries again.
+                    options.wifi = false;
                     None
                 }
             }

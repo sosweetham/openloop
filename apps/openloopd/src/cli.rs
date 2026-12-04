@@ -155,10 +155,11 @@ fn wifi_table(status: &WifiStatus, now_ms: u64) -> String {
     } else {
         out += "Paired:\n";
         for headset in &status.paired {
+            // The headset chose its name: line breaks and escapes in it are shown, not obeyed.
             let name = if headset.name.is_empty() {
-                "-"
+                "-".to_owned()
             } else {
-                &headset.name
+                headset.name.escape_debug().to_string()
             };
             out += &format!(
                 "  {}  {name}  paired {}\n",
@@ -342,6 +343,31 @@ mod tests {
             parsed(&bundle),
             Ok(Request::RegisterApp { app }) if app.launch == Launch::Bundle { path: "/A.app".into(), args: vec!["-x".into()] }
         ));
+    }
+
+    #[test]
+    fn a_headset_name_cannot_write_its_own_lines() {
+        let status = WifiStatus {
+            on: true,
+            paired: vec![openloop_control::WifiHeadset {
+                key: "ab".repeat(32),
+                name: "Quest\nPaired:\n  ffffffff  \x1b[2Jme".into(),
+                at_ms: 0,
+            }],
+            ..WifiStatus::default()
+        };
+        let table = wifi_table(&status, 0);
+        assert_eq!(
+            table.lines().filter(|l| l.starts_with("Paired")).count(),
+            1,
+            "{table}"
+        );
+        assert!(
+            !table.lines().any(|l| l.starts_with("  ffffffff")),
+            "{table}"
+        );
+        assert!(!table.contains('\x1b'), "{table}");
+        assert!(table.contains(r"Quest\nPaired:\n"), "{table}");
     }
 
     #[test]

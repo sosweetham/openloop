@@ -260,6 +260,10 @@ fn a_headset_paired_over_usb_plays_the_wearers_media_over_wifi() {
         let key = words.nth(1)?.parse().ok()?;
         Some((port, key))
     });
+    // Wi-Fi starts before the control API, which `openloopd wifi` needs.
+    from_log(&dir, "no control API", |line| {
+        line.contains("control API on ").then_some(())
+    });
     let at = std::net::SocketAddr::from(([127, 0, 0, 1], wifi_port));
     let node = Arc::new(headset_node());
 

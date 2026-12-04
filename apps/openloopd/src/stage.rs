@@ -159,7 +159,13 @@ impl Stage {
         host_time_ns: i64,
         samples: &[i16],
     ) -> Played {
-        if self.foreground() != Some(session) || self.hub.media_has_sound() {
+        if self.foreground() != Some(session) {
+            return Played::Background;
+        }
+        if self.hub.media_has_sound() {
+            // Media takes the sound over even before its own, or with none: the app's stream
+            // ends now rather than playing out under it, and is announced again afterwards.
+            self.headset.end_audio(format.stream);
             return Played::Background;
         }
         let (ready, announced, present_at) = {

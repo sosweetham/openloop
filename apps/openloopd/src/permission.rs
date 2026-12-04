@@ -419,13 +419,14 @@ pub fn run(mode: Mode, mut args: impl Iterator<Item = String>, usage: &str) -> E
     }
 }
 
-/// What the control API answers on Linux, where no run applies.
+/// What the control API answers on Linux, where no run applies, whether or not `openloopd` is
+/// a service.
 #[cfg(not(target_os = "macos"))]
-pub fn submit(_jobs: &Jobs, mode: Mode) -> Result<String, String> {
-    Err(format!(
+pub fn unsupported(mode: Mode) -> String {
+    format!(
         "audio-{} is macOS's: Linux asks no permission to capture audio",
         mode.word()
-    ))
+    )
 }
 
 #[cfg(not(target_os = "macos"))]

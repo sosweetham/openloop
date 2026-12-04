@@ -84,6 +84,7 @@ pub struct Control {
     observe: Box<dyn Observe>,
     log_file: Option<PathBuf>,
     /// `None` when this process is not a launchd job, so a run could not be openloopd's own.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     jobs: Option<Jobs>,
     restart: Box<dyn Fn() + Send + Sync>,
     library: Arc<Library>,
@@ -343,6 +344,12 @@ impl Control {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn audio_job(&self, mode: Mode) -> Response {
+        error(permission::unsupported(mode))
+    }
+
+    #[cfg(target_os = "macos")]
     fn audio_job(&self, mode: Mode) -> Response {
         let command = match mode {
             Mode::Permission => "scripts/openloopd.sh audio-permission",
@@ -1273,7 +1280,11 @@ mod tests {
             let Response::Error { message } = call_at(&socket, &request).unwrap() else {
                 panic!("a process that is not a launchd job never starts an audio run");
             };
-            assert!(message.contains("scripts/openloopd.sh audio-"), "{message}");
+            if cfg!(target_os = "macos") {
+                assert!(message.contains("scripts/openloopd.sh audio-"), "{message}");
+            } else {
+                assert!(message.contains("Linux asks no permission"), "{message}");
+            }
         }
 
         let mut stream = UnixStream::connect(&socket).unwrap();
