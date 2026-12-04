@@ -276,7 +276,39 @@ impl Media {
             path: path.clone(),
         });
         self.browsing = Some((request, path));
+        self.forget_queued();
         self.changed();
+    }
+
+    /// The Mac drops the pictures still queued when it lists a folder, unanswered: none is waited
+    /// for any more. Thumbnails are asked for again as their pages need them; the photo on show and
+    /// the song's art at once, waiting no longer than the request they replace.
+    fn forget_queued(&mut self) {
+        let mut photo = None;
+        let mut art = None;
+        for (_, (purpose, at)) in self.asked.drain() {
+            match purpose {
+                Purpose::Thumb(path) => {
+                    if matches!(self.thumbs.get(&path), Some(Thumb::Asked)) {
+                        self.thumbs.remove(&path);
+                        self.thumb_order.retain(|p| *p != path);
+                    }
+                }
+                Purpose::Photo(_) => photo = Some(at),
+                Purpose::Art(session) => art = Some((session, at)),
+            }
+        }
+        if let (Some(at), Some(viewer)) = (photo, &self.viewer) {
+            let path = viewer.path.clone();
+            self.ask_picture(Purpose::Photo(path.clone()), &path, PHOTO_SIZE, at);
+        }
+        let playing = art.and_then(|(session, at)| {
+            let playback = self.playback.as_ref().filter(|p| p.session == session)?;
+            Some((session, playback.path.clone(), at))
+        });
+        if let Some((session, path, at)) = playing {
+            self.ask_picture(Purpose::Art(session), &path, ART_SIZE, at);
+        }
     }
 
     /// The Mac listed a folder.
@@ -1023,7 +1055,7 @@ mod tests {
         let now = Instant::now();
         media.act(Intent::Open(0), T0, now);
         media.act(Intent::Up, T0, now);
-        let (request, _) = browsed(&sent(&mut media).pop().unwrap());
+        let (request, _) = browsed(&sent(&mut media)[1]);
         let other = vec![
             entry("x.jpg", MediaKind::Image),
             entry("y.jpg", MediaKind::Image),
@@ -1031,6 +1063,36 @@ mod tests {
         media.listed(listing(request, "/home", "", other));
         media.act(Intent::Photo(1), T0, now);
         assert_eq!(media.viewer().unwrap().path, "/home/me/a.jpg");
+    }
+
+    #[test]
+    fn a_photo_the_mac_drops_on_listing_a_folder_is_asked_for_again() {
+        let mut media = at_home(vec![
+            entry("a.jpg", MediaKind::Image),
+            entry("b.jpg", MediaKind::Image),
+        ]);
+        let now = Instant::now();
+        media.act(Intent::Open(0), T0, now);
+        let first = fetched(&sent(&mut media));
+        assert_eq!(first.len(), 1);
+        // The Mac clears its queue on this listing and never answers the photo.
+        media.act(Intent::Up, T0, now);
+        let messages = sent(&mut media);
+        let again = fetched(&messages);
+        assert_eq!(again.len(), 1, "the photo on show is asked for again");
+        assert_eq!(again[0].1, "/home/me/a.jpg");
+        assert_ne!(again[0].0, first[0].0);
+        let (request, _) = browsed(&messages[0]);
+        let other = vec![entry("x.jpg", MediaKind::Image)];
+        media.listed(listing(request, "/home", "", other));
+        media.act(Intent::ClosePhoto, T0, now);
+        media.act(Intent::Open(0), T0, now);
+        // The dead request no longer holds back the next photo.
+        media.pictured(again[0].0, Some(picture(4)), String::new(), now);
+        let next = fetched(&sent(&mut media));
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].1, "/home/me/x.jpg");
+        assert_eq!(next[0].2, PHOTO_SIZE);
     }
 
     #[test]
