@@ -231,8 +231,8 @@ impl Hub {
 }
 
 impl Observer for Hub {
-    fn media(&self, request: Message) {
-        self.tell_media(media::Event::Request(request));
+    fn media(&self, request: Message, link: u64) {
+        self.tell_media(media::Event::Request { request, link });
     }
 
     fn pair_wifi(&self, key: [u8; 32], route: Route, reply: Reply) {
@@ -245,7 +245,7 @@ impl Observer for Hub {
         match change {
             Change::Linked => {
                 self.tell_library(library::Event::Link);
-                self.tell_media(media::Event::Link);
+                self.tell_media(media::Event::Link { link: state.link() });
                 self.linked_ms
                     .store(crate::log::unix_ms(), Ordering::Release);
                 let adb = state.route == Some(Route::Adb);
@@ -258,7 +258,7 @@ impl Observer for Hub {
             }
             Change::Unlinked => {
                 self.tell_library(library::Event::Link);
-                self.tell_media(media::Event::Link);
+                self.tell_media(media::Event::Link { link: state.link() });
                 self.adb_since.store(0, Ordering::Release);
                 log!("headset disconnected");
             }

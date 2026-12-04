@@ -100,6 +100,9 @@ pub struct HeadsetState {
     pub route: Option<Route>,
     /// A link is up and its client said hello.
     greeted: bool,
+    /// Numbers the links: it moves on each time one comes or goes and survives `retire`, so a
+    /// request tagged with it can be told apart from one the previous link sent.
+    link: u64,
     /// OpenLoop's menu holds input focus on the headset. Cleared with the link, so a lost headset
     /// never leaves an app unfocused.
     focus_lost: bool,
@@ -122,6 +125,11 @@ impl HeadsetState {
         self.greeted
     }
 
+    /// The number of the current link, or of the gap after one; see [`Observer::media`].
+    pub fn link(&self) -> u64 {
+        self.link
+    }
+
     /// Whether the app should have input focus.
     pub fn app_focused(&self) -> bool {
         !self.focus_lost
@@ -137,6 +145,7 @@ impl HeadsetState {
             },
             profile: self.profile.take(),
             recenters: self.recenters,
+            link: self.link,
             ..Self::default()
         };
     }
@@ -179,7 +188,10 @@ pub trait Observer: Send + Sync {
     fn changed(&self, state: &HeadsetState, change: Change);
     /// The wearer's `BrowseMedia`, `FetchPicture`, `PlayMedia` or `ControlMedia`, told on the
     /// link thread without the state locked (docs/ARCHITECTURE.md § Media). It must not block.
-    fn media(&self, _request: Message) {}
+    /// `link` is [`HeadsetState::link`] when the request was read: every `Linked` and `Unlinked`
+    /// moves that number on before it is told, so a request whose number is no longer the latest
+    /// came from a link that has since gone. Answer it with [`Headset::send_on`].
+    fn media(&self, _request: Message, _link: u64) {}
     /// The headset's `PairWifi` with its key, the route it came over and the way back to the link
     /// that sent it, told as `media` is (docs/ARCHITECTURE.md § Wi-Fi).
     fn pair_wifi(&self, _key: [u8; 32], _route: Route, _reply: Reply) {}
@@ -263,6 +275,19 @@ impl Headset {
         self.current().and_then(|link| link.traffic())
     }
 
+    /// Sends to the current headset if it is still link number `link` ([`HeadsetState::link`]);
+    /// dropped otherwise, so an answer never reaches a headset that did not ask.
+    pub fn send_on(&self, link: u64, message: &Message) -> bool {
+        let target = {
+            let state = self.state();
+            if state.link != link {
+                return false;
+            }
+            self.current()
+        };
+        target.is_some_and(|target| target.send(message).is_ok())
+    }
+
     /// Sends to the current headset; dropped when none is connected.
     pub fn send(&self, message: &Message) -> bool {
         self.current()
@@ -333,18 +358,21 @@ impl Headset {
     }
 
     fn serve(self: &Arc<Self>, link: Arc<dyn Link>, route: Route) {
-        if let Some(old) = self
-            .link
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(link.clone())
         {
-            old.shutdown();
-        }
-        {
+            // The link is swapped and numbered under the state lock (always taken before the
+            // link's), so `send_on` never sees the new link under the old number.
             let mut state = self.state();
+            if let Some(old) = self
+                .link
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replace(link.clone())
+            {
+                old.shutdown();
+            }
             state.retire();
             state.route = Some(route);
+            state.link = state.link.wrapping_add(1);
             self.notify(&state, Change::Linked);
         }
 
@@ -373,6 +401,7 @@ impl Headset {
             drop(current);
             let mut state = self.state();
             state.retire();
+            state.link = state.link.wrapping_add(1);
             self.notify(&state, Change::Unlinked);
         }
     }
@@ -394,16 +423,20 @@ impl Headset {
         );
         if request {
             // Only the current link's client, once it said hello in this protocol version.
-            let current = self.current().is_some_and(|c| Arc::ptr_eq(&c, link));
-            if !current || !self.state().greeted {
-                return;
-            }
+            let number = {
+                let state = self.state();
+                let current = self.current().is_some_and(|c| Arc::ptr_eq(&c, link));
+                if !current || !state.greeted {
+                    return;
+                }
+                state.link
+            };
             if let Some(observer) = &self.observer {
                 match message {
                     Message::PairWifi { key } => {
                         observer.pair_wifi(key, route, Reply(Arc::downgrade(link)));
                     }
-                    request => observer.media(request),
+                    request => observer.media(request, number),
                 }
             }
             return;
@@ -602,12 +635,13 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Requests(Mutex<Vec<Message>>);
+    struct Requests(Mutex<Vec<Message>>, Mutex<Vec<u64>>);
 
     impl Observer for Requests {
         fn changed(&self, _state: &HeadsetState, _change: Change) {}
-        fn media(&self, request: Message) {
+        fn media(&self, request: Message, link: u64) {
             self.0.lock().unwrap().push(request);
+            self.1.lock().unwrap().push(link);
         }
         fn pair_wifi(&self, key: [u8; 32], _route: Route, reply: Reply) {
             self.0.lock().unwrap().push(Message::PairWifi { key });
@@ -655,6 +689,33 @@ mod tests {
         assert!(
             sent.contains(&Message::StreamEnded),
             "the answer goes back on the requesting link"
+        );
+    }
+
+    #[test]
+    fn a_request_carries_its_link_and_its_answer_waits_for_it() {
+        let requests = Arc::new(Requests::default());
+        let headset = Headset::observed(Some(requests.clone()));
+        let browse = Message::BrowseMedia {
+            request: 1,
+            path: String::new(),
+        };
+        for _ in 0..2 {
+            let link = Arc::new(Scripted {
+                script: Mutex::new(vec![hello(PROTOCOL_VERSION), browse.clone()].into()),
+                ..Default::default()
+            });
+            headset.serve(link, Route::UsbNetwork);
+        }
+        assert_eq!(
+            *requests.1.lock().unwrap(),
+            vec![1, 3],
+            "each link has its own number, and the gap after one has another"
+        );
+        assert_eq!(headset.state().link(), 4);
+        assert!(
+            !headset.send_on(3, &Message::StreamEnded),
+            "the link that asked is gone"
         );
     }
 

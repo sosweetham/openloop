@@ -38,10 +38,12 @@ const PICTURE_WORKERS: usize = 2;
 /// What the media service is told.
 #[derive(Debug)]
 pub enum Event {
-    /// The headset's `BrowseMedia`, `FetchPicture`, `PlayMedia` or `ControlMedia`.
-    Request(Message),
-    /// The link came or went: whatever plays stops.
-    Link,
+    /// The headset's `BrowseMedia`, `FetchPicture`, `PlayMedia` or `ControlMedia`, sent over
+    /// link number `link` (`HeadsetState::link`).
+    Request { request: Message, link: u64 },
+    /// The link came or went, and `link` is the new number: whatever plays stops, and a request
+    /// from an earlier link is dropped.
+    Link { link: u64 },
 }
 
 /// Starts the media service. `playing` is the playback that holds the headset's sound, 0 for
@@ -98,9 +100,11 @@ fn serve(headset: &Arc<Headset>, playing: Arc<AtomicU32>, events: &Receiver<Even
         jobs
     });
     let mut player: Option<Sender<MediaControl>> = None;
+    let mut latest = 0;
     for event in events {
-        match event {
-            Event::Link => {
+        let (request, link) = match event {
+            Event::Link { link } => {
+                latest = link;
                 if let Some(ctx) = &ctx {
                     ctx.silence();
                 }
@@ -108,8 +112,14 @@ fn serve(headset: &Arc<Headset>, playing: Arc<AtomicU32>, events: &Receiver<Even
                 if let Some(jobs) = &jobs {
                     jobs.clear();
                 }
+                continue;
             }
-            Event::Request(Message::BrowseMedia { request, path }) => {
+            // A request that crossed a new link's arrival belongs to a headset no longer here.
+            Event::Request { link, .. } if link != latest => continue,
+            Event::Request { request, link } => (request, link),
+        };
+        match request {
+            Message::BrowseMedia { request, path } => {
                 if let Some(jobs) = &jobs {
                     jobs.clear();
                 }
@@ -122,13 +132,13 @@ fn serve(headset: &Arc<Headset>, playing: Arc<AtomicU32>, events: &Receiver<Even
                         ..MediaListing::default()
                     },
                 };
-                headset.send(&Message::MediaListing(listing));
+                headset.send_on(link, &Message::MediaListing(listing));
             }
-            Event::Request(Message::FetchPicture {
+            Message::FetchPicture {
                 request,
                 path,
                 size,
-            }) => {
+            } => {
                 let job = match (&ctx, &jobs) {
                     (Some(ctx), Some(jobs)) => ctx.places.resolve(&path).map(|path| {
                         (
@@ -137,6 +147,7 @@ fn serve(headset: &Arc<Headset>, playing: Arc<AtomicU32>, events: &Receiver<Even
                                 request,
                                 path,
                                 size,
+                                link,
                             },
                         )
                     }),
@@ -145,20 +156,26 @@ fn serve(headset: &Arc<Headset>, playing: Arc<AtomicU32>, events: &Receiver<Even
                 match job {
                     Ok((jobs, job)) => jobs.push(job),
                     Err(note) => {
-                        headset.send(&Message::MediaPicture(MediaPicture {
-                            request,
-                            jpeg: Vec::new(),
-                            note,
-                        }));
+                        headset.send_on(
+                            link,
+                            &Message::MediaPicture(MediaPicture {
+                                request,
+                                jpeg: Vec::new(),
+                                note,
+                            }),
+                        );
                     }
                 }
             }
-            Event::Request(Message::PlayMedia { path, start_ms }) => {
+            Message::PlayMedia { path, start_ms } => {
                 let Some(ctx) = &ctx else {
-                    headset.send(&Message::MediaEnded {
-                        session: 0,
-                        note: unavailable.clone(),
-                    });
+                    headset.send_on(
+                        link,
+                        &Message::MediaEnded {
+                            session: 0,
+                            note: unavailable.clone(),
+                        },
+                    );
                     continue;
                 };
                 // A new playback number first, so the one playing stops without a word.
@@ -169,14 +186,14 @@ fn serve(headset: &Arc<Headset>, playing: Arc<AtomicU32>, events: &Receiver<Even
                     Err(note) => ctx.end(session, &note),
                 }
             }
-            Event::Request(Message::ControlMedia { session, control }) => {
+            Message::ControlMedia { session, control } => {
                 if let (Some(ctx), Some(player)) = (&ctx, &player)
                     && ctx.is_current(session)
                 {
                     let _ = player.send(control);
                 }
             }
-            Event::Request(other) => log!("media: not a media request: {other:?}"),
+            other => log!("media: not a media request: {other:?}"),
         }
     }
 }
@@ -208,6 +225,8 @@ struct Job {
     request: u32,
     path: Allowed,
     size: u16,
+    /// The link that asked; the picture goes to no other.
+    link: u64,
 }
 
 /// Picture requests, newest first: the wearer is looking at what they asked for last.
@@ -256,11 +275,14 @@ fn make_pictures(jobs: &Jobs, pictures: &Pictures, ctx: &Context) {
             Ok(_) => (Vec::new(), "The picture is too large to send".to_owned()),
             Err(note) => (Vec::new(), note),
         };
-        ctx.headset.send(&Message::MediaPicture(MediaPicture {
-            request: job.request,
-            jpeg,
-            note,
-        }));
+        ctx.headset.send_on(
+            job.link,
+            &Message::MediaPicture(MediaPicture {
+                request: job.request,
+                jpeg,
+                note,
+            }),
+        );
     }
 }
 
@@ -277,6 +299,7 @@ mod tests {
                 drive: false,
             },
             size: 256,
+            link: 1,
         }
     }
 
