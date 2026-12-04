@@ -395,11 +395,13 @@ impl Headset {
         }
         // A writer blocked on a peer that stopped reading returns once the socket is shut.
         link.shutdown();
+        // Unlinked under the state lock too, in the same order as above: a new link swapped in
+        // meanwhile is never retired by the old one's ending.
+        let mut state = self.state();
         let mut current = self.link.lock().unwrap_or_else(|e| e.into_inner());
         if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &link)) {
             *current = None;
             drop(current);
-            let mut state = self.state();
             state.retire();
             state.link = state.link.wrapping_add(1);
             self.notify(&state, Change::Unlinked);
