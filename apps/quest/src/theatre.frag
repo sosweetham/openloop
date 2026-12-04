@@ -17,6 +17,8 @@ uniform vec4 u_place;
 uniform vec4 u_screen;
 // The screen's cylinder; 0 when flat.
 uniform float u_radius;
+// 1 while the screen's layer is up and covers its place; 0 while the hall fades out without it.
+uniform float u_up;
 // The side walls' x, the ceiling's y, the back wall's z and the front wall's z.
 uniform vec4 u_room;
 // The wearer's row's floor, the rise of each row ahead and of each behind, and the pit's floor.
@@ -248,7 +250,8 @@ float screen_hit(vec3 o, vec3 d, out float t) {
 // The side walls' sconces, dimmed for the film: each washes the wall above it with a little
 // warm light.
 vec3 sconce(vec3 p, vec3 albedo, float foot) {
-    float first = u_room.w + 2.4;
+    // The first is on the panels just past the drapes.
+    float first = u_room.w + 3.8;
     float last = floor((u_room.z - 1.2 - first) / SCONCE_GAP);
     float k = clamp(floor((p.z - first) / SCONCE_GAP + 0.5), 0.0, last);
     float dz = p.z - (first + k * SCONCE_GAP);
@@ -267,7 +270,7 @@ vec3 shade_room(vec3 p, vec3 n, int wall, float foot) {
     float corner = smoothstep(0.0, 0.6, above);
     if (wall == 0) {
         // Drapes along the walls by the screen, fabric panels behind them.
-        float drape = smoothstep(u_room.w + 3.2, u_room.w + 2.6, p.z);
+        float drape = 1.0 - smoothstep(u_room.w + 2.6, u_room.w + 3.2, p.z);
         float fold = sin(p.z * 2.0 * PI / 0.42);
         float blur = clamp(1.0 - foot * 6.0, 0.0, 1.0);
         vec3 fn = normalize(n + vec3(0.0, 0.0, fold * 0.55 * blur * drape));
@@ -288,9 +291,12 @@ vec3 shade_room(vec3 p, vec3 n, int wall, float foot) {
         float seam = abs(fract(p.x / 1.6 + 0.5) - 0.5) * 1.6;
         float panel = mix(0.55, 1.0, smoothstep(0.0, 0.012 + max(foot, 0.004), seam));
         return lit(WALL * panel, p, n) * mix(0.35, 1.0, corner) +
-               port * vec3(0.05, 0.045, 0.035);
+               port * (WARM * 0.015 + bounce * 0.35);
     }
-    return lit(VELVET, p, n);
+    // The front wall: the picture's spill about the screen ties it to the hall.
+    vec2 q = abs(vec2(p.x, p.y - u_screen.z)) - u_screen.xy * 0.5;
+    float e = length(max(q, 0.0));
+    return lit(VELVET, p, n) + bounce * 0.04 * exp(-e / 0.35);
 }
 
 vec3 shade_floor(vec3 p, vec3 n, float r, float foot) {
@@ -348,7 +354,7 @@ void main() {
 
     vec3 col;
     float ts;
-    float across = screen_hit(o, d, ts);
+    float across = u_up > 0.5 ? screen_hit(o, d, ts) : -1.0;
     if (across >= 0.0) {
         float x = across * 3.0 - 0.5;
         col = mix(mix(glow(0), glow(1), clamp(x, 0.0, 1.0)), glow(2), clamp(x - 1.0, 0.0, 1.0));

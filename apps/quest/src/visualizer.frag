@@ -163,7 +163,9 @@ vec3 curtains(vec3 d, vec2 u, float px) {
         float rays = noise(along * 40.0 + seed + vec2(0.04 * u_time));
         float fine = noise(along * 110.0 - seed);
         float fine_fade = 1.0 - smoothstep(0.004, 0.01, px);
-        float streaks = 0.2 + 0.8 * rays * rays + 0.35 * (fine - 0.5) * fine_fade;
+        // Where a pixel is wide, as in the lake's blurred mirror, the rays go to their mean.
+        float coarse = smoothstep(0.004, 0.012, px);
+        float streaks = 0.2 + 0.8 * mix(rays * rays, 0.36, coarse) + 0.35 * (fine - 0.5) * fine_fade;
         float below = exp(min(h, 0.0) / 0.015);
         float above = exp(-max(h, 0.0) / (rising * (1.0 - 0.2 * layer)));
         float rim = exp(-abs(h) / 0.03);
@@ -176,14 +178,15 @@ vec3 curtains(vec3 d, vec2 u, float px) {
     return sum * energy * 1.4;
 }
 
-// The sky over the lake: night, the curtains, the glow they cast low in the sky, the hills.
+// The sky over the lake: night, the curtains, the hills, and the glow the curtains cast low
+// over them all, so that the hills meet their own reflection at the shore.
 vec3 aurora_sky(vec3 d, vec2 u, float hills, float px) {
     vec3 lights = curtains(d, u, px);
-    vec3 col = night(d, px) + lights;
-    col += mix(hue(2), hue(0), 0.5) * 0.012 * (0.5 + u_levels.x) * exp(-max(d.y, 0.0) * 9.0);
     float hill = 1.0 - smoothstep(hills - px, hills + px, d.y);
     vec3 ground = vec3(0.0015, 0.0018, 0.003) + hue(2) * 0.006 * exp(-max(hills - d.y, 0.0) * 120.0);
-    return mix(col, ground, hill);
+    vec3 col = mix(night(d, px) + lights, ground, hill);
+    col += mix(hue(2), hue(0), 0.5) * 0.012 * (0.5 + u_levels.x) * exp(-max(d.y, 0.0) * 9.0);
+    return col;
 }
 
 // Curtains of light over far hills and a still lake that mirrors them, the lake's ripples
@@ -209,9 +212,8 @@ vec3 aurora(vec3 o, vec3 d, float px) {
     float facing = clamp(-dot(d, n), 0.0, 1.0);
     float fresnel = 0.03 + 0.97 * pow(1.0 - facing, 5.0);
     vec3 deep = vec3(0.0008, 0.0011, 0.0022);
-    vec3 col = deep + aurora_sky(r, u, hills, px * 2.0) * (0.12 + 0.75 * fresnel);
-    float mist = exp(-(-d.y) * 30.0);
-    return col + mix(hue(2), hue(0), 0.5) * mist * 0.01 * (0.5 + u_levels.x);
+    // The ripples blur the mirror: what it shows is softened as if seen through wide pixels.
+    return deep + aurora_sky(r, u, hills, px * 8.0) * (0.12 + 0.75 * fresnel);
 }
 
 // ---- Bars ----------------------------------------------------------------------------------
@@ -263,8 +265,8 @@ vec3 pill_tint(int b) {
 
 // One pill of glass lit from inside and its peak's bead: premultiplied colour and cover, the
 // distance along the ray in `t`, and the glow around them added to `glow`. `soft` widens the
-// edges, blurring what the floor reflects.
-vec4 pill(vec3 o, vec3 d, int k, float px, float soft, out float t, inout vec3 glow) {
+// edges, blurring what the floor reflects. Unless `whole`, only the glow is added.
+vec4 pill(vec3 o, vec3 d, int k, float px, float soft, bool whole, out float t, inout vec3 glow) {
     int b = band_at(k);
     float level = u_bands[b];
     float top = pill_top(level);
@@ -279,19 +281,11 @@ vec4 pill(vec3 o, vec3 d, int k, float px, float soft, out float t, inout vec3 g
     vec3 axis = a + vec3(0.0, s, 0.0);
     vec3 off = o + along * d - axis;
     float dist = length(off);
-    float edge = px * along + soft;
-    // smoothstep's edges go low to high: GLSL ES leaves them reversed undefined.
+    // smoothstep's edges go strictly low to high: GLSL ES leaves them equal or reversed
+    // undefined.
+    float edge = max(px * along + soft, 1e-4);
     float cover = 1.0 - smoothstep(PILL_M - edge, PILL_M + edge, dist);
-    float x = clamp(dist / PILL_M, 0.0, 1.0);
-    float facing = sqrt(1.0 - x * x);
-    vec3 side_axis = normalize(cross(UP, d) + vec3(1e-5));
-    float side = dot(off, side_axis) / PILL_M;
     vec3 tint = pill_tint(b);
-    float fill = smoothstep(-0.2, 1.0, (axis.y - PILL_M) / max(top, 0.2));
-    float lit = (0.08 + 0.55 * level) * (0.45 + 0.9 * fill) * (1.0 + 0.4 * u_levels.w * fill);
-    vec3 body = tint * lit * (0.45 + 0.75 * facing);
-    body += tint * pow(1.0 - facing, 3.0) * (0.12 + 0.6 * level);
-    body += mix(tint, vec3(1.0), 0.6) * bell(side + 0.45, 0.13) * (0.06 + 0.3 * level);
     glow += tint * exp(-max(dist - PILL_M, 0.0) / 0.06) * (0.06 + 0.3 * level * level) * (1.0 - cover);
 
     float peak = max(u_peaks[b], level);
@@ -299,13 +293,31 @@ vec4 pill(vec3 o, vec3 d, int k, float px, float soft, out float t, inout vec3 g
     vec3 ob = bead - o;
     float bead_t = max(dot(ob, d), 0.0);
     float bead_dist = length(ob - bead_t * d);
-    float bead_edge = px * bead_t + soft;
+    float bead_edge = max(px * bead_t + soft, 1e-4);
     float bead_cover = (1.0 - smoothstep(CAP_M - bead_edge, CAP_M + bead_edge, bead_dist)) * smoothstep(0.0, 0.05, peak);
-    vec3 bead_tint = mix(tint, vec3(1.0), 0.45) * (0.25 + 1.1 * peak);
     glow += tint * exp(-bead_dist / 0.05) * 0.12 * peak * (1.0 - bead_cover);
+    t = along;
+    if (!whole) {
+        return vec4(0.0);
+    }
+
+    float x = clamp(dist / PILL_M, 0.0, 1.0);
+    float facing = sqrt(1.0 - x * x);
+    vec3 side_axis = normalize(cross(UP, d) + vec3(1e-5));
+    float side = dot(off, side_axis) / PILL_M;
+    float fill = smoothstep(-0.2, 1.0, (axis.y - PILL_M) / max(top, 0.2));
+    float lit = (0.08 + 0.55 * level) * (0.45 + 0.9 * fill) * (1.0 + 0.4 * u_levels.w * fill);
+    vec3 body = tint * lit * (0.45 + 0.75 * facing);
+    body += tint * pow(1.0 - facing, 3.0) * (0.12 + 0.6 * level);
+    body += mix(tint, vec3(1.0), 0.6) * bell(side + 0.45, 0.13) * (0.06 + 0.3 * level);
+
+    // The bead is a sphere glowing white-hot at its middle, its tint at its rim.
+    float bx = clamp(bead_dist / CAP_M, 0.0, 1.0);
+    float bead_facing = sqrt(1.0 - bx * bx);
+    vec3 bead_tint = mix(tint, vec3(1.0), 0.25 + 0.5 * bead_facing * bead_facing) *
+                     (0.25 + 1.1 * peak) * (0.35 + 0.65 * bead_facing);
 
     vec4 col = vec4(body * cover, cover);
-    t = along;
     if (bead_cover > 0.0 && (cover < 0.5 || bead_t < along)) {
         col = vec4(mix(col.rgb, bead_tint, bead_cover), max(col.a, bead_cover));
         t = cover < 0.5 ? bead_t : t;
@@ -313,7 +325,8 @@ vec4 pill(vec3 o, vec3 d, int k, float px, float soft, out float t, inout vec3 g
     return col;
 }
 
-// The two pills either side of where the ray crosses the ring, nearer over farther.
+// The two pills either side of where the ray crosses the ring, nearer over farther, and the glow
+// of the three nearest, so that it does not step where the nearer neighbour changes sides.
 vec4 pills(vec3 o, vec3 d, float px, float soft, out float t, inout vec3 glow) {
     t = -1.0;
     float exit = ring(o, d);
@@ -325,8 +338,11 @@ vec4 pills(vec3 o, vec3 d, float px, float soft, out float t, inout vec3 glow) {
     int other = (k + (past > 0.0 ? 1 : SLOTS - 1)) % SLOTS;
     float t0;
     float t1;
-    vec4 near = pill(o, d, k, px, soft, t0, glow);
-    vec4 far = pill(o, d, other, px, soft, t1, glow);
+    vec4 near = pill(o, d, k, px, soft, true, t0, glow);
+    vec4 far = pill(o, d, other, px, soft, true, t1, glow);
+    float t2;
+    int third = (k + (past > 0.0 ? SLOTS - 1 : 1)) % SLOTS;
+    pill(o, d, third, px, soft, false, t2, glow);
     if (t1 < t0 && far.a > 0.0) {
         vec4 swap = near;
         near = far;
@@ -422,18 +438,19 @@ vec3 nebula(vec3 o, vec3 d, float px) {
     vec2 q = vec2(fbm(p), fbm(p + vec3(5.2, 1.3, 2.8)));
     // fbm of three octaves rarely strays far from its middle: stretch it.
     q = smoothstep(0.2, 0.8, q);
-    float n = fbm(p * 2.3 + 1.4 * vec3(q, q.y) + 0.1 * u_levels.y);
-    n = smoothstep(0.22, 0.78, n);
+    float raw = fbm(p * 2.3 + 1.4 * vec3(q, q.y) + 0.1 * u_levels.y);
+    float n = smoothstep(0.22, 0.78, raw);
     float body = smoothstep(0.35, 0.95, 0.6 * q.x + 0.4 * n);
-    // Ridges of the detail field, where it crosses its middle, are the gas's filaments.
-    float filament = pow(1.0 - abs(2.0 * n - 1.0), 6.0) * body;
+    // The gas's filaments are broad ridges of the unstretched detail field: taken after the
+    // stretch they narrow into hard contour lines.
+    float filament = pow(1.0 - abs(2.0 * raw - 1.0), 3.0) * body * 0.6;
     float core = smoothstep(0.5, 1.0, n) * body * body;
-    float dust = smoothstep(0.55, 0.85, q.y) * (1.0 - core);
+    float dust = smoothstep(0.45, 0.95, q.y) * (1.0 - core) * 0.6;
     vec3 tint = mix(hue(0), hue(1), smoothstep(0.3, 0.75, q.y));
     vec3 strand = mix(tint, hue(2), 0.5 * smoothstep(0.5, 0.9, q.x));
     float ahead = acos(clamp(-d.z, -1.0, 1.0));
     float wave = bell(ahead - since_beat() * 2.6, 0.3) * u_levels.w;
-    float swell = (0.6 + 0.5 * u_levels.x + 0.3 * u_levels.y) * (1.0 + 0.7 * wave);
+    float swell = (0.3 + 0.9 * u_levels.x + 0.5 * u_levels.y) * (1.0 + 0.7 * wave);
     vec3 light = tint * body * body * 0.03;
     light += strand * filament * (0.16 + 0.24 * u_levels.y);
     light += mix(strand, hue(1), 0.3) * core * core * 0.7;

@@ -20,6 +20,7 @@ use crate::ui::Canvas;
 use crate::video::VideoTexture;
 
 const GL_SRGB8_ALPHA8: u32 = 0x8C43;
+const GL_RGBA16F: u32 = 0x881A;
 /// The glow's texels: the picture's thirds, left to right.
 const GLOW_TEXELS: i32 = 3;
 /// The glow follows the picture over about this long, so that a cut does not flash the hall.
@@ -131,7 +132,10 @@ impl Showing {
     }
 }
 
-/// The picture's colour by thirds, kept in a tiny texture that each new look blends into.
+/// The picture's colour by thirds, kept in a tiny texture that each new look blends into. It is
+/// half-float, colour-renderable since GLES 3.2: at 8 bits a frame's few-percent step rounds
+/// away, and the glow would stall short of where it heads, far short of black. A driver without
+/// it gets 8 bits and that stall.
 struct Glow {
     texture: glow::Texture,
     framebuffer: glow::Framebuffer,
@@ -150,20 +154,14 @@ impl Glow {
         };
         // SAFETY: the GLES context is current.
         unsafe {
-            let texture = gl.create_texture()?;
-            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            gl.tex_storage_2d(glow::TEXTURE_2D, 1, GL_SRGB8_ALPHA8, GLOW_TEXELS, 1);
-            gl.bind_texture(glow::TEXTURE_2D, None);
             let framebuffer = gl.create_framebuffer()?;
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
-            gl.framebuffer_texture_2d(
-                glow::FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::TEXTURE_2D,
-                Some(texture),
-                0,
-            );
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            let texture = match target(gl, framebuffer, GL_RGBA16F) {
+                Ok(texture) => texture,
+                Err(e) => {
+                    log::warn!("glow at 8 bits: {e}");
+                    target(gl, framebuffer, GL_SRGB8_ALPHA8)?
+                }
+            };
             let movie = program(
                 gl,
                 VERTEX,
@@ -202,17 +200,18 @@ impl Glow {
         }
     }
 
-    /// Blends a look at `picture` in, by as much as the time since the last calls for.
+    /// Blends a look at `picture` in, by as much as the time since the last look calls for. The
+    /// first look after none takes the picture's colour outright, never a stale one's.
     fn follow(&mut self, gl: &glow::Context, picture: Option<Look>) {
         let now = Instant::now();
-        let dt = self
-            .last
-            .replace(now)
-            .map_or(1.0, |at| now.duration_since(at).as_secs_f32());
+        let last = self.last.take();
         let Some(look) = picture else {
             return;
         };
-        let share = 1.0 - (-dt / GLOW_FOLLOW_S).exp();
+        self.last = Some(now);
+        let share = last.map_or(1.0, |at| {
+            1.0 - (-now.duration_since(at).as_secs_f32() / GLOW_FOLLOW_S).exp()
+        });
         // SAFETY: the textures in `look` are live; the context is current.
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.framebuffer));
@@ -234,7 +233,48 @@ impl Glow {
             gl.blend_func(glow::CONSTANT_ALPHA, glow::ONE_MINUS_CONSTANT_ALPHA);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.disable(glow::BLEND);
+            match look {
+                Look::Movie(..) => gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, None),
+                Look::Photo(_) => gl.bind_texture(glow::TEXTURE_2D, None),
+            }
+            gl.use_program(None);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+    }
+}
+
+/// A texture of `format` for the glow, attached to `framebuffer`.
+///
+/// # Safety
+/// The GLES context is current.
+unsafe fn target(
+    gl: &glow::Context,
+    framebuffer: glow::Framebuffer,
+    format: u32,
+) -> Result<glow::Texture, String> {
+    // SAFETY: the caller's.
+    unsafe {
+        let texture = gl.create_texture()?;
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        gl.tex_storage_2d(glow::TEXTURE_2D, 1, format, GLOW_TEXELS, 1);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(texture),
+            0,
+        );
+        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        if status == glow::FRAMEBUFFER_COMPLETE {
+            Ok(texture)
+        } else {
+            gl.delete_texture(texture);
+            Err(format!(
+                "framebuffer incomplete at {format:#x}: {status:#x}"
+            ))
         }
     }
 }
@@ -399,7 +439,8 @@ impl Cinema {
     }
 
     /// Brings the screen up to date with `media` for a frame seen at `now`, placing it before
-    /// `head` when it first shows.
+    /// `head` when it first shows; the glow follows the picture only while `lit`, as the theatre
+    /// it lights shows.
     pub fn frame(
         &mut self,
         renderer: &Renderer,
@@ -407,6 +448,7 @@ impl Cinema {
         media: &Media,
         head: Option<&Pose>,
         now: ClientTime,
+        lit: bool,
     ) -> Result<(), xr::sys::Result> {
         // The photo before stays up while the next one comes, and the screen where it is.
         let next_photo = media
@@ -444,6 +486,7 @@ impl Cinema {
             self.anchor = head.map(screen::anchor);
         }
         let look = match (&self.showing, self.photo, self.picture) {
+            _ if !lit => None,
             (Showing::Photo(_), Some(photo), _) => Some(Look::Photo(photo)),
             (Showing::Movie(_), _, Some(picture)) => Some(Look::Movie(self.video.texture, picture)),
             _ => None,

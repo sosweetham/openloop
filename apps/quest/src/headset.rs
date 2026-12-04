@@ -741,6 +741,7 @@ impl Headset {
             &self.media,
             self.head.as_ref(),
             ClientTime(display_ns),
+            self.status.view.theatre() || self.theatre_fade > 0.0,
         )?;
 
         if let Some(meant_ns) = self.latest_video() {
@@ -788,13 +789,14 @@ impl Headset {
                     self.picture,
                     index,
                 );
-            } else if let Some(hall) = &theatre {
+            } else if let Some((hall, up)) = &theatre {
                 self.theatre.draw(
                     &self.renderer,
                     target,
                     size,
                     &views[index],
                     hall,
+                    *up,
                     glow,
                     theatre_fade,
                 );
@@ -980,9 +982,10 @@ impl Headset {
     }
 
     /// Fades the theatre in while a photo or a movie is on the screen and the wearer chose it,
-    /// and out after; the screen it surrounds, while it shows. The stream and passthrough take
-    /// its place, and a song's visualizer, which comes in once the theatre has gone.
-    fn theatre_shows(&mut self, dt: f32) -> Option<Layout> {
+    /// and out after; the screen it surrounds, while it shows, and whether that screen is up this
+    /// frame. The stream and passthrough take its place, and a song's visualizer, which comes in
+    /// once the theatre has gone.
+    fn theatre_shows(&mut self, dt: f32) -> Option<(Layout, bool)> {
         let now = self.cinema.layout().filter(|_| self.status.view.theatre());
         if now.is_some() {
             self.hall = now;
@@ -994,7 +997,9 @@ impl Headset {
         let step = if wanted { dt } else { -dt } / FADE_S;
         self.theatre_fade = (self.theatre_fade + step).clamp(0.0, 1.0);
         let shows = self.theatre_fade > 0.0 && self.shown.is_none() && self.passthrough.is_none();
-        self.hall.filter(|_| shows)
+        self.hall
+            .filter(|_| shows)
+            .map(|hall| (hall, now.is_some()))
     }
 
     /// The wearer's new choice of screen, shown at once and kept for the next run.

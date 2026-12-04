@@ -29,6 +29,7 @@ pub struct Theatre {
     place: Option<glow::UniformLocation>,
     screen: Option<glow::UniformLocation>,
     radius: Option<glow::UniformLocation>,
+    up: Option<glow::UniformLocation>,
     room: Option<glow::UniformLocation>,
     floor: Option<glow::UniformLocation>,
     seats: Option<glow::UniformLocation>,
@@ -51,6 +52,7 @@ impl Theatre {
                 place: at("u_place"),
                 screen: at("u_screen"),
                 radius: at("u_radius"),
+                up: at("u_up"),
                 room: at("u_room"),
                 floor: at("u_floor"),
                 seats: at("u_seats"),
@@ -69,7 +71,7 @@ impl Theatre {
 
     /// Draws the hall around `screen` as `view` sees it into [`Theatre::extent`] of `target`, an
     /// eye's swapchain image of `size`, lit by `glow` and `fade` of the way in from the
-    /// placeholder.
+    /// placeholder. Unless `up`, the screen's layer is not up, and its place is front wall.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
@@ -78,6 +80,7 @@ impl Theatre {
         size: (u32, u32),
         view: &View,
         screen: &Layout,
+        up: bool,
         glow: glow::Texture,
         fade: f32,
     ) {
@@ -108,6 +111,7 @@ impl Theatre {
             gl.uniform_4_f32_slice(self.place.as_ref(), &hall.place);
             gl.uniform_4_f32_slice(self.screen.as_ref(), &hall.screen);
             gl.uniform_1_f32(self.radius.as_ref(), hall.radius);
+            gl.uniform_1_f32(self.up.as_ref(), if up { 1.0 } else { 0.0 });
             gl.uniform_4_f32_slice(self.room.as_ref(), &hall.room);
             gl.uniform_4_f32_slice(self.floor.as_ref(), &hall.floor);
             gl.uniform_2_f32_slice(self.seats.as_ref(), &hall.seats);

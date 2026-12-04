@@ -23,17 +23,20 @@ const BAR_Y: f32 = 352.0;
 /// Where pointing seeks: the bar and a little above and below it.
 pub(super) const PROGRESS: Rect = (TEXT_X, BAR_Y - 18.0, TEXT_W, 44.0);
 const ROW_Y: f32 = 406.0;
-/// Where the theatre's switch goes for a movie, and the visualizer's for a song.
+/// Where the visualizer's switch goes for a song, at the end of its buttons.
 const SIDE_X: f32 = TEXT_X + 368.0;
+const TITLE_BASELINE: f32 = 198.0;
+/// The details' baseline under a title alone, as a movie's is.
+const DETAILS_UNDER_TITLE: f32 = TITLE_BASELINE + 40.0;
 
-/// A movie's screen controls: the steppers under its picture, the switch at the end of its
-/// buttons.
+/// A movie's screen controls: the steppers under its picture, and the theatre's switch under its
+/// title, well away from Stop.
 pub(super) fn strip() -> Strip {
     let pill = |y: f32| (MARGIN, y, ART.2, 56.0);
     Strip {
         size: pill(ROW_Y - 62.0),
         curve: pill(ROW_Y + 14.0),
-        theatre: (SIDE_X, ROW_Y + 14.0, LAYOUT.0 - MARGIN - SIDE_X, 56.0),
+        theatre: (TEXT_X, DETAILS_UNDER_TITLE + 24.0, ART.2, 56.0),
         radius: 28.0,
     }
 }
@@ -132,7 +135,7 @@ pub(super) fn draw(
         return;
     };
     draw_art(c, playback);
-    let mut baseline = 198.0;
+    let mut baseline = TITLE_BASELINE;
     c.text_fit(TEXT_X, baseline, 36.0, TEXT_W, &playback.title, WHITE);
     for (size, line) in [(26.0, &playback.artist), (22.0, &playback.album)] {
         if !line.is_empty() {
@@ -152,7 +155,12 @@ pub(super) fn draw(
         (None, 0) => String::new(),
         (None, tracks) => format!("Song {} of {tracks} in its folder", playback.track),
     };
-    c.text_fit(TEXT_X, 312.0, 20.0, TEXT_W, &about, MUTED);
+    let about_baseline = if baseline == TITLE_BASELINE {
+        DETAILS_UNDER_TITLE
+    } else {
+        312.0
+    };
+    c.text_fit(TEXT_X, about_baseline, 20.0, TEXT_W, &about, MUTED);
     draw_progress(c, playback, hover, now);
     for (transport, rect) in buttons(playback.is_movie()) {
         draw_button(c, transport, rect, hover, playback, status);
