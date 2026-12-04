@@ -108,15 +108,17 @@ identifier, signed by the team the runtime was built for, `OPENLOOP_TEAM_ID`, wh
 register a Mach service name, but not sign as `openloopd`. A build without a team checks the
 identifier alone.
 
-**On Linux.** The control plane is a `SOCK_SEQPACKET` Unix socket in `$XDG_RUNTIME_DIR/openloop`,
-a folder only its user can enter, named by `--service` (or given as a path), one request or reply
-to a packet. Each end checks the other's uid with `SO_PEERCRED`, which stands in for the
-code-signing requirement. The session region is a memfd passed with `SCM_RIGHTS`, a waiting
-thread sleeps on a word in it with `futex(2)`, and `XrTime` is `CLOCK_MONOTONIC`. systemd runs
-`openloopd` as the user service `openloopd.service`, which `scripts/openloopd.sh install` sets up,
-started with the graphical session so the apps it launches find the display. The runtime is
-macOS only for now, with no Vulkan swapchains, compositor or encoder, so on Linux `openloopd`
-links the headset and serves it everything but an app's stream.
+**On Linux.** The control plane is a `SOCK_SEQPACKET` Unix socket in `$XDG_RUNTIME_DIR/openloop`, or
+`/tmp/openloop-<uid>` when `XDG_RUNTIME_DIR` is unset or empty, a folder only its user can enter,
+named by `--service` (or given as a path), one request or reply to a packet. The listener holds a
+`flock` on `<socket path>.lock` beside it while the daemon runs, so two daemons never take the same
+socket; the lock file stays after exit, which is harmless. Each end checks the
+other's uid with `SO_PEERCRED`, which stands in for the code-signing requirement. The session region
+is a memfd passed with `SCM_RIGHTS`, a waiting thread sleeps on a word in it with `futex(2)`, and
+`XrTime` is `CLOCK_MONOTONIC`. systemd runs `openloopd` as the user service `openloopd.service`,
+which `scripts/openloopd.sh install` sets up, started with the graphical session so the apps it
+launches find the display. The runtime is macOS only for now, with no Vulkan swapchains, compositor
+or encoder, so on Linux `openloopd` links the headset and serves it everything but an app's stream.
 
 ## Control API
 
@@ -495,19 +497,24 @@ playback has its own.
   opened, and a listing holds only folders and media, in natural order, at most 20 000 entries.
 - **Media is only ever read.** Every file is opened `O_RDONLY | O_CLOEXEC`, and on Linux
   `O_NOATIME`, so browsing and playing leave a drive's access times as they were; macOS has no
-  `O_NOATIME`. `ffprobe` and `ffmpeg` get a file only as their standard input, with
-  `-protocol_whitelist fd`, so a playlist or a reference inside a file cannot lead them to
-  another path. What OpenLoop makes of the media goes to its own cache (`OPENLOOP_MEDIA_CACHE`,
-  else `~/Library/Caches/OpenLoop/media` on macOS or `$XDG_CACHE_HOME/openloop/media`), at most
-  512 MB, never beside the media.
+  `O_NOATIME`. The kernel grants `O_NOATIME` only to a file's owner: a drive's file of another owner
+  is not opened at all, and the home folder's few such files are opened without it, so reading them
+  can move their access times. `ffprobe` and `ffmpeg` get a file only as their standard input, with
+  `-protocol_whitelist fd`, so a playlist or a reference inside a file cannot lead them to another
+  path. What OpenLoop makes of the media goes to its own cache (`OPENLOOP_MEDIA_CACHE`, else
+  `~/Library/Caches/OpenLoop/media` on macOS, `$XDG_CACHE_HOME/openloop/media` when that is
+  absolute, or `~/.cache/openloop/media`), at most 512 MB, never beside the media.
 - **Pictures.** `FetchPicture` is answered with a JPEG at most `size` pixels on a side: a photo
   itself; a movie's poster beside it (`<movie>-poster.jpg` and the like, or a folder's
   `poster.jpg`), else a frame 15% in and at most five minutes; a song's own album art, else its
   folder's (`cover.jpg`, `folder.jpg`, ...). Past 64 waiting requests the oldest, long scrolled
   away, are dropped.
 - **Playback.** `PlayMedia` starts a playback session, which replaces any other. `ffprobe`
-  picks its streams; `ffmpeg` copies H.264 and HEVC video as it is and converts anything else
-  to H.264 (on the GPU where it can), decodes the sound to 48 kHz stereo PCM, and writes
+  picks its streams; `ffmpeg` copies video the headset decodes as it is (progressive 8-bit 4:2:0
+  H.264 of the Baseline, Main or High profile up to 4K, or progressive 8- or 10-bit 4:2:0 HEVC
+  Main or Main 10 up to 8K, when the headset says it decodes HEVC) and converts anything else to
+  H.264 (on the GPU where it can), decodes the sound to 16-bit PCM at the sample rate and channel
+  count the headset's profile gives (with no sound sent when it gives none), and writes
   Matroska to a pipe that the session's thread reads. Video goes as `MediaFrame`s, Annex-B access
   units cut into 256 KB pieces so that sound and clock pings are not held up behind a keyframe.
   Sound goes as an ordinary audio stream (ids from 0x8000) that holds the headset's sound while
@@ -539,8 +546,8 @@ playback has its own.
   moving with a 32-band spectrum of what the headset plays, tapped in the audio callback without
   locks or allocation. It is drawn into 60% of each eye's swapchain, which the compositor scales
   up. The fake headset drives the service in `apps/openloopd/tests/media.rs` and, over Wi-Fi,
-  `tests/wifi.rs`; the client's state, pacing, layout and pages are tested on the host, and none
-  of it has yet run on a headset.
+  `apps/openloopd/tests/wifi.rs`; the client's state, pacing, layout and pages are tested on the
+  host, and none of it has yet run on a headset.
 
 ## Transports
 
@@ -600,8 +607,8 @@ installing the APK still is.
   listens there (`--no-ncm`, the in-process runtime, a listener not yet bound) the dial is
   refused and the adb link is left alone. Links over USB networking that end within 10 s three
   times in a row (a path that connects but does not carry the stream) leave that network to adb
-  until it changes. `debug.openloop.link` (`auto`, `adb` or `ncm`) forces one route; `ncm` has
-  no fallback.
+  until it changes. `debug.openloop.link` (`auto`, `adb`, `ncm` or `wifi`) forces one
+  route; `ncm` and `wifi` have no fallback.
 - **The request** is made once each time the session becomes ready, so focus moving to the
   dialog and back never asks again, and is held while the app runs, so an unplugged network comes
   back to it. If it has brought neither a network nor a link in 30 s it is given back, in case
@@ -906,9 +913,9 @@ R2 is at stage S2: `openloopd` owns the headset and plays the app's sound in it.
   restarts `openloopd` only when its binary or plist changed, so the headset's link survives
   relaunching an app.
 - On Linux `scripts/openloopd.sh` hands over to `scripts/openloopd-linux.sh`, which installs
-  `openloopd` into `~/.local/state/openloop/` as the systemd user service `openloopd.service`,
-  logging to `~/.local/state/openloop/logs/openloopd.log` (see
-  [Runtime ↔ openloopd](#runtime--openloopd)). There it captures no app's sound, the tap being Core
+  `openloopd` into `$XDG_STATE_HOME/openloop/` (`~/.local/state/openloop/` when `XDG_STATE_HOME`
+  is unset) as the systemd user service `openloopd.service`, logging to `logs/openloopd.log` there
+  (see [Runtime ↔ openloopd](#runtime--openloopd)). There it captures no app's sound, the tap being Core
   Audio's, and with no runtime it streams no app. Its tests pass on Linux and it has run as the
   installed service, but no headset has yet linked to it.
 

@@ -128,7 +128,7 @@ Pre-release. Build from source. Planned work is tracked in the repository's
   drives, makes pictures of photos, movies and songs, and plays movies and songs to the headset,
   only ever reading them; the Quest app browses them, shows photos and movies on a screen, and
   plays music with its album art and a visualizer. openloopd's side is tested against a fake
-  headset and the app's on the host; the app's has not yet run on a headset.
+  headset and the app on the host; the app has not yet run on a headset.
 
 ### Not yet
 
@@ -213,15 +213,20 @@ On the Mac:
 - An Apple Development signing certificate for openloopd. Xcode creates one under Settings >
   Accounts > Manage Certificates.
 - For the Quest app: the Android SDK with platform-tools, build-tools, an `android-NN` platform
-  and the NDK, in `~/Library/Android/sdk` or at `ANDROID_HOME`; a Java runtime, which
-  `apksigner` needs; and the Android debug keystore, `~/.android/debug.keystore`.
+  and the NDK, in `~/Library/Android/sdk` or at `ANDROID_HOME`; a JDK, with `java` and
+  `keytool` on your `PATH`, which `apksigner` and the debug keystore need; and the Android debug
+  keystore, `~/.android/debug.keystore` (`scripts/quest-apk.sh` makes it with `keytool` when there
+  is none).
 - Optional: Godot 4.7 or later as `godot` on your `PATH` for the Godot example, and
   `bindgen-cli` to regenerate the OpenXR bindings.
 
 On Linux only openloopd and the Quest app build so far, since the runtime is macOS only: Rust as
 above, systemd for openloopd's user service, and for the Quest app the same Android SDK, in
-`~/Android/Sdk` or at `ANDROID_HOME`, and a Java runtime (`scripts/quest-apk.sh` makes the debug
-keystore when there is none).
+`~/Android/Sdk` or at `ANDROID_HOME`, `cmake` and `ninja` for its Khronos loader, and a JDK with
+`java` and `keytool` on your `PATH` (`scripts/quest-apk.sh` makes the debug keystore with
+`keytool` when there is none). openloopd on Linux also wants `ffmpeg` (with `ffprobe`) for the
+media library and for library app icons that are not PNG; without it only PNG icons show. The steps
+in [Build and run](#build-and-run) are for macOS; Linux has its own, in [On Linux](#on-linux).
 
 On the headset:
 
@@ -231,7 +236,8 @@ On the headset:
 
 ## Build and run
 
-The commands below run from the root of a clone of this repository.
+The commands below run from the root of a clone of this repository. Steps 1 to 6 are for macOS;
+on Linux, see [On Linux](#on-linux).
 
 ### 1. Install the tools
 
@@ -378,6 +384,26 @@ the Mac, keep `OPENLOOP_AUDIO=off` in your environment, for example in your shel
 launchd plist from the environment, so a setting given only to `install` is dropped, and
 openloopd restarted without it, the next time `scripts/run.sh` runs.
 
+### On Linux
+
+Only openloopd and the Quest app build on Linux, and no app streams from it yet: the runtime,
+`scripts/run.sh`, `scripts/e2e.sh` and the audio steps are macOS only. With the tools from
+[Requirements](#requirements):
+
+```sh
+git clone --recurse-submodules https://github.com/sosweetham/openloop.git
+cd openloop
+rustup target add aarch64-linux-android
+cargo build -p openloopd               # openloopd, into target/debug
+cargo test -p openloopd                # its tests, against a fake headset
+./scripts/openloopd.sh install         # build openloopd and start it as a systemd user service
+./scripts/quest-apk.sh --install       # build the Quest app and install it on the headset
+```
+
+Install the Android SDK packages as in [step 1](#1-install-the-tools), with the SDK in
+`~/Android/Sdk` or at `ANDROID_HOME`. openloopd needs no signing on Linux; see
+[Managing openloopd](#managing-openloopd) for its service.
+
 ## Settings
 
 openloopd keeps its own settings in `~/Library/Application Support/OpenLoop/settings.json`, which
@@ -411,7 +437,7 @@ from the app takes effect when openloopd restarts, which the app offers to do; o
 | `OPENLOOP_NCM` | `scripts/openloopd.sh install` and `ensure` (keep it set, as for `OPENLOOP_AUDIO`), which turn `off` into openloopd's `--no-ncm`; also openloopd itself, from its own environment | `on` (default) or `off`: openloopd does not listen on the headset's USB network, so the headset stays on adb (it still tries USB networking, which the Mac refuses) |
 | `OPENLOOP_WIFI` | `scripts/openloopd.sh install` and `ensure` (keep it set, as for `OPENLOOP_AUDIO`), which turn `off` into openloopd's `--no-wifi`; also openloopd itself, from its own environment | `on` (default) or `off`: openloopd serves no headset over Wi-Fi |
 | `OPENLOOP_WIFI_STATE` | openloopd | Moves the folder of its Wi-Fi key and paired headsets (default its state folder, beside the settings); for tests and a second instance |
-| `OPENLOOP_MEDIA_CACHE` | openloopd | Moves the cache of pictures made of your media (default `~/Library/Caches/OpenLoop/media`, or `$XDG_CACHE_HOME/openloop/media` on Linux) |
+| `OPENLOOP_MEDIA_CACHE` | openloopd | Moves the cache of pictures made of your media (default `~/Library/Caches/OpenLoop/media`; on Linux `$XDG_CACHE_HOME/openloop/media`, or `~/.cache/openloop/media` when `XDG_CACHE_HOME` is unset or not absolute) |
 | `OPENLOOP_MEDIA_MOUNTS` | openloopd | The folders whose subfolders are drives the headset may browse, `:`-separated (default `/Volumes` on macOS; `/run/media/$USER` and `/media/$USER` on Linux) |
 | `debug.openloop.link` | the Quest app, once when it starts: `adb shell setprop debug.openloop.link adb`, then `adb shell am force-stop openloop.quest` and open the app again | `auto` (default: USB networking when it is up, else adb, else Wi-Fi), `adb` (never USB networking: no question, nothing asked of Android), `ncm` (USB networking only, with no adb fallback: the headset waits while USB networking is down) or `wifi` (Wi-Fi only); for comparing them |
 | `OPENLOOP_INPROCESS=1` | `scripts/run.sh` | Runs the headset link inside the app, as before openloopd. Stop openloopd first (`scripts/openloopd.sh stop`). Kept for comparisons |
@@ -443,7 +469,8 @@ Every `scripts/openloopd.sh` command is safe to repeat.
 
 On Linux the same script runs openloopd as the systemd user service `openloopd.service`, with the
 same commands but `sign`, `audio-permission` and `audio-check`: `status` shows systemd's view of
-it, and its log is `~/.local/state/openloop/logs/openloopd.log`.
+it, and its log is `$XDG_STATE_HOME/openloop/logs/openloopd.log`, or
+`~/.local/state/openloop/logs/openloopd.log` when `XDG_STATE_HOME` is unset.
 
 ## Desktop app
 
@@ -580,9 +607,10 @@ shows photos and plays movies, with their subtitles, on a large screen in front 
 music with its album art and a visualizer all around you. openloopd lists the folders, sends
 pictures (a photo, a movie's poster or a frame of it, a song's album art) and plays movies and
 songs, converting what the headset cannot decode with `ffmpeg`. Install `ffmpeg` (with `ffprobe`)
-for it. It only ever reads your media: files are opened read-only, on Linux without touching
-their access times, nothing is written beside them, and hidden files and anything outside those
-places stay out of reach. The pictures it makes are kept in its own cache.
+for it. It only ever reads your media: files are opened read-only, on Linux a drive's without
+touching their access times (a home-folder file someone else owns can have its access time
+moved), nothing is written beside them, and hidden files and anything outside those places stay
+out of reach. The pictures it makes are kept in its own cache.
 
 In the menu, **Files** shows a folder ten entries at a time: point and pull the trigger on a
 folder to open it, a photo to show it, a movie or a song to play it; **Up** goes to the folder
@@ -608,8 +636,10 @@ with nothing in between. openloopd lets in only the headsets it has paired:
 
 - **Pair over USB:** link the headset up over USB once, and it is paired from then on.
 - **Or at the computer:** open OpenLoop in the headset, then run `openloopd wifi pair` (with the
-  alias from [App library](#app-library)). It pairs the headset that was just refused, or, if none
-  was, the next one to connect in the next two minutes.
+  alias from [App library](#app-library)). It pairs the headset refused in the last ten minutes,
+  or, if none was, the next one to connect in the next two minutes. If several were refused in
+  that time it pairs none and lists them: choose one, as `openloopd wifi` shows them, and run
+  `openloopd wifi pair KEY` with the start of its key.
 
 ```sh
 openloopd wifi                 # this computer's key and address, and the headsets paired and refused
@@ -621,8 +651,10 @@ The headset prefers USB: it uses Wi-Fi only when neither USB networking nor adb 
 moves onto USB networking when that comes up. It finds the computer over mDNS, or at the address
 the computer gave it over USB.
 
-A firewall must let UDP port 47801 in. With ufw on Linux, run `sudo ufw allow 47801/udp`;
-`scripts/openloopd.sh install` and `openloopd wifi` say so when ufw keeps it out. On macOS, allow
+A firewall must let in the UDP port `openloopd wifi` shows: 47801 unless `wifi_port` (see
+[Settings](#settings)) says otherwise or that port is taken, when openloopd takes any free one.
+With ufw on Linux, run `sudo ufw allow PORT/udp` with that port; `scripts/openloopd.sh install`
+and `openloopd wifi` say so when ufw keeps it out. On macOS, allow
 openloopd on the local network if it asks (System Settings › Privacy & Security › Local Network).
 See [Wi-Fi](docs/ARCHITECTURE.md#wi-fi).
 
