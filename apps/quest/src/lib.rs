@@ -1,6 +1,6 @@
 //! OpenLoop's headset client for Meta Quest. See `docs/ARCHITECTURE.md` § Quest client. Only
-//! `route`, `library`, `macs`, `media`, `menu`, `pictures`, `pointer`, `scope`, `screen`, `stats`
-//! and `ui` build off Android, so their tests run on the host.
+//! `route`, `hall`, `library`, `macs`, `media`, `menu`, `pictures`, `pointer`, `scope`, `screen`,
+//! `stats` and `ui` build off Android, so their tests run on the host.
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
 #[cfg(target_os = "android")]
@@ -15,6 +15,7 @@ mod decoder;
 mod device;
 #[cfg(target_os = "android")]
 mod egl;
+mod hall;
 #[cfg(target_os = "android")]
 mod headset;
 mod library;
@@ -39,6 +40,8 @@ mod route;
 mod scope;
 mod screen;
 mod stats;
+#[cfg(target_os = "android")]
+mod theatre;
 mod ui;
 #[cfg(target_os = "android")]
 mod usbnet;

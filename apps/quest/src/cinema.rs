@@ -1,8 +1,10 @@
-//! The screen photos and movies are shown on, and a movie's subtitles, as quad layers before the
-//! wearer (docs/ARCHITECTURE.md § Media). A photo is drawn into the screen's swapchain once, and
-//! a movie's picture each time a new one is due; the compositor shows the last image released.
+//! The screen photos and movies are shown on, and a movie's subtitles, as quad or cylinder layers
+//! before the wearer (docs/ARCHITECTURE.md § Media). A photo is drawn into the screen's swapchain
+//! once, and a movie's picture each time a new one is due; the compositor shows the last image
+//! released. The picture's glow, its colour by thirds, follows it for the theatre to be lit by.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use glow::HasContext;
 use openloop_protocol::{ClientTime, MediaClock, MediaStarted, Pose};
@@ -12,12 +14,42 @@ use crate::media::{Media, Unit};
 use crate::movie::Movie;
 use crate::panel::Panel;
 use crate::pictures::Picture;
-use crate::render::Renderer;
-use crate::screen::{self, CAPTION_PIXELS};
+use crate::render::{Renderer, VERTEX, program};
+use crate::screen::{self, CAPTION_PIXELS, Layout, View};
 use crate::ui::Canvas;
 use crate::video::VideoTexture;
 
 const GL_SRGB8_ALPHA8: u32 = 0x8C43;
+/// The glow's texels: the picture's thirds, left to right.
+const GLOW_TEXELS: i32 = 3;
+/// The glow follows the picture over about this long, so that a cut does not flash the hall.
+const GLOW_FOLLOW_S: f32 = 0.25;
+
+// Each texel of the glow is the mean of a grid over its third of the picture, in linear light.
+// `{sampler}` and `{fetch}` take a movie's external texture or a photo's sRGB one.
+const GLOW: &str = r#"#version 300 es
+{extension}
+precision highp float;
+uniform {sampler} u_picture;
+// The picture in the texture: its offset and its size, in texture coordinates.
+uniform vec4 u_rect;
+out vec4 color;
+vec3 to_linear(vec3 c) {
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));
+}
+void main() {
+    float third = floor(gl_FragCoord.x);
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < 6; i++) {
+        for (int j = 0; j < 4; j++) {
+            vec2 at = vec2((third + (float(i) + 0.5) / 6.0) / 3.0, (float(j) + 0.5) / 4.0);
+            vec3 c = texture(u_picture, u_rect.xy + at * u_rect.zw).rgb;
+            sum += {fetch};
+        }
+    }
+    color = vec4(sum / 24.0, 1.0);
+}
+"#;
 
 /// The screen's swapchain, the size of what it shows.
 struct Surface {
@@ -99,13 +131,151 @@ impl Showing {
     }
 }
 
+/// The picture's colour by thirds, kept in a tiny texture that each new look blends into.
+struct Glow {
+    texture: glow::Texture,
+    framebuffer: glow::Framebuffer,
+    movie: glow::Program,
+    movie_rect: Option<glow::UniformLocation>,
+    photo: glow::Program,
+    last: Option<Instant>,
+}
+
+impl Glow {
+    fn new(gl: &glow::Context) -> Result<Self, String> {
+        let source = |sampler: &str, extension: &str, fetch: &str| {
+            GLOW.replace("{sampler}", sampler)
+                .replace("{extension}", extension)
+                .replace("{fetch}", fetch)
+        };
+        // SAFETY: the GLES context is current.
+        unsafe {
+            let texture = gl.create_texture()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.tex_storage_2d(glow::TEXTURE_2D, 1, GL_SRGB8_ALPHA8, GLOW_TEXELS, 1);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            let framebuffer = gl.create_framebuffer()?;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(texture),
+                0,
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            let movie = program(
+                gl,
+                VERTEX,
+                &source(
+                    "samplerExternalOES",
+                    "#extension GL_OES_EGL_image_external_essl3 : require",
+                    "to_linear(c)",
+                ),
+            )?;
+            let photo = program(gl, VERTEX, &source("sampler2D", "", "c"))?;
+            let glow = Self {
+                texture,
+                framebuffer,
+                movie_rect: gl.get_uniform_location(movie, "u_rect"),
+                movie,
+                photo,
+                last: None,
+            };
+            let whole = gl.get_uniform_location(photo, "u_rect");
+            gl.use_program(Some(photo));
+            gl.uniform_4_f32(whole.as_ref(), 0.0, 0.0, 1.0, 1.0);
+            glow.darken(gl);
+            Ok(glow)
+        }
+    }
+
+    /// Back to black, as before any picture.
+    fn darken(&self, gl: &glow::Context) {
+        // SAFETY: the framebuffer is complete; the context is current.
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.framebuffer));
+            gl.viewport(0, 0, GLOW_TEXELS, 1);
+            gl.clear_color(0.0, 0.0, 0.0, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+    }
+
+    /// Blends a look at `picture` in, by as much as the time since the last calls for.
+    fn follow(&mut self, gl: &glow::Context, picture: Option<Look>) {
+        let now = Instant::now();
+        let dt = self
+            .last
+            .replace(now)
+            .map_or(1.0, |at| now.duration_since(at).as_secs_f32());
+        let Some(look) = picture else {
+            return;
+        };
+        let share = 1.0 - (-dt / GLOW_FOLLOW_S).exp();
+        // SAFETY: the textures in `look` are live; the context is current.
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.framebuffer));
+            gl.viewport(0, 0, GLOW_TEXELS, 1);
+            gl.active_texture(glow::TEXTURE0);
+            match look {
+                Look::Movie(texture, [u, v, w, h]) => {
+                    gl.use_program(Some(self.movie));
+                    gl.uniform_4_f32(self.movie_rect.as_ref(), u, v, w, h);
+                    gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture));
+                }
+                Look::Photo(texture) => {
+                    gl.use_program(Some(self.photo));
+                    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                }
+            }
+            gl.enable(glow::BLEND);
+            gl.blend_color(0.0, 0.0, 0.0, share);
+            gl.blend_func(glow::CONSTANT_ALPHA, glow::ONE_MINUS_CONSTANT_ALPHA);
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            gl.disable(glow::BLEND);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+    }
+}
+
+/// What the glow looks at.
+#[derive(Clone, Copy)]
+enum Look {
+    /// The video texture, and the picture in it, `[u, v, width, height]`.
+    Movie(glow::Texture, [f32; 4]),
+    Photo(glow::Texture),
+}
+
+const GL_TEXTURE_EXTERNAL_OES: u32 = 0x8D65;
+
+/// The screen's layer, flat or curved.
+pub enum ScreenLayer<'a> {
+    Quad(xr::CompositionLayerQuad<'a, xr::OpenGlEs>),
+    Cylinder(xr::CompositionLayerCylinderKHR<'a, xr::OpenGlEs>),
+}
+
+impl<'a> ScreenLayer<'a> {
+    pub fn base(&self) -> &xr::CompositionLayerBase<'a, xr::OpenGlEs> {
+        match self {
+            Self::Quad(quad) => quad,
+            Self::Cylinder(cylinder) => cylinder,
+        }
+    }
+}
+
 pub struct Cinema {
     format: u32,
     surface: Option<Surface>,
     showing: Showing,
-    /// Where the screen stands; `None` until it is next placed before the wearer.
-    pose: Option<Pose>,
-    size_m: (f32, f32),
+    /// Where the wearer watches from; `None` until the screen is next placed before them.
+    anchor: Option<Pose>,
+    /// Of the picture on show, wide to high.
+    aspect: f32,
+    view: View,
+    /// The runtime has cylinder layers (XR_KHR_composition_layer_cylinder).
+    curves: bool,
+    glow: Glow,
     photo: Option<glow::Texture>,
     /// The photo whose texture could not be made: it is not tried again, and the screen shows
     /// what it would without it.
@@ -126,14 +296,18 @@ impl Cinema {
         renderer: &Renderer,
         video: VideoTexture,
         format: u32,
+        curves: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let (width, height) = CAPTION_PIXELS;
         Ok(Self {
             format,
             surface: None,
             showing: Showing::Nothing,
-            pose: None,
-            size_m: screen::MAX_SIZE_M,
+            anchor: None,
+            aspect: 16.0 / 9.0,
+            view: View::default(),
+            curves,
+            glow: Glow::new(&renderer.gl)?,
             photo: None,
             refused: None,
             movie: None,
@@ -204,7 +378,24 @@ impl Cinema {
 
     /// The screen goes before the wearer again the next time it shows.
     pub fn replace(&mut self) {
-        self.pose = None;
+        self.anchor = None;
+    }
+
+    /// How large, how curved and in what the screen shows from now on.
+    pub fn set_view(&mut self, view: View) {
+        self.view = view;
+    }
+
+    /// Where the screen is, while it shows.
+    pub fn layout(&self) -> Option<Layout> {
+        let anchor = self.anchor.as_ref()?;
+        self.surface.as_ref().filter(|s| s.drawn)?;
+        Some(Layout::new(anchor, self.view, self.aspect, self.curves))
+    }
+
+    /// The picture's colour by thirds, linear, in texels 0 to 2 of row 0.
+    pub fn glow(&self) -> glow::Texture {
+        self.glow.texture
     }
 
     /// Brings the screen up to date with `media` for a frame seen at `now`, placing it before
@@ -248,10 +439,16 @@ impl Cinema {
             self.draw_movie(renderer)?;
         }
         if self.showing == Showing::Nothing {
-            self.pose = None;
-        } else if self.pose.is_none() {
-            self.pose = head.map(screen::place);
+            self.anchor = None;
+        } else if self.anchor.is_none() {
+            self.anchor = head.map(screen::anchor);
         }
+        let look = match (&self.showing, self.photo, self.picture) {
+            (Showing::Photo(_), Some(photo), _) => Some(Look::Photo(photo)),
+            (Showing::Movie(_), _, Some(picture)) => Some(Look::Movie(self.video.texture, picture)),
+            _ => None,
+        };
+        self.glow.follow(&renderer.gl, look);
         let cue = match self.showing {
             Showing::Movie(_) => media.playback().and_then(|p| p.cue(now)).unwrap_or(""),
             _ => "",
@@ -304,7 +501,7 @@ impl Cinema {
                 let mut surface = Surface::new(session, self.format, size)?;
                 surface
                     .draw(|target, width, height| renderer.photo(target, width, height, texture))?;
-                self.size_m = screen::size_m(picture.aspect());
+                self.aspect = picture.aspect();
                 self.surface = Some(surface);
             }
             Showing::Movie(_) => {
@@ -313,7 +510,7 @@ impl Cinema {
                 };
                 let size = screen::texels(video.width, video.height);
                 self.surface = Some(Surface::new(session, self.format, size)?);
-                self.size_m = screen::size_m(video.width as f32 / video.height.max(1) as f32);
+                self.aspect = video.width as f32 / video.height.max(1) as f32;
                 self.draw_movie(renderer)?;
             }
         }
@@ -333,43 +530,62 @@ impl Cinema {
     }
 
     /// The screen's layer, when it has a picture and a place.
-    pub fn screen<'a>(
-        &'a self,
-        space: &'a xr::Space,
-    ) -> Option<xr::CompositionLayerQuad<'a, xr::OpenGlEs>> {
+    pub fn screen<'a>(&'a self, space: &'a xr::Space) -> Option<ScreenLayer<'a>> {
         let surface = self.surface.as_ref().filter(|s| s.drawn)?;
-        let pose = self.pose.as_ref()?;
-        let (width, height) = self.size_m;
-        Some(
-            xr::CompositionLayerQuad::new()
-                .space(space)
-                .eye_visibility(xr::EyeVisibility::BOTH)
-                .sub_image(
-                    xr::SwapchainSubImage::new()
-                        .swapchain(&surface.swapchain)
-                        .image_rect(xr::Rect2Di {
-                            offset: xr::Offset2Di { x: 0, y: 0 },
-                            extent: xr::Extent2Di {
-                                width: surface.width as i32,
-                                height: surface.height as i32,
-                            },
-                        }),
+        let layout = self.layout()?;
+        let sub_image = xr::SwapchainSubImage::new()
+            .swapchain(&surface.swapchain)
+            .image_rect(xr::Rect2Di {
+                offset: xr::Offset2Di { x: 0, y: 0 },
+                extent: xr::Extent2Di {
+                    width: surface.width as i32,
+                    height: surface.height as i32,
+                },
+            });
+        let pose = posef(&layout.pose());
+        Some(match (layout.radius_m, layout.central_angle()) {
+            (Some(radius), Some(angle)) => ScreenLayer::Cylinder(
+                xr::CompositionLayerCylinderKHR::new()
+                    .space(space)
+                    .eye_visibility(xr::EyeVisibility::BOTH)
+                    .sub_image(sub_image)
+                    .pose(pose)
+                    .radius(radius)
+                    .central_angle(angle)
+                    .aspect_ratio(layout.aspect()),
+            ),
+            _ => {
+                let (width, height) = layout.size_m;
+                ScreenLayer::Quad(
+                    xr::CompositionLayerQuad::new()
+                        .space(space)
+                        .eye_visibility(xr::EyeVisibility::BOTH)
+                        .sub_image(sub_image)
+                        .pose(pose)
+                        .size(xr::Extent2Df { width, height }),
                 )
-                .pose(posef(pose))
-                .size(xr::Extent2Df { width, height }),
-        )
+            }
+        })
     }
 
-    /// The subtitles' layer, while there is a subtitle.
-    pub fn caption<'a>(
-        &'a self,
-        space: &'a xr::Space,
-    ) -> Option<xr::CompositionLayerQuad<'a, xr::OpenGlEs>> {
+    /// The subtitles' layer, while there is a subtitle: on the screen's surface, along its
+    /// bottom.
+    pub fn caption<'a>(&'a self, space: &'a xr::Space) -> Option<ScreenLayer<'a>> {
         if self.caption_text.is_empty() {
             return None;
         }
-        let (pose, size) = screen::caption(self.pose.as_ref()?, self.size_m);
-        Some(self.caption.quad(space, posef(&pose), size))
+        let caption = self.layout()?.caption();
+        let pose = posef(&caption.pose());
+        Some(match (caption.radius_m, caption.central_angle()) {
+            (Some(radius), Some(angle)) => ScreenLayer::Cylinder(self.caption.cylinder(
+                space,
+                pose,
+                radius,
+                angle,
+                caption.aspect(),
+            )),
+            _ => ScreenLayer::Quad(self.caption.quad(space, pose, caption.size_m)),
+        })
     }
 }
 

@@ -6,12 +6,14 @@
 //! Its pages: the Mac's app library (docs/ARCHITECTURE.md § App library), which opens by itself
 //! whenever the link is up and nothing streams; the wearer's files on the Mac and what plays from
 //! them (§ Media); and the headset's settings. With the menu closed and nothing streaming, the
-//! buttons and thumbsticks step through photos and play movies and music.
+//! buttons and thumbsticks step through photos and play movies and music. The screen's size, curve
+//! and theatre are chosen on the Playing page for a movie and on the Settings page.
 //!
 //! The panel is a curved section of a cylinder around the viewer (XR_KHR_composition_layer_cylinder),
 //! or a flat quad on runtimes without that extension. The pointing controller shows a beam to the
 //! panel and a cursor where it lands (`crate::pointer`).
 
+mod controls;
 mod files;
 mod playing;
 
@@ -25,6 +27,7 @@ use crate::library::{App, Library, Notice, Request};
 use crate::media::{Intent, Media, SKIP_US};
 use crate::pointer::{self, Beam, Cursor};
 use crate::route::Route;
+use crate::screen::View;
 use crate::ui::{Canvas, Rect, Rgba};
 
 const HOLD: Duration = Duration::from_millis(700);
@@ -111,6 +114,8 @@ pub enum Command {
     ToggleSharpening,
     /// The next (1) or the previous (-1) of the music's visualizers.
     Visualizer(i8),
+    /// The screen as the wearer now wants it.
+    Screen(View),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +179,7 @@ enum Target {
     FilesNext,
     Transport(Transport),
     Progress,
+    Screen(controls::Control),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -190,6 +196,10 @@ pub struct Status {
     pub screen: bool,
     /// The music's visualizer, in [`crate::media::VISUALIZERS`].
     pub visualizer: usize,
+    /// How large and how curved the screen is, and what is around it.
+    pub view: View,
+    /// The screen can curve: the runtime has cylinder layers.
+    pub curves: bool,
 }
 
 impl Status {
@@ -507,6 +517,7 @@ impl Menu {
                     secondary.is_some(),
                     step_x,
                     step_y,
+                    status.view,
                 )
             {
                 match shortcut {
@@ -544,7 +555,7 @@ impl Menu {
             && let Some(target) = self.hover
         {
             out.buzz = Some(self.pointer);
-            self.choose(target, media, now, &mut out);
+            self.choose(target, media, status, now, &mut out);
         }
         for c in controllers.iter_mut() {
             c.buttons = 0;
@@ -607,8 +618,16 @@ impl Menu {
         }
     }
 
-    fn choose(&mut self, target: Target, media: &Media, now: Instant, out: &mut Outcome) {
+    fn choose(
+        &mut self,
+        target: Target,
+        media: &Media,
+        status: &Status,
+        now: Instant,
+        out: &mut Outcome,
+    ) {
         match target {
+            Target::Screen(control) => out.command = controls::command(control, status),
             Target::Tab(page) => self.page = page,
             Target::Setting(Item::Recenter) => {
                 out.command = Some(Command::Recenter);
@@ -728,7 +747,10 @@ impl Menu {
         let hint = match self.page {
             Page::Settings => {
                 draw_settings(c, self.hover, &status);
-                None
+                match self.hover {
+                    Some(Target::Screen(control)) => Some(controls::hint(control, &status)),
+                    _ => None,
+                }
             }
             Page::Library => {
                 let pending = self.pending.map(|p| p.request);
@@ -764,7 +786,12 @@ impl Menu {
             }
             (_, Some(hint), _) => c.text_fit(MARGIN, FOOTER_BASELINE, 22.0, room, &hint, MUTED),
             _ => {
+                let movie = media.playback().is_some_and(|p| p.is_movie());
                 let line = match self.page {
+                    Page::Playing if movie => {
+                        "With the menu closed, A pauses, the thumbstick skips and up or down sizes \
+                         the screen"
+                    }
                     Page::Playing => "With the menu closed, A pauses and the thumbstick skips",
                     _ => "Point and pull the trigger to choose  ·  hold Menu to close",
                 };
@@ -852,13 +879,22 @@ enum Shortcut {
 
 /// A photo on show steps with the thumbstick and closes with B or Y. What plays pauses and
 /// resumes with A or X, and B or Y brings its page up; the thumbstick skips back and forth in a
-/// movie and between songs, and up and down it changes the music's visualizer.
-fn shortcut(media: &Media, primary: bool, secondary: bool, across: i8, up: i8) -> Option<Shortcut> {
+/// movie and between songs, and up and down it changes the music's visualizer. Up and down make
+/// the screen of a photo or a movie larger and smaller.
+fn shortcut(
+    media: &Media,
+    primary: bool,
+    secondary: bool,
+    across: i8,
+    up: i8,
+    view: View,
+) -> Option<Shortcut> {
     if media.viewer().is_some() {
-        return match (secondary, across) {
-            (true, _) => Some(Shortcut::Media(Intent::ClosePhoto)),
-            (false, 0) => None,
-            (false, step) => Some(Shortcut::Media(Intent::Photo(step.into()))),
+        return match (secondary, across, up) {
+            (true, _, _) => Some(Shortcut::Media(Intent::ClosePhoto)),
+            (false, 0, 0) => None,
+            (false, 0, up) => controls::resized(view, up).map(Shortcut::Command),
+            (false, step, _) => Some(Shortcut::Media(Intent::Photo(step.into()))),
         };
     }
     let playback = media.playback()?;
@@ -874,7 +910,8 @@ fn shortcut(media: &Media, primary: bool, secondary: bool, across: i8, up: i8) -
         return Some(Shortcut::Open);
     }
     match (across, up, playback.is_movie()) {
-        (0, 0, _) | (0, _, true) => None,
+        (0, 0, _) => None,
+        (0, up, true) => controls::resized(view, up).map(Shortcut::Command),
         (0, up, false) => Some(Shortcut::Command(Command::Visualizer(up))),
         (step, _, true) => Some(Shortcut::Media(Intent::Skip(i64::from(step) * SKIP_US))),
         (step, _, false) if step > 0 => Some(Shortcut::Media(Intent::Control(MediaControl::Next))),
@@ -917,16 +954,39 @@ fn tab_rect(page: Page, playing: bool) -> Option<Rect> {
     Some((left + index * (w + gap), 36.0, w, 60.0))
 }
 
-/// The two switches share the middle row.
+const SETTINGS_GAP: f32 = 24.0;
+
+fn settings_row(row: f32) -> f32 {
+    CONTENT_TOP + 6.0 + row * 104.0
+}
+
+/// Two to a row: the view and the menu, the two switches; the screen's controls below.
 fn button_rect(item: Item) -> Rect {
-    let (left, width, gap) = (MARGIN, CONTENT_W, 24.0);
-    let half = (width - gap) / 2.0;
-    let row = |r: f32| CONTENT_TOP + 6.0 + r * 104.0;
+    let half = (CONTENT_W - SETTINGS_GAP) / 2.0;
+    let right = MARGIN + half + SETTINGS_GAP;
     match item {
-        Item::Recenter => (left, row(0.0), width, 88.0),
-        Item::Passthrough => (left, row(1.0), half, 88.0),
-        Item::Sharpening => (left + half + gap, row(1.0), half, 88.0),
-        Item::Close => (left, row(2.0), width, 88.0),
+        Item::Recenter => (MARGIN, settings_row(0.0), half, 88.0),
+        Item::Close => (right, settings_row(0.0), half, 88.0),
+        Item::Passthrough => (MARGIN, settings_row(1.0), half, 88.0),
+        Item::Sharpening => (right, settings_row(1.0), half, 88.0),
+    }
+}
+
+fn settings_strip() -> controls::Strip {
+    let third = (CONTENT_W - 2.0 * SETTINGS_GAP) / 3.0;
+    let at = |i: f32| {
+        (
+            MARGIN + i * (third + SETTINGS_GAP),
+            settings_row(2.0),
+            third,
+            88.0,
+        )
+    };
+    controls::Strip {
+        size: at(0.0),
+        curve: at(1.0),
+        theatre: at(2.0),
+        radius: 22.0,
     }
 }
 
@@ -988,7 +1048,8 @@ fn target_at(
         Page::Settings => ITEMS
             .iter()
             .find(|(item, _)| contains(button_rect(*item), at))
-            .map(|(item, _)| Target::Setting(*item)),
+            .map(|(item, _)| Target::Setting(*item))
+            .or_else(|| settings_strip().target_at(at)),
         Page::Files => files::target_at(media, at),
         Page::Playing => playing::target_at(media, at),
         Page::Library => {
@@ -1051,6 +1112,7 @@ fn draw_settings(c: &mut Canvas, hover: Option<Target>, status: &Status) {
         };
         c.text(x + 36.0, y + 58.0, 36.0, label, WHITE);
     }
+    settings_strip().draw(c, status, hover, 28.0);
 }
 
 fn draw_library(
@@ -1238,6 +1300,8 @@ mod tests {
             unpaired: false,
             screen: false,
             visualizer: 0,
+            view: View::default(),
+            curves: true,
         }
     }
 
@@ -1346,7 +1410,13 @@ mod tests {
         let now = Instant::now();
         let choose = |m: &mut Menu, target| {
             let mut out = Outcome::default();
-            m.choose(target, &Media::default(), now, &mut out);
+            m.choose(
+                target,
+                &Media::default(),
+                &status(true, None),
+                now,
+                &mut out,
+            );
             out.request
         };
         assert_eq!(choose(&mut m, Target::Tile(0)), Some(Request::Launch(10)));
@@ -1374,6 +1444,7 @@ mod tests {
         m.choose(
             Target::Tile(0),
             &Media::default(),
+            &status(true, None),
             Instant::now(),
             &mut Outcome::default(),
         );
@@ -1392,6 +1463,7 @@ mod tests {
         m.choose(
             Target::Stop(0),
             &Media::default(),
+            &status(true, None),
             Instant::now(),
             &mut Outcome::default(),
         );
@@ -1409,6 +1481,7 @@ mod tests {
         m.choose(
             Target::Tile(0),
             &Media::default(),
+            &status(true, None),
             Instant::now(),
             &mut Outcome::default(),
         );
@@ -1427,6 +1500,7 @@ mod tests {
         m.choose(
             Target::Tile(0),
             &Media::default(),
+            &status(true, None),
             Instant::now(),
             &mut Outcome::default(),
         );
@@ -1441,6 +1515,7 @@ mod tests {
         m.choose(
             Target::Tile(0),
             &Media::default(),
+            &status(true, None),
             start,
             &mut Outcome::default(),
         );
@@ -1981,7 +2056,7 @@ mod tests {
             entry("a.jpg", MediaKind::Image),
             entry("b.jpg", MediaKind::Image),
         ]);
-        let short = |media: &Media, a, b, x, y| shortcut(media, a, b, x, y);
+        let short = |media: &Media, a, b, x, y| shortcut(media, a, b, x, y, View::default());
         assert_eq!(short(&media, true, true, 1, 1), None, "nothing on show");
         let (now, at) = (ClientTime(0), Instant::now());
         media.act(Intent::Open(0), now, at);
@@ -1993,6 +2068,8 @@ mod tests {
             short(&media, false, true, 0, 0),
             Some(Shortcut::Media(Intent::ClosePhoto))
         );
+        let smaller = Shortcut::Command(Command::Screen(View::default().resized(-1)));
+        assert_eq!(short(&media, false, false, 0, -1), Some(smaller));
         media.started(playing(1, true), at);
         let pause = Shortcut::Media(Intent::Control(MediaControl::Pause));
         assert_eq!(short(&media, true, false, 0, 0), Some(pause));
@@ -2000,11 +2077,14 @@ mod tests {
             short(&media, false, false, -1, 0),
             Some(Shortcut::Media(Intent::Skip(-SKIP_US)))
         );
+        let larger = Shortcut::Command(Command::Screen(View::default().resized(1)));
         assert_eq!(
             short(&media, false, false, 0, 1),
-            None,
-            "a movie has no visualizer"
+            Some(larger),
+            "a movie's screen grows, as it has no visualizer"
         );
+        let largest = View::default().resized(9);
+        assert_eq!(shortcut(&media, false, false, 0, 1, largest), None);
         assert_eq!(short(&media, false, true, 0, 0), Some(Shortcut::Open));
         media.clocked(MediaClock {
             session: 1,
@@ -2087,6 +2167,71 @@ mod tests {
     }
 
     #[test]
+    fn the_screen_is_sized_curved_and_put_in_a_theatre_from_the_menu() {
+        let mut media = Media::default();
+        let at = Instant::now();
+        let lib = library(vec![]);
+        let quarter = |(x, y, w, h): Rect, right: bool| {
+            (x + w * if right { 0.75 } else { 0.25 }, y + h / 2.0)
+        };
+        let mut status = status(true, None);
+        let mut m = settled(Page::Settings, &media);
+        let choose = |m: &mut Menu, media: &Media, status: &Status, target| {
+            let mut out = Outcome::default();
+            m.choose(target, media, status, at, &mut out);
+            out.command
+        };
+        for (page, strip) in [
+            (Page::Settings, settings_strip()),
+            (Page::Playing, playing::strip()),
+        ] {
+            if page == Page::Playing {
+                media.started(playing(1, true), at);
+            }
+            let hit = |point| target_at(page, &lib, 0, &media, point);
+            let smaller = hit(quarter(strip.size, false)).unwrap();
+            let larger = hit(quarter(strip.size, true)).unwrap();
+            let curvier = hit(quarter(strip.curve, true)).unwrap();
+            let theatre = hit(centre(strip.theatre)).unwrap();
+            assert_eq!(smaller, Target::Screen(controls::Control::Smaller));
+            let view = View::default();
+            assert_eq!(
+                choose(&mut m, &media, &status, larger),
+                Some(Command::Screen(view.resized(1)))
+            );
+            assert_eq!(
+                choose(&mut m, &media, &status, curvier),
+                Some(Command::Screen(view.bent(1)))
+            );
+            assert_eq!(
+                choose(&mut m, &media, &status, theatre),
+                Some(Command::Screen(view.with_theatre(true)))
+            );
+            status.view = view.resized(-9);
+            assert_eq!(
+                choose(&mut m, &media, &status, smaller),
+                None,
+                "the smallest"
+            );
+            status.view = view;
+            status.curves = false;
+            assert_eq!(choose(&mut m, &media, &status, curvier), None, "flat only");
+            let hint = controls::hint(controls::Control::Curvier, &status);
+            assert!(hint.contains("only flat"), "{hint}");
+            status.curves = true;
+        }
+        media.started(playing(2, false), at);
+        let song = target_at(
+            Page::Playing,
+            &lib,
+            0,
+            &media,
+            centre(playing::strip().size),
+        );
+        assert_eq!(song, None, "a song has no screen");
+    }
+
+    #[test]
     fn the_playing_page_pauses_skips_and_seeks() {
         let mut media = Media::default();
         let at = Instant::now();
@@ -2109,6 +2254,7 @@ mod tests {
         m.choose(
             Target::Transport(Transport::PlayPause),
             &media,
+            &status(true, None),
             at,
             &mut out,
         );
@@ -2117,6 +2263,7 @@ mod tests {
         m.choose(
             Target::Transport(Transport::Visualizer),
             &media,
+            &status(true, None),
             at,
             &mut out,
         );
@@ -2126,7 +2273,7 @@ mod tests {
         assert_eq!(hit(quarter), Some(Target::Progress));
         m.cursor = Some(quarter);
         let mut out = Outcome::default();
-        m.choose(Target::Progress, &media, at, &mut out);
+        m.choose(Target::Progress, &media, &status(true, None), at, &mut out);
         assert_eq!(out.media, Some(Intent::SeekTo(0.25)));
         assert!(tab_rect(Page::Playing, true).is_some());
         assert_eq!(playing::clock_text(3_725_000_000), "1:02:05");

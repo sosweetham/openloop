@@ -126,8 +126,9 @@ Pre-release. Build from source. Planned work is tracked in the repository's
   against a fake headset; the Quest app builds with it but has not yet run it.
 - **Your media in the headset** (see [Media](#media)): openloopd lists your home folder and
   drives, makes pictures of photos, movies and songs, and plays movies and songs to the headset,
-  only ever reading them; the Quest app browses them, shows photos and movies on a screen, and
-  plays music with its album art and a visualizer. openloopd's side is tested against a fake
+  only ever reading them; the Quest app browses them, shows photos and movies on a screen of the
+  size and curve you choose, in a cinema hall if you like, and plays music with its album art and
+  a visualizer. openloopd's side is tested against a fake
   headset and the app on the host; the app has not yet run on a headset.
 
 ### Not yet
@@ -616,15 +617,19 @@ In the menu, **Files** shows a folder ten entries at a time: point and pull the 
 folder to open it, a photo to show it, a movie or a song to play it; **Up** goes to the folder
 above, and the thumbstick turns the pages. A song plays on through the rest of its folder.
 **Playing**, there while something plays, shows its art, where it is (pull on the bar to go
-there) and its buttons, among them the visualizer: Aurora, Bars, Nebula or Off. Opening a photo
-or a movie closes the menu; with the menu closed and no app streaming:
+there) and its buttons, among them the visualizer: Aurora, Bars, Nebula or Off. A movie's
+Playing page, and Settings for photos too, sets the screen: its **Size**, from Small to Cinema
+(a larger screen also stands further away), its **Curve**, from Flat to Wrap, and **Theatre**,
+which puts you in a dark cinema hall lit by the picture while a photo or a movie is up
+(passthrough and a song's visualizer take its place). The headset remembers them. Opening a
+photo or a movie closes the menu; with the menu closed and no app streaming:
 
 | | A photo is up | A movie plays | A song plays |
 | --- | --- | --- | --- |
 | A or X | | Pause, resume | Pause, resume |
 | B or Y | Close it | Open the menu | Open the menu |
 | Thumbstick left, right | Previous, next photo | Back, forward 10 s | Previous, next song |
-| Thumbstick up, down | | | Next, previous visualizer |
+| Thumbstick up, down | Larger, smaller screen | Larger, smaller screen | Next, previous visualizer |
 
 Recentering, from the system or the menu, brings the screen back in front of you. See
 [Media](docs/ARCHITECTURE.md#media).

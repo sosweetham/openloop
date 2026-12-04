@@ -7,14 +7,198 @@ use openloop_protocol::Pose;
 
 use crate::ui::{Canvas, Rgba};
 
-/// From the eyes to the screen.
-pub const DISTANCE_M: f32 = 2.6;
-/// The largest the screen is, wide and high.
-pub const MAX_SIZE_M: (f32, f32) = (2.8, 1.6);
-/// The screen's middle sits this far below the eyes.
+/// How large the screen is: as wide as `width_m` at most, `distance_m` ahead of the eyes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Size {
+    pub name: &'static str,
+    pub width_m: f32,
+    pub distance_m: f32,
+}
+
+/// Small to a cinema's wall. A larger screen also stands further away, so that it grows in the
+/// eye by less than it grows (44° to 71° across) and the eyes converge less on it, which is
+/// easier on them; the largest is a picture a cinema's middle rows see.
+pub const SIZES: [Size; 5] = [
+    Size {
+        name: "Small",
+        width_m: 1.6,
+        distance_m: 2.0,
+    },
+    Size {
+        name: "Medium",
+        width_m: 2.8,
+        distance_m: 2.6,
+    },
+    Size {
+        name: "Large",
+        width_m: 4.2,
+        distance_m: 3.4,
+    },
+    Size {
+        name: "Huge",
+        width_m: 6.4,
+        distance_m: 4.8,
+    },
+    Size {
+        name: "Cinema",
+        width_m: 10.0,
+        distance_m: 7.0,
+    },
+];
+/// The screen's room is this much wider than high: a 16:9 picture fills its width.
+const ROOM_ASPECT: f32 = 1.75;
+
+/// How far the screen bends around the wearer: its radius is the distance to it over `bend`, so
+/// at 1 every point of it is as far from the eyes as its middle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Curve {
+    pub name: &'static str,
+    pub bend: f32,
+}
+
+pub const CURVES: [Curve; 4] = [
+    Curve {
+        name: "Flat",
+        bend: 0.0,
+    },
+    Curve {
+        name: "Slight",
+        bend: 0.35,
+    },
+    Curve {
+        name: "Curved",
+        bend: 0.7,
+    },
+    Curve {
+        name: "Wrap",
+        bend: 1.0,
+    },
+];
+
+/// What surrounds the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Environment {
+    /// Whatever the eyes show without a screen: the placeholder, or a visualizer fading out.
+    #[default]
+    None,
+    /// A dark cinema hall lit by the picture.
+    Theatre,
+}
+
+/// The wearer's choice of screen, kept on the headset between runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct View {
+    /// In [`SIZES`].
+    pub size: usize,
+    /// In [`CURVES`].
+    pub curve: usize,
+    pub environment: Environment,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            size: 1,
+            curve: 0,
+            environment: Environment::None,
+        }
+    }
+}
+
+impl View {
+    /// `step` sizes larger, or smaller when negative, stopping at either end.
+    pub fn resized(self, step: i8) -> Self {
+        Self {
+            size: stepped(self.size, step, SIZES.len()),
+            ..self
+        }
+    }
+
+    /// `step` curves more bent, or less when negative, stopping at either end.
+    pub fn bent(self, step: i8) -> Self {
+        Self {
+            curve: stepped(self.curve, step, CURVES.len()),
+            ..self
+        }
+    }
+
+    pub fn with_theatre(self, on: bool) -> Self {
+        let environment = if on {
+            Environment::Theatre
+        } else {
+            Environment::None
+        };
+        Self {
+            environment,
+            ..self
+        }
+    }
+
+    pub fn theatre(self) -> bool {
+        self.environment == Environment::Theatre
+    }
+
+    pub fn size(self) -> Size {
+        SIZES[self.size.min(SIZES.len() - 1)]
+    }
+
+    pub fn curve(self) -> Curve {
+        CURVES[self.curve.min(CURVES.len() - 1)]
+    }
+
+    /// The view as [`View::text`] writes it: lines it cannot read keep their defaults.
+    pub fn parse(text: &str) -> Self {
+        let mut view = Self::default();
+        for (key, value) in text.lines().filter_map(|l| l.split_once('=')) {
+            let named = |names: &[&str]| {
+                names
+                    .iter()
+                    .position(|name| name.eq_ignore_ascii_case(value.trim()))
+            };
+            match key.trim() {
+                "size" => {
+                    if let Some(i) = named(&SIZES.map(|s| s.name)) {
+                        view.size = i;
+                    }
+                }
+                "curve" => {
+                    if let Some(i) = named(&CURVES.map(|c| c.name)) {
+                        view.curve = i;
+                    }
+                }
+                "environment" => match value.trim() {
+                    "theatre" => view.environment = Environment::Theatre,
+                    "none" => view.environment = Environment::None,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        view
+    }
+
+    /// One `key=value` line a choice, by name, so that a reordered table keeps the choice.
+    pub fn text(self) -> String {
+        let environment = match self.environment {
+            Environment::None => "none",
+            Environment::Theatre => "theatre",
+        };
+        format!(
+            "size={}\ncurve={}\nenvironment={environment}\n",
+            self.size().name,
+            self.curve().name
+        )
+    }
+}
+
+fn stepped(index: usize, step: i8, len: usize) -> usize {
+    index.saturating_add_signed(step.into()).min(len - 1)
+}
+
+/// The screen's middle sits this far below the eyes, where the neck rests.
 const BELOW_EYES_M: f32 = 0.05;
-/// Pictures are drawn at most this many texels on their longer side: across the screen at
-/// [`DISTANCE_M`] the display has fewer pixels than that.
+/// Pictures are drawn at most this many texels on their longer side: across even the largest
+/// screen the display has fewer pixels than that.
 pub const MAX_TEXELS: u32 = 2560;
 
 pub const CAPTION_PIXELS: (usize, usize) = (1600, 240);
@@ -22,28 +206,100 @@ const CAPTION_SIZE: f32 = 50.0;
 const CAPTION_LINE: f32 = 62.0;
 const CAPTION_LINES: usize = 3;
 const CAPTION_PAD: f32 = 18.0;
-/// Between the subtitles and the bottom of the picture.
-const CAPTION_MARGIN_M: f32 = 0.04;
+/// Between the subtitles and the bottom of the picture, of the screen's width.
+const CAPTION_MARGIN: f32 = 0.014;
 const CAPTION_INK: Rgba = [255, 255, 255, 255];
 const CAPTION_BOX: Rgba = [0, 0, 0, 170];
 
-/// Upright, facing the wearer, straight ahead of where `head` looks.
-pub fn place(head: &Pose) -> Pose {
+/// Where the wearer watches from: the eyes of `head`, upright and turned the way it looks.
+pub fn anchor(head: &Pose) -> Pose {
     let forward = Quat::from_array(head.orientation) * Vec3::NEG_Z;
     let flat = Vec3::new(forward.x, 0.0, forward.z)
         .try_normalize()
         .unwrap_or(Vec3::NEG_Z);
     let yaw = (-flat.x).atan2(-flat.z);
-    let centre = Vec3::from_array(head.position) + flat * DISTANCE_M - Vec3::Y * BELOW_EYES_M;
     Pose {
-        position: centre.to_array(),
+        position: head.position,
         orientation: Quat::from_rotation_y(yaw).to_array(),
     }
 }
 
-/// The screen for a picture `aspect` wide to high: as large as [`MAX_SIZE_M`] holds.
-pub fn size_m(aspect: f32) -> (f32, f32) {
-    let (width, height) = MAX_SIZE_M;
+/// A screen, or its subtitles, in the tracking space: upright, facing the wearer at `anchor`,
+/// its middle `distance_m` ahead, and flat or bent around them on a cylinder.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layout {
+    pub anchor: Pose,
+    pub distance_m: f32,
+    /// Across, along its curve; and high.
+    pub size_m: (f32, f32),
+    /// The height of its middle.
+    pub middle_y: f32,
+    /// Of its cylinder; `None` when flat.
+    pub radius_m: Option<f32>,
+}
+
+impl Layout {
+    /// The screen for a picture `aspect` wide to high, as large as `view` holds, before the wearer
+    /// at `anchor`. It is flat when `curves` is false: the runtime has no cylinder layers.
+    pub fn new(anchor: &Pose, view: View, aspect: f32, curves: bool) -> Self {
+        let size = view.size();
+        let bend = if curves { view.curve().bend } else { 0.0 };
+        Self {
+            anchor: *anchor,
+            distance_m: size.distance_m,
+            size_m: fit(aspect, (size.width_m, size.width_m / ROOM_ASPECT)),
+            middle_y: anchor.position[1] - BELOW_EYES_M,
+            radius_m: (bend > 0.0).then(|| size.distance_m / bend),
+        }
+    }
+
+    /// Ahead of the wearer, level.
+    pub fn forward(&self) -> Vec3 {
+        Quat::from_array(self.anchor.orientation) * Vec3::NEG_Z
+    }
+
+    /// The middle of the picture.
+    pub fn middle(&self) -> Vec3 {
+        let eyes = Vec3::from_array(self.anchor.position);
+        let ahead = eyes + self.forward() * self.distance_m;
+        Vec3::new(ahead.x, self.middle_y, ahead.z)
+    }
+
+    /// The layer's pose: the middle of a quad, or the centre of a cylinder, whose picture is on
+    /// its inside around -Z (XR_KHR_composition_layer_cylinder).
+    pub fn pose(&self) -> Pose {
+        let behind = self.radius_m.unwrap_or(0.0);
+        Pose {
+            position: (self.middle() - self.forward() * behind).to_array(),
+            orientation: self.anchor.orientation,
+        }
+    }
+
+    /// The angle a curved screen spans around its cylinder's centre.
+    pub fn central_angle(&self) -> Option<f32> {
+        self.radius_m.map(|radius| self.size_m.0 / radius)
+    }
+
+    pub fn aspect(&self) -> f32 {
+        self.size_m.0 / self.size_m.1
+    }
+
+    /// The subtitles' layer: as wide as the screen and on its surface, along its bottom.
+    pub fn caption(&self) -> Self {
+        let (width, height) = self.size_m;
+        let (pixels_w, pixels_h) = CAPTION_PIXELS;
+        let caption_h = width * pixels_h as f32 / pixels_w as f32;
+        let drop = (height / 2.0 - caption_h / 2.0 - width * CAPTION_MARGIN).max(0.0);
+        Self {
+            size_m: (width, caption_h),
+            middle_y: self.middle_y - drop,
+            ..*self
+        }
+    }
+}
+
+/// A picture `aspect` wide to high, as large as fits in `room`.
+fn fit(aspect: f32, (width, height): (f32, f32)) -> (f32, f32) {
     let aspect = if aspect.is_finite() && aspect > 0.0 {
         aspect
     } else {
@@ -66,20 +322,6 @@ pub fn texels(width: u32, height: u32) -> (u32, u32) {
     }
     let scale = |side: u32| (u64::from(side) * u64::from(MAX_TEXELS) / u64::from(longer)).max(1);
     (scale(width) as u32, scale(height) as u32)
-}
-
-/// The subtitles' layer for a screen `size` at `screen`: as wide as it, along its bottom.
-pub fn caption(screen: &Pose, (width, height): (f32, f32)) -> (Pose, (f32, f32)) {
-    let (pixels_w, pixels_h) = CAPTION_PIXELS;
-    let caption_h = width * pixels_h as f32 / pixels_w as f32;
-    let down = Quat::from_array(screen.orientation) * Vec3::NEG_Y;
-    let drop = (height / 2.0 - caption_h / 2.0 - CAPTION_MARGIN_M).max(0.0);
-    let centre = Vec3::from_array(screen.position) + down * drop;
-    let pose = Pose {
-        position: centre.to_array(),
-        orientation: screen.orientation,
-    };
-    (pose, (width, caption_h))
 }
 
 /// Paints `text` as subtitles onto `canvas`, which is [`CAPTION_PIXELS`] at a scale of 1: its
@@ -152,21 +394,23 @@ mod tests {
         a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4)
     }
 
-    #[test]
-    fn the_screen_stands_ahead_of_the_head_upright_and_facing_it() {
+    fn head_turned_left_and_tilted() -> Pose {
         let turned =
             Quat::from_rotation_y(std::f32::consts::FRAC_PI_2) * Quat::from_rotation_x(0.4);
-        let head = Pose {
+        Pose {
             position: [1.0, 1.6, 2.0],
             orientation: turned.to_array(),
-        };
-        let screen = place(&head);
+        }
+    }
+
+    #[test]
+    fn the_screen_stands_ahead_of_the_head_upright_and_facing_it() {
+        let anchor = anchor(&head_turned_left_and_tilted());
+        let screen = Layout::new(&anchor, View::default(), 16.0 / 9.0, true);
+        let pose = screen.pose();
         // Turned left a quarter: ahead is -X, whatever the pitch.
-        assert!(close(
-            screen.position,
-            [1.0 - DISTANCE_M, 1.6 - BELOW_EYES_M, 2.0]
-        ));
-        let facing = Quat::from_array(screen.orientation);
+        assert!(close(pose.position, [1.0 - 2.6, 1.6 - BELOW_EYES_M, 2.0]));
+        let facing = Quat::from_array(pose.orientation);
         assert!(
             close((facing * Vec3::Z).to_array(), [1.0, 0.0, 0.0]),
             "towards the head"
@@ -175,15 +419,92 @@ mod tests {
             close((facing * Vec3::Y).to_array(), [0.0, 1.0, 0.0]),
             "upright"
         );
+        assert_eq!(screen.radius_m, None);
+        assert_eq!(screen.central_angle(), None);
     }
 
     #[test]
-    fn the_screen_fits_the_picture_into_its_largest_size() {
-        let (w, h) = size_m(16.0 / 9.0);
+    fn the_screen_fits_the_picture_into_its_size() {
+        let anchor = anchor(&head_turned_left_and_tilted());
+        let at = |aspect| Layout::new(&anchor, View::default(), aspect, true).size_m;
+        let (w, h) = at(16.0 / 9.0);
         assert!((w - 2.8).abs() < 1e-4 && (h - 1.575).abs() < 1e-4);
-        let (w, h) = size_m(2.0 / 3.0);
+        let (w, h) = at(2.0 / 3.0);
         assert!((h - 1.6).abs() < 1e-4 && (w - 1.6 * 2.0 / 3.0).abs() < 1e-4);
-        assert_eq!(size_m(f32::NAN), size_m(16.0 / 9.0));
+        assert_eq!(at(f32::NAN), at(16.0 / 9.0));
+    }
+
+    #[test]
+    fn larger_screens_stand_further_away_and_grow_in_the_eye_by_less() {
+        let degrees = |s: &Size| 2.0 * (s.width_m / 2.0 / s.distance_m).atan().to_degrees();
+        for pair in SIZES.windows(2) {
+            assert!(pair[1].width_m > pair[0].width_m);
+            assert!(pair[1].distance_m > pair[0].distance_m);
+            assert!(degrees(&pair[1]) > degrees(&pair[0]));
+        }
+        let (least, most) = (degrees(&SIZES[0]), degrees(&SIZES[SIZES.len() - 1]));
+        assert!((40.0..50.0).contains(&least), "{least}");
+        assert!((65.0..75.0).contains(&most), "{most}");
+        assert_eq!(View::default().size().name, "Medium");
+    }
+
+    #[test]
+    fn a_curved_screen_keeps_its_middle_and_width_on_a_cylinder_around_the_wearer() {
+        let head = Pose {
+            position: [0.0, 1.2, 0.0],
+            orientation: Quat::IDENTITY.to_array(),
+        };
+        let anchor = anchor(&head);
+        for (curve, bend) in CURVES.iter().enumerate().skip(1).map(|(i, c)| (i, c.bend)) {
+            for (size, table) in SIZES.iter().enumerate() {
+                let view = View {
+                    size,
+                    curve,
+                    environment: Environment::None,
+                };
+                let screen = Layout::new(&anchor, view, 16.0 / 9.0, true);
+                let radius = screen.radius_m.unwrap();
+                let distance = table.distance_m;
+                assert!((radius - distance / bend).abs() < 1e-4);
+                let angle = screen.central_angle().unwrap();
+                assert!(
+                    (angle * radius - screen.size_m.0).abs() < 1e-4,
+                    "arc is the width"
+                );
+                assert!(angle < std::f32::consts::PI, "{angle}");
+                // The cylinder's -Z, the middle of the picture, is the screen's middle.
+                let centre = Vec3::from_array(screen.pose().position);
+                let middle = centre + Vec3::NEG_Z * radius;
+                assert!(close(middle.to_array(), [0.0, 1.15, -distance]));
+            }
+        }
+        let wrap = Layout::new(&anchor, View::default().bent(10), 1.0, true);
+        assert!(
+            close(wrap.pose().position, [0.0, 1.15, 0.0]),
+            "around the eyes"
+        );
+        let flat = Layout::new(&anchor, View::default().bent(10), 1.0, false);
+        assert_eq!(flat.radius_m, None, "no cylinder layers");
+    }
+
+    #[test]
+    fn the_view_steps_within_its_tables_and_survives_a_restart() {
+        let view = View::default();
+        assert_eq!(view.resized(-5).size, 0);
+        assert_eq!(view.resized(9).size, SIZES.len() - 1);
+        assert_eq!(view.bent(-1).curve, 0);
+        assert_eq!(view.bent(9).curve, CURVES.len() - 1);
+        for view in [
+            View::default(),
+            View::default().resized(3).bent(2).with_theatre(true),
+            View::default().resized(-1).bent(1),
+        ] {
+            assert_eq!(View::parse(&view.text()), view, "{}", view.text());
+        }
+        assert_eq!(View::parse(""), View::default());
+        let odd = View::parse("size=Colossal\ncurve=wrap\nnonsense\nenvironment=moon\n");
+        assert_eq!(odd, View::default().bent(3));
+        assert!(View::default().with_theatre(true).theatre());
     }
 
     #[test]
@@ -195,15 +516,26 @@ mod tests {
     }
 
     #[test]
-    fn subtitles_run_along_the_bottom_of_the_screen() {
-        let screen = Pose {
-            position: [0.0, 1.5, -2.6],
+    fn subtitles_run_along_the_bottom_of_the_screen_on_its_surface() {
+        let head = Pose {
+            position: [0.0, 1.55, 0.0],
             orientation: Quat::IDENTITY.to_array(),
         };
-        let (pose, (w, h)) = caption(&screen, (2.8, 1.575));
-        assert!((w - 2.8).abs() < 1e-4 && (h - 0.42).abs() < 1e-4);
-        let bottom = pose.position[1] - h / 2.0;
-        assert!((bottom - (1.5 - 1.575 / 2.0 + CAPTION_MARGIN_M)).abs() < 1e-4);
+        let anchor = anchor(&head);
+        for curve in 0..CURVES.len() {
+            let view = View::default().bent(curve as i8);
+            let screen = Layout::new(&anchor, view, 16.0 / 9.0, true);
+            let caption = screen.caption();
+            let (w, h) = caption.size_m;
+            assert!((w - 2.8).abs() < 1e-4 && (h - 0.42).abs() < 1e-4);
+            let bottom = caption.middle_y - h / 2.0;
+            let margin = 2.8 * CAPTION_MARGIN;
+            assert!((bottom - (1.5 - 1.575 / 2.0 + margin)).abs() < 1e-4);
+            assert_eq!(caption.radius_m, screen.radius_m, "the same cylinder");
+            assert_eq!(caption.central_angle(), screen.central_angle());
+            let (a, b) = (caption.pose().position, screen.pose().position);
+            assert!((a[0] - b[0]).abs() < 1e-5 && (a[2] - b[2]).abs() < 1e-5);
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 use openloop_protocol::{ClientTime, MediaControl, VideoCodec};
 
+use super::controls::{self, Strip};
 use super::files::{draw_picture, film_icon, note_icon, play_triangle};
 use super::{
     BUTTON, HOVER, LAYOUT, MARGIN, MUTED, NOTICE, STOP, STOP_HOVER, Status, Target, Transport,
@@ -14,12 +15,28 @@ use crate::pointer;
 use crate::ui::{Canvas, Rect, Rgba};
 
 const ART: Rect = (MARGIN, 160.0, 300.0, 300.0);
+/// A movie's picture is wide, and the screen's size and curve go below it.
+const MOVIE_ART: Rect = (MARGIN, 160.0, 300.0, 169.0);
 const TEXT_X: f32 = MARGIN + 328.0;
 const TEXT_W: f32 = LAYOUT.0 - MARGIN - TEXT_X;
 const BAR_Y: f32 = 352.0;
 /// Where pointing seeks: the bar and a little above and below it.
 pub(super) const PROGRESS: Rect = (TEXT_X, BAR_Y - 18.0, TEXT_W, 44.0);
 const ROW_Y: f32 = 406.0;
+/// Where the theatre's switch goes for a movie, and the visualizer's for a song.
+const SIDE_X: f32 = TEXT_X + 368.0;
+
+/// A movie's screen controls: the steppers under its picture, the switch at the end of its
+/// buttons.
+pub(super) fn strip() -> Strip {
+    let pill = |y: f32| (MARGIN, y, ART.2, 56.0);
+    Strip {
+        size: pill(ROW_Y - 62.0),
+        curve: pill(ROW_Y + 14.0),
+        theatre: (SIDE_X, ROW_Y + 14.0, LAYOUT.0 - MARGIN - SIDE_X, 56.0),
+        radius: 28.0,
+    }
+}
 
 /// The buttons a movie or a song has, with where they are.
 pub(super) fn buttons(movie: bool) -> Vec<(Transport, Rect)> {
@@ -37,10 +54,9 @@ pub(super) fn buttons(movie: bool) -> Vec<(Transport, Rect)> {
     });
     row.push((Transport::Stop, round(276.0, 72.0)));
     if !movie {
-        let x = TEXT_X + 368.0;
         row.push((
             Transport::Visualizer,
-            (x, ROW_Y + 14.0, LAYOUT.0 - MARGIN - x, 56.0),
+            (SIDE_X, ROW_Y + 14.0, LAYOUT.0 - MARGIN - SIDE_X, 56.0),
         ));
     }
     row
@@ -72,6 +88,11 @@ pub(super) fn target_at(media: &Media, at: (f32, f32)) -> Option<Target> {
     if playback.duration_us > 0 && contains(PROGRESS, at) {
         return Some(Target::Progress);
     }
+    if playback.is_movie()
+        && let Some(target) = strip().target_at(at)
+    {
+        return Some(target);
+    }
     buttons(playback.is_movie())
         .into_iter()
         .find(|(_, rect)| contains(*rect, at))
@@ -94,6 +115,7 @@ pub(super) fn hint(media: &Media, status: &Status, target: Target) -> Option<Str
             let next = VISUALIZERS[(status.visualizer + 1) % VISUALIZERS.len()];
             format!("Switch the visualizer to {next}")
         }
+        Target::Screen(control) => controls::hint(control, status),
         _ => return None,
     };
     Some(text)
@@ -135,17 +157,21 @@ pub(super) fn draw(
     for (transport, rect) in buttons(playback.is_movie()) {
         draw_button(c, transport, rect, hover, playback, status);
     }
+    if playback.is_movie() {
+        strip().draw(c, status, hover, 22.0);
+    }
 }
 
 fn draw_art(c: &mut Canvas, playback: &Playback) {
-    let (x, y, w, h) = ART;
+    let area = if playback.is_movie() { MOVIE_ART } else { ART };
+    let (x, y, w, h) = area;
     if let Some(art) = &playback.art {
-        draw_picture(c, ART, art, true);
+        draw_picture(c, area, art, true);
         return;
     }
     c.rounded_rect(x, y, w, h, 20.0, ink(playback.palette[0], 0.3));
     let middle = (x + w / 2.0, y + h / 2.0);
-    let glow = w * 0.36;
+    let glow = w.min(h) * 0.36;
     let (gx, gy) = middle;
     c.rounded_rect(
         gx - glow,
@@ -156,7 +182,7 @@ fn draw_art(c: &mut Canvas, playback: &Playback) {
         ink(playback.palette[1], 0.45),
     );
     if playback.is_movie() {
-        film_icon(c, middle, 150.0);
+        film_icon(c, middle, 110.0);
     } else {
         note_icon(c, middle, 150.0, WHITE);
     }

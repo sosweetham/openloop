@@ -525,22 +525,45 @@ playback has its own.
   holds `ffmpeg` where it is. A song is followed by the rest of its folder's. `ControlMedia`
   pauses, resumes, seeks, skips and stops, and `MediaEnded` ends the session, with a note when it
   did not just end. A link going down stops whatever plays.
-- **The headset's side** (`apps/quest/src/media.rs` and the menu's Files and Playing pages;
-  `cinema.rs`, `movie.rs` and `visualizer.rs` on Android). The menu's Files page lists a folder
+- **The headset's side** (`apps/quest/src/media.rs`, `screen.rs`, `hall.rs` and the menu's Files,
+  Playing and Settings pages; `cinema.rs`, `movie.rs`, `visualizer.rs` and `theatre.rs` on
+  Android). The menu's Files page lists a folder
   ten entries at a time, opening in the home folder, and asks for the thumbnails of the page on
   show and the next, at most 12 at a time; JPEGs are decoded on a thread of their own, never the
   network's or the render thread's, and what the menu asks for is written by another, so the
-  render thread never waits on the link. Photos and movies go on a screen of their own, a quad
-  layer 2.6 m ahead and at most 2.8 × 1.6 m, which the menu opens below; a photo stays up while
-  the next one comes. A movie's pieces are put back together into access units, which MediaCodec
+  render thread never waits on the link. Photos and movies go on a screen of their own, which the
+  menu opens below; a photo stays up while the next one comes. The wearer picks its size, its curve
+  and a theatre around it on the Playing page of a movie or on the Settings page, or sizes it with
+  the thumbstick, and the headset keeps the choice in the app's storage (`screen`, by name, written
+  off the render thread). Five sizes run from Small, 1.6 m wide at 2 m, to Cinema, 10 m wide at
+  7 m: a larger screen also stands further away, so it grows in the eye by less than it grows (44°
+  to 71° across) and the eyes converge less on it. Its middle stays just below the eyes. Four curves
+  run from Flat, a quad layer, to Wrap, a cylinder layer (XR_KHR_composition_layer_cylinder)
+  centred on the eyes; in between the cylinder's radius is the distance over 0.35 or 0.7. The
+  picture keeps its width as the arc, and the screen's middle stays where it was. Without cylinder
+  layers the screen is always flat. A movie's pieces are put back together into access units, which MediaCodec
   decodes into an `AImageReader`; each picture is held until the media clock comes to it and only
   then released to the reader, so the reader's newest image is the one to show. A picture is
   released half a display frame before the render thread's measured lead, so it is seen within
   half a frame of its time; of several due at once only the newest is shown. Pictures that come
   before their segment's first clock are the run-up from the keyframe, and are let go as they
   come so that the decoder never runs out of buffers. A new segment flushes the decoder, and the
-  parameter sets go in front of the next keyframe. Subtitles are a second quad along the bottom
-  of the picture. While a song plays, the Playing page shows its album art, and unless the stream
+  parameter sets go in front of the next keyframe. Subtitles are a second layer on the screen's
+  own plane or cylinder, along the bottom of the picture.
+  The theatre is drawn like the visualizers, into 70% of each eye's swapchain, fading in and out
+  over the same 1.2 s, while a photo or a movie shows and neither the stream, passthrough nor a
+  song's visualizer does: `theatre.frag` intersects each eye's rays with a cinema hall laid out
+  around the screen by `hall.rs`. The wall behind the screen is black velvet; the rows of seats
+  step down towards the screen, steeply enough that no seat rises into the line from the eyes to
+  the bottom of the picture (the screen is a layer over the hall, so a seat there would show
+  through it), and up behind the wearer, whose own seat is left out. Larger screens get a larger
+  hall with more rows. The hall's planes and steps are intersected exactly and only the seats are
+  sphere-traced, inside each row's box; a near miss covers part of the pixel, so their edges are
+  smooth, and patterns finer than a pixel fade out. It is lit by the picture: every frame a draw
+  into a 3 × 1 sRGB texture averages 24 taps of each third of the movie's or photo's texture and
+  blends them in with a 0.25 s time constant, and the shader lights the hall from those thirds as
+  three rectangular lights, with a little bounce, dim sconces along the side walls and step
+  lights at the aisles. Nothing is read back to the CPU. While a song plays, the Playing page shows its album art, and unless the stream
   or passthrough is up the eyes show a visualizer (Aurora, Bars or Nebula): a fragment shader
   draws the world around the wearer in each eye from its located view, in the album art's colours,
   moving with a 32-band spectrum of what the headset plays, tapped in the audio callback without

@@ -14,10 +14,10 @@ use openloop_protocol::{
 use openxr as xr;
 
 use crate::audio::{Audio, Granted};
-use crate::cinema::Cinema;
+use crate::cinema::{Cinema, ScreenLayer};
 use crate::decoder::Decoder;
 use crate::egl::Egl;
-use crate::media::{Assembler, Media, VISUALIZERS};
+use crate::media::{Assembler, Media, Playback, VISUALIZERS};
 use crate::menu::{self, Command, Menu, Shape, Status};
 use crate::net::{Event, Net, now_ns};
 use crate::panel::Panel;
@@ -27,7 +27,9 @@ use crate::pointer;
 use crate::render::Renderer;
 use crate::route::Foreground;
 use crate::scope::{Scope, Spectrum, WINDOW};
+use crate::screen::{Layout, View as ScreenView};
 use crate::stats::{AudioTotals, Counters};
+use crate::theatre::Theatre;
 use crate::ui::Canvas;
 use crate::video::VideoTexture;
 use crate::visualizer::{Scene, Visualizer};
@@ -40,6 +42,8 @@ const PREFERRED_REFRESH: f32 = 90.0;
 const FADE_S: f32 = 1.2;
 /// The visualizers' clock wraps around, so that it keeps its precision.
 const SCENE_TIME_S: f32 = 3600.0;
+/// In the app's own storage: the wearer's choice of screen, as `screen::View::text` writes it.
+const SCREEN_FILE: &str = "screen";
 
 struct Eye {
     swapchain: xr::Swapchain<xr::OpenGlEs>,
@@ -196,6 +200,13 @@ pub struct Headset {
     fade: f32,
     /// The scene and colours last shown, kept while it fades out.
     scene: (i32, [Colour; 3]),
+    theatre: Theatre,
+    /// How far the theatre has faded in, 0..1.
+    theatre_fade: f32,
+    /// The screen the theatre was last drawn around, kept while it fades out.
+    hall: Option<Layout>,
+    /// Writes the wearer's choice of screen to the app's storage, off the render thread.
+    keeper: Option<std::sync::mpsc::Sender<String>>,
     started: Instant,
     last_frame: Option<Instant>,
     // Declared last so it is dropped after the session that uses it.
@@ -374,18 +385,23 @@ impl Headset {
         let screen_video = VideoTexture::new(&egl, &gl)?;
         let renderer = Renderer::new(gl)?;
         let visualizer = Visualizer::new(&renderer.gl)?;
-        let cinema = Cinema::new(&session, &renderer, screen_video, format)?;
+        let theatre = Theatre::new(&renderer.gl)?;
+        let curves = instance.exts().khr_composition_layer_cylinder.is_some();
+        let mut cinema = Cinema::new(&session, &renderer, screen_video, format, curves)?;
+        let screen_file = data.as_ref().map(|dir| dir.join(SCREEN_FILE));
+        let screen_view = screen_file
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map_or_else(ScreenView::default, |text| ScreenView::parse(&text));
+        cinema.set_view(screen_view);
+        let keeper = screen_file.map(keeper);
         let panel = Panel::new(&session, &renderer.gl, format, menu::PIXELS)?;
         let beam = Panel::new(&session, &renderer.gl, format, pointer::BEAM_TEXELS)?;
         let (beam_width, beam_height) = pointer::BEAM_TEXELS;
         let mut picture = Canvas::with_font(beam_width, beam_height, 1.0, None);
         pointer::paint_beam(&mut picture.pixels, pointer::BEAM_TEXELS);
         beam.upload(&renderer.gl, &picture);
-        let shape = if instance.exts().khr_composition_layer_cylinder.is_some() {
-            Shape::Curved
-        } else {
-            Shape::Flat
-        };
+        let shape = if curves { Shape::Curved } else { Shape::Flat };
         log::info!("menu panel: {shape:?}");
         let (packets, playout) = openloop_playout::new(openloop_playout::Config::default());
         let playing = playout.clone();
@@ -441,6 +457,8 @@ impl Headset {
                 unpaired: false,
                 screen: false,
                 visualizer: 0,
+                view: screen_view,
+                curves,
             },
             passthrough: None,
             view_space,
@@ -478,6 +496,10 @@ impl Headset {
             granted,
             fade: 0.0,
             scene: (0, pictures::DEFAULT_PALETTE),
+            theatre,
+            theatre_fade: 0.0,
+            hall: None,
+            keeper,
             started: Instant::now(),
             last_frame: None,
             _egl: egl,
@@ -734,8 +756,17 @@ impl Headset {
                 })
             }
         };
-        let visualize = self.listen();
-        let eased = self.fade * self.fade * (3.0 - 2.0 * self.fade);
+        let now = Instant::now();
+        let dt = self
+            .last_frame
+            .replace(now)
+            .map_or(0.0, |at| now.duration_since(at).as_secs_f32())
+            .min(0.1);
+        let visualize = self.listen(dt);
+        let theatre = self.theatre_shows(dt);
+        let eased = ease(self.fade);
+        let theatre_fade = ease(self.theatre_fade);
+        let glow = self.cinema.glow();
         let scene = Scene {
             mode: self.scene.0,
             time: self.started.elapsed().as_secs_f32() % SCENE_TIME_S,
@@ -757,6 +788,16 @@ impl Headset {
                     self.picture,
                     index,
                 );
+            } else if let Some(hall) = &theatre {
+                self.theatre.draw(
+                    &self.renderer,
+                    target,
+                    size,
+                    &views[index],
+                    hall,
+                    glow,
+                    theatre_fade,
+                );
             } else if visualize {
                 self.visualizer
                     .draw(&self.renderer, target, size, &views[index], &scene);
@@ -770,10 +811,12 @@ impl Headset {
             .iter()
             .zip(&views)
             .map(|(eye, view)| {
-                let (width, height) = if visualize && self.shown.is_none() {
-                    Visualizer::extent((eye.width, eye.height))
-                } else {
-                    (eye.width, eye.height)
+                let full = (eye.width, eye.height);
+                let (width, height) = match (self.shown, &theatre) {
+                    (Some(_), _) => full,
+                    (None, Some(_)) => Theatre::extent(full),
+                    (None, None) if visualize => Visualizer::extent(full),
+                    (None, None) => full,
                 };
                 xr::CompositionLayerProjectionView::new()
                     .pose(posef(&view.pose))
@@ -808,18 +851,16 @@ impl Headset {
         }
         // Photos and movies have more texels than the display has pixels for them.
         let screen_filter = self.filters.menu();
-        let screen = self.cinema.screen(&self.space).map(|quad| {
-            let mut raw = quad.into_raw();
-            chain(screen_filter.as_ref(), &mut raw.next);
-            // SAFETY: the builder's own fields, and `screen_filter`, which outlives `end`.
-            unsafe { xr::CompositionLayerQuad::from_raw(raw) }
-        });
+        let screen = self
+            .cinema
+            .screen(&self.space)
+            .map(|layer| filtered(layer, screen_filter.as_ref()));
         if let Some(screen) = &screen {
-            layers.push(screen);
+            layers.push(screen.base());
         }
         let caption = self.cinema.caption(&self.space);
         if let Some(caption) = &caption {
-            layers.push(caption);
+            layers.push(caption.base());
         }
         let Some(panel_pose) = self.menu.panel() else {
             let ended = self
@@ -907,25 +948,27 @@ impl Headset {
         }
     }
 
-    /// Fades the visualizer in while a song plays and one is chosen, and out after, and listens
-    /// to what plays while it shows; whether it shows this frame. The stream and passthrough
-    /// take its place.
-    fn listen(&mut self) -> bool {
-        let now = Instant::now();
-        let dt = self
-            .last_frame
-            .replace(now)
-            .map_or(0.0, |at| now.duration_since(at).as_secs_f32())
-            .min(0.1);
+    /// The song playing, while one plays and a visualizer is chosen.
+    fn song(&self) -> Option<&Playback> {
         let off = VISUALIZERS.len() - 1;
-        let song = self
-            .media
+        self.media
             .playback()
-            .filter(|p| !p.is_movie() && self.status.visualizer < off);
-        if let Some(song) = song {
-            self.scene = (self.status.visualizer as i32, song.palette);
+            .filter(|p| !p.is_movie() && self.status.visualizer < off)
+    }
+
+    /// Fades the visualizer in while a song plays and one is chosen, once the theatre has gone,
+    /// and out after, and listens to what plays while it shows; whether it shows this frame. The
+    /// stream and passthrough take its place.
+    fn listen(&mut self, dt: f32) -> bool {
+        let song = self.song().map(|song| song.palette);
+        if let Some(palette) = song {
+            self.scene = (self.status.visualizer as i32, palette);
         }
-        let step = if song.is_some() { dt } else { -dt } / FADE_S;
+        let step = if song.is_some() && self.theatre_fade == 0.0 {
+            dt
+        } else {
+            -dt
+        } / FADE_S;
         self.fade = (self.fade + step).clamp(0.0, 1.0);
         let shows = self.fade > 0.0 && self.shown.is_none() && self.passthrough.is_none();
         if shows {
@@ -934,6 +977,37 @@ impl Headset {
             self.spectrum.update(&self.samples, rate, dt);
         }
         shows
+    }
+
+    /// Fades the theatre in while a photo or a movie is on the screen and the wearer chose it,
+    /// and out after; the screen it surrounds, while it shows. The stream and passthrough take
+    /// its place, and a song's visualizer, which comes in once the theatre has gone.
+    fn theatre_shows(&mut self, dt: f32) -> Option<Layout> {
+        let now = self.cinema.layout().filter(|_| self.status.view.theatre());
+        if now.is_some() {
+            self.hall = now;
+        }
+        let wanted = now.is_some()
+            && self.song().is_none()
+            && self.fade == 0.0
+            && self.passthrough.is_none();
+        let step = if wanted { dt } else { -dt } / FADE_S;
+        self.theatre_fade = (self.theatre_fade + step).clamp(0.0, 1.0);
+        let shows = self.theatre_fade > 0.0 && self.shown.is_none() && self.passthrough.is_none();
+        self.hall.filter(|_| shows)
+    }
+
+    /// The wearer's new choice of screen, shown at once and kept for the next run.
+    fn set_screen_view(&mut self, view: ScreenView) {
+        if view == self.status.view {
+            return;
+        }
+        self.status.view = view;
+        self.cinema.set_view(view);
+        log::info!("screen {view:?}");
+        if let Some(keeper) = &self.keeper {
+            let _ = keeper.send(view.text());
+        }
     }
 
     fn toggle_passthrough(&mut self) {
@@ -1000,6 +1074,9 @@ impl Headset {
             self.menu_open = open;
             self.net.send(&Message::InputFocus { focused: !open });
         }
+        if let Some(Command::Screen(view)) = outcome.command {
+            self.set_screen_view(view);
+        }
         if outcome.command == Some(Command::TogglePassthrough) {
             self.toggle_passthrough();
         }
@@ -1053,6 +1130,54 @@ impl Headset {
             ts.tv_sec * 1_000_000_000 + ts.tv_nsec
         } else {
             time.as_nanos()
+        }
+    }
+}
+
+/// Smoothstep: slow at both ends of a fade.
+fn ease(x: f32) -> f32 {
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// A thread that writes each text it is sent to `path`, whole: through a file beside it and a
+/// rename, so that a write cut short leaves the last one.
+fn keeper(path: std::path::PathBuf) -> std::sync::mpsc::Sender<String> {
+    let (sender, texts) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        while let Ok(mut text) = texts.recv() {
+            // Only the latest of several waiting matters.
+            while let Ok(later) = texts.try_recv() {
+                text = later;
+            }
+            let partial = path.with_extension("partial");
+            let kept =
+                std::fs::write(&partial, text).and_then(|()| std::fs::rename(&partial, &path));
+            if let Err(e) = kept {
+                log::warn!("cannot keep the screen's settings: {e}");
+            }
+        }
+    });
+    sender
+}
+
+/// The screen's `layer` with the compositor's `settings` chained to it; the layer must reach
+/// `xrEndFrame` while `settings` lives.
+fn filtered<'a>(
+    layer: ScreenLayer<'a>,
+    settings: Option<&xr::sys::CompositionLayerSettingsFB>,
+) -> ScreenLayer<'a> {
+    match layer {
+        ScreenLayer::Quad(quad) => {
+            let mut raw = quad.into_raw();
+            chain(settings, &mut raw.next);
+            // SAFETY: the builder's own fields, and `settings`, which the caller keeps.
+            ScreenLayer::Quad(unsafe { xr::CompositionLayerQuad::from_raw(raw) })
+        }
+        ScreenLayer::Cylinder(cylinder) => {
+            let mut raw = cylinder.into_raw();
+            chain(settings, &mut raw.next);
+            // SAFETY: as above.
+            ScreenLayer::Cylinder(unsafe { xr::CompositionLayerCylinderKHR::from_raw(raw) })
         }
     }
 }
