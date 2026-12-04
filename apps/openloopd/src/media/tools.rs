@@ -5,6 +5,7 @@
 
 use std::io::Read;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -42,7 +43,7 @@ impl Tools {
         let find = |name: &str| {
             dirs.iter()
                 .map(|d| d.join(name))
-                .find(|p| p.is_file())
+                .find(|p| executable(p))
                 .ok_or_else(|| format!("{name} is not installed"))
         };
         let mut tools = Tools {
@@ -98,9 +99,14 @@ impl Tools {
                 .args(encoder.encode_args(""))
                 .args(["-f", "null", "-"])
                 .stdin(Stdio::null());
-            run(command, None, Duration::from_secs(10)).is_ok()
+            run(command, None, 0, Duration::from_secs(10)).is_ok()
         })
     }
+}
+
+/// A file someone may run, as a search of `PATH` takes it.
+fn executable(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 impl Encoder {
@@ -136,10 +142,11 @@ impl Encoder {
 }
 
 /// Runs `command` with `input` as its standard input and returns what it wrote, or why it failed;
-/// a run past `limit` is killed.
+/// a run past `limit`, or that writes more than `most` bytes, is stopped.
 pub fn run(
     mut command: Command,
     input: Option<OwnedFd>,
+    most: usize,
     limit: Duration,
 ) -> Result<Vec<u8>, String> {
     if let Some(input) = input {
@@ -150,16 +157,34 @@ pub fn run(
     let mut child = command
         .spawn()
         .map_err(|e| format!("{program} did not start: {e}"))?;
-    let out = drain(child.stdout.take(), usize::MAX);
+    let out = collect(child.stdout.take(), most);
     let err = drain(child.stderr.take(), STDERR_TAIL);
     let status = wait(&mut child, limit);
     let stdout = out.join().unwrap_or_default();
     let stderr = err.join().unwrap_or_default();
-    match status {
-        Some(status) if status.success() => Ok(stdout),
-        Some(status) => Err(failure(&program, &stderr, &status.to_string())),
-        None => Err(format!("{program} took longer than {} s", limit.as_secs())),
+    match (status, stdout) {
+        (_, None) => Err(format!("{program} wrote more than {most} bytes")),
+        (Some(status), Some(stdout)) if status.success() => Ok(stdout),
+        (Some(status), _) => Err(failure(&program, &stderr, &status.to_string())),
+        (None, _) => Err(format!("{program} took longer than {} s", limit.as_secs())),
     }
+}
+
+/// Reads `from` to its end on a thread of its own, or `None` once it holds more than `most`
+/// bytes; the pipe then closes, and the writer fails rather than blocks.
+fn collect(
+    from: Option<impl Read + Send + 'static>,
+    most: usize,
+) -> thread::JoinHandle<Option<Vec<u8>>> {
+    thread::spawn(move || {
+        let mut kept = Vec::new();
+        let Some(from) = from else {
+            return Some(kept);
+        };
+        let bound = u64::try_from(most).unwrap_or(u64::MAX).saturating_add(1);
+        from.take(bound).read_to_end(&mut kept).ok()?;
+        (kept.len() <= most).then_some(kept)
+    })
 }
 
 /// Waits for `child` until `limit`, then kills it; its status, or `None` if it was killed.
@@ -226,13 +251,13 @@ mod tests {
         let (read, write) = std::io::pipe().unwrap();
         drop(write);
         assert_eq!(
-            run(ok, Some(read.into()), Duration::from_secs(5)).unwrap(),
+            run(ok, Some(read.into()), 64, Duration::from_secs(5)).unwrap(),
             b"done\n"
         );
         let mut bad = Command::new("sh");
         bad.args(["-c", "echo first >&2; echo 'the real reason' >&2; exit 3"]);
         assert_eq!(
-            run(bad, None, Duration::from_secs(5)).unwrap_err(),
+            run(bad, None, 64, Duration::from_secs(5)).unwrap_err(),
             "sh: the real reason"
         );
     }
@@ -242,8 +267,37 @@ mod tests {
         let mut slow = Command::new("sleep");
         slow.arg("30");
         let started = Instant::now();
-        let err = run(slow, None, Duration::from_millis(100)).unwrap_err();
+        let err = run(slow, None, 0, Duration::from_millis(100)).unwrap_err();
         assert!(err.contains("longer than"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_run_that_writes_too_much_fails_without_keeping_it() {
+        let mut loud = Command::new("sh");
+        loud.args(["-c", "head -c 100000 /dev/zero"]);
+        let started = Instant::now();
+        let err = run(loud, None, 4096, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(err, "sh wrote more than 4096 bytes");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let mut quiet = Command::new("sh");
+        quiet.args(["-c", "printf 1234"]);
+        assert_eq!(
+            run(quiet, None, 4, Duration::from_secs(5)).unwrap(),
+            b"1234"
+        );
+    }
+
+    #[test]
+    fn a_file_that_cannot_run_is_not_a_tool() {
+        let dir = std::env::temp_dir().join(format!("openloop-tools-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = dir.join("ffmpeg");
+        std::fs::write(&tool, "").unwrap();
+        assert!(!executable(&tool));
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(executable(&tool));
+        assert!(!executable(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

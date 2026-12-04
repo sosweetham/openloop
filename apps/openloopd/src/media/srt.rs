@@ -94,31 +94,66 @@ pub fn parse(text: &str) -> Vec<Cue> {
     cues
 }
 
-/// `HH:MM:SS,mmm` in microseconds.
+/// `HH:MM:SS,mmm` in microseconds, or `None` for a time that is not one.
 fn time(text: &str) -> Option<i64> {
     let text = text.split_whitespace().next()?;
     let (clock, millis) = text.split_once([',', '.'])?;
-    let mut parts = clock.split(':').map(|p| p.parse::<i64>().ok());
-    let (h, m, s) = (parts.next()??, parts.next()??, parts.next()??);
-    let millis: i64 = millis.get(..3.min(millis.len()))?.parse().ok()?;
-    Some(((h * 60 + m) * 60 + s) * 1_000_000 + millis * 1_000)
+    let number = |part: &str| {
+        part.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| part.parse::<i64>().ok())?
+    };
+    let mut parts = clock.split(':');
+    let (h, m, s) = (
+        number(parts.next()?)?,
+        number(parts.next()?)?,
+        number(parts.next()?)?,
+    );
+    let millis = number(millis.get(..3.min(millis.len()))?)?;
+    if parts.next().is_some() || m >= 60 || s >= 60 {
+        return None;
+    }
+    h.checked_mul(3_600_000_000)?
+        .checked_add(m * 60_000_000 + s * 1_000_000 + millis * 1_000)
 }
 
-/// Text without markup: `<i>`, `<font …>` and the `{\an8}` style overrides.
+/// Text without markup: `<i>`, `<font …>` and the like, and the `{\an8}` style overrides.
+/// Any other `<` or `{` is the text's own.
 pub fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut depth = (0, 0);
-    for c in text.chars() {
-        match c {
-            '<' => depth.0 += 1,
-            '>' if depth.0 > 0 => depth.0 -= 1,
-            '{' => depth.1 += 1,
-            '}' if depth.1 > 0 => depth.1 -= 1,
-            _ if depth == (0, 0) => out.push(c),
-            _ => {}
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let markup = match c {
+            '<' => tag(rest),
+            '{' if rest[1..].starts_with('\\') => rest.find('}').map(|end| end + 1),
+            _ => None,
+        };
+        match markup {
+            Some(len) => rest = &rest[len..],
+            None => {
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
         }
     }
     out.replace("\\N", "\n").trim().to_owned()
+}
+
+/// The length of the SubRip tag `text` starts with: `<b>`, `</i>`, `<font color="red">`.
+fn tag(text: &str) -> Option<usize> {
+    const TAGS: &[&str] = &["b", "i", "u", "s", "font"];
+    let end = text.find('>')?;
+    let inside = text[1..end].strip_prefix('/').unwrap_or(&text[1..end]);
+    if inside.contains('<') {
+        return None;
+    }
+    let name = inside
+        .split(|c: char| c.is_whitespace())
+        .next()
+        .unwrap_or_default();
+    TAGS.iter()
+        .any(|t| t.eq_ignore_ascii_case(name))
+        .then_some(end + 1)
 }
 
 #[cfg(test)]
@@ -149,5 +184,28 @@ mod tests {
     #[test]
     fn an_ass_line_loses_its_overrides() {
         assert_eq!(clean("{\\i1}Hi{\\i0}\\Nthere"), "Hi\nthere");
+    }
+
+    #[test]
+    fn brackets_that_are_not_markup_stay() {
+        assert_eq!(
+            clean("<font color=\"red\">2 < 3</font> and {Alice} <B>said</b> <3 <i x</i>"),
+            "2 < 3 and {Alice} said <3 <i x"
+        );
+    }
+
+    #[test]
+    fn a_time_that_is_not_one_drops_its_cue() {
+        assert_eq!(time("01:02:03,456"), Some(3_723_456_000));
+        for bad in [
+            "99999999999999:00:00,000",
+            "-1:00:00,000",
+            "00:61:00,000",
+            "00:00:+5,000",
+            "00:00:00:00,000",
+            "00:00,000",
+        ] {
+            assert_eq!(time(bad), None, "{bad}");
+        }
     }
 }

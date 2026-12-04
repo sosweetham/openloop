@@ -10,7 +10,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use openloop_protocol::{MAX_MEDIA_ENTRIES, MediaEntry, MediaKind, MediaListing};
+use openloop_protocol::{MediaEntry, MediaKind, MediaListing};
 
 const VIDEO: &[&str] = &[
     "mkv", "mp4", "m4v", "mov", "avi", "wmv", "webm", "ts", "m2ts", "mts", "mpg", "mpeg", "3gp",
@@ -232,9 +232,10 @@ impl Places {
             Ok((entries, skipped)) => {
                 let total = entries.len();
                 listing.entries = entries;
-                listing.entries.truncate(MAX_MEDIA_ENTRIES);
-                if total > MAX_MEDIA_ENTRIES {
-                    listing.note = format!("Showing the first {MAX_MEDIA_ENTRIES} of {total}");
+                let kept = listing.sendable();
+                listing.entries.truncate(kept);
+                if total > kept {
+                    listing.note = format!("Showing the first {kept} of {total}");
                 } else if skipped > 0 {
                     listing.note = format!("{skipped} names could not be shown");
                 }
@@ -398,18 +399,52 @@ const NO_ATIME: libc::c_int = libc::O_NOATIME;
 #[cfg(not(target_os = "linux"))]
 const NO_ATIME: libc::c_int = 0;
 
+/// How the folders on the way to a file are opened: only to look up the next name in, which
+/// reads nothing and so moves no access time. Linux needs no read permission for that.
+#[cfg(target_os = "linux")]
+const ON_THE_WAY: libc::c_int =
+    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+#[cfg(not(target_os = "linux"))]
+const ON_THE_WAY: libc::c_int =
+    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
 /// Opens `allowed` to read, never to write, without updating its access time. Off a drive the
 /// kernel lets only a file's owner ask that; the home folder's few files of other owners are
 /// then opened plainly, but a drive's never are.
+///
+/// The path is walked one name at a time from its place, none of them followed if it is a
+/// link: [`Places::resolve`] found none, and one put there since leads nowhere.
 pub fn open(allowed: &Allowed, directory: bool) -> io::Result<OwnedFd> {
-    let path = CString::new(allowed.path.as_os_str().as_bytes())?;
+    let mut names = Vec::new();
+    let below = allowed
+        .path
+        .strip_prefix(&allowed.place)
+        .map_err(|_| io::Error::other("not under its place"))?;
+    for part in below.components() {
+        match part {
+            std::path::Component::Normal(name) => names.push(CString::new(name.as_bytes())?),
+            _ => return Err(io::Error::other("not a canonical path")),
+        }
+    }
+    let place = CString::new(allowed.place.as_os_str().as_bytes())?;
+    let (folder, name) = match names.pop() {
+        None => (None, place),
+        Some(last) => {
+            let mut folder = open_raw(libc::AT_FDCWD, &place, ON_THE_WAY)?;
+            for name in &names {
+                folder = open_raw(folder.as_raw_fd(), name, ON_THE_WAY)?;
+            }
+            (Some(folder), last)
+        }
+    };
+    let at = folder.as_ref().map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd);
     let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
     if directory {
         flags |= libc::O_DIRECTORY;
     }
-    let fd = match open_raw(&path, flags | NO_ATIME) {
+    let fd = match open_raw(at, &name, flags | NO_ATIME) {
         Err(e) if e.raw_os_error() == Some(libc::EPERM) && !allowed.drive => {
-            open_raw(&path, flags)?
+            open_raw(at, &name, flags)?
         }
         opened => opened?,
     };
@@ -427,9 +462,10 @@ pub fn open(allowed: &Allowed, directory: bool) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-fn open_raw(path: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
-    // SAFETY: `path` is NUL-terminated; open makes a new descriptor or fails.
-    let fd = unsafe { libc::open(path.as_ptr(), flags) };
+fn open_raw(at: libc::c_int, path: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: `at` is open or AT_FDCWD; `path` is NUL-terminated; openat makes a new
+    // descriptor or fails.
+    let fd = unsafe { libc::openat(at, path.as_ptr(), flags) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -437,7 +473,8 @@ fn open_raw(path: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Calls `each` with the directory's descriptor and every name in it but `.` and `..`.
+/// Calls `each` with the directory's descriptor and every name in it but `.` and `..`; a folder
+/// that fails part way is an error, not a shorter list.
 fn for_each_name(
     fd: OwnedFd,
     mut each: impl FnMut(libc::c_int, &std::ffi::OsStr),
@@ -452,11 +489,18 @@ fn for_each_name(
         unsafe { libc::close(raw) };
         return Err(e);
     }
-    loop {
-        // SAFETY: `dir` is an open stream; readdir returns null at the end.
+    let read = loop {
+        // readdir returns null both at the end and on failure, telling them apart by errno.
+        set_errno(0);
+        // SAFETY: `dir` is an open stream.
         let entry = unsafe { libc::readdir(dir) };
         if entry.is_null() {
-            break;
+            let e = io::Error::last_os_error();
+            break if e.raw_os_error() == Some(0) {
+                Ok(())
+            } else {
+                Err(e)
+            };
         }
         // SAFETY: `d_name` is NUL-terminated within the entry readdir returned.
         let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
@@ -466,10 +510,24 @@ fn for_each_name(
         }
         // SAFETY: `dir` is open.
         each(unsafe { libc::dirfd(dir) }, name);
-    }
+    };
     // SAFETY: `dir` is open and closed once, with its descriptor.
     unsafe { libc::closedir(dir) };
-    Ok(())
+    read
+}
+
+fn set_errno(value: libc::c_int) {
+    // SAFETY: the calling thread's errno, which is always there to write.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        {
+            *libc::__errno_location() = value;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            *libc::__error() = value;
+        }
+    }
 }
 
 /// The names in `dir`, which is read as [`open`] reads a folder off a drive.
@@ -680,6 +738,22 @@ mod tests {
                 .resolve(home.0.join("etc").to_str().unwrap())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_folder_swapped_for_a_link_once_resolved_is_not_followed() {
+        let home = Tree::new("swap");
+        let outside = Tree::new("swap-outside");
+        home.file("Pictures/Trip/a.jpg", 1);
+        outside.file("Trip/a.jpg", 1);
+        let places = Places::new(home.0.clone(), vec![]).unwrap();
+        let photo = places
+            .resolve(home.0.join("Pictures/Trip/a.jpg").to_str().unwrap())
+            .unwrap();
+        assert!(open(&photo, false).is_ok());
+        fs::rename(home.0.join("Pictures"), home.0.join("Moved")).unwrap();
+        std::os::unix::fs::symlink(&outside.0, home.0.join("Pictures")).unwrap();
+        assert!(open(&photo, false).is_err(), "the link is not followed");
     }
 
     #[test]

@@ -161,11 +161,13 @@ pub fn start(
     start_ms: u64,
 ) -> Sender<MediaControl> {
     let (controls, receiver) = mpsc::channel();
+    let player = Arc::clone(&ctx);
     let spawned = thread::Builder::new()
         .name("openloopd-player".into())
-        .spawn(move || run(&ctx, session, path, start_ms, &receiver));
+        .spawn(move || run(&player, session, path, start_ms, &receiver));
     if let Err(e) = spawned {
         log!("cannot start a media player: {e}");
+        ctx.end(session, &format!("The player could not start: {e}"));
     }
     controls
 }

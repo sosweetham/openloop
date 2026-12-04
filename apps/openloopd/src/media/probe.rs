@@ -9,8 +9,29 @@ use serde_json::Value;
 use super::tools::{Tools, run};
 
 const LIMIT: Duration = Duration::from_secs(20);
-/// Subtitles that are text, which the headset draws itself; pictures of text are not shown.
-const TEXT_SUBTITLES: &[&str] = &["subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"];
+/// The most `ffprobe` may say about one file; a few hundred streams and chapters fit.
+const MAX_REPORT: usize = 16 << 20;
+/// Subtitles that are text, which `ffmpeg` converts to SubRip and the headset draws itself;
+/// pictures of text are not shown.
+const TEXT_SUBTITLES: &[&str] = &[
+    "subrip",
+    "srt",
+    "ass",
+    "ssa",
+    "mov_text",
+    "webvtt",
+    "text",
+    "microdvd",
+    "sami",
+    "mpl2",
+    "jacosub",
+    "realtext",
+    "subviewer",
+    "subviewer1",
+    "vplayer",
+    "pjs",
+    "stl",
+];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Probe {
@@ -75,7 +96,7 @@ pub fn probe(tools: &Tools, file: OwnedFd) -> Result<Probe, String> {
         "-i",
         "fd:",
     ]);
-    let json = run(command, Some(file), LIMIT)?;
+    let json = run(command, Some(file), MAX_REPORT, LIMIT)?;
     parse(&String::from_utf8_lossy(&json))
 }
 
@@ -198,6 +219,17 @@ mod tests {
         assert_eq!(probe.audio, Some(2));
         assert_eq!(probe.subtitle, Some(4), "the picture subtitles are skipped");
         assert_eq!(probe.cover, Some(5));
+    }
+
+    #[test]
+    fn every_text_subtitle_ffmpeg_reads_is_shown() {
+        for codec in ["microdvd", "sami", "subrip"] {
+            let json = format!(
+                r#"{{"streams": [{{"index": 0, "codec_name": "{codec}", "codec_type": "subtitle",
+                                  "disposition": {{"default": 1}}}}], "format": {{}}}}"#
+            );
+            assert_eq!(parse(&json).unwrap().subtitle, Some(0), "{codec}");
+        }
     }
 
     #[test]

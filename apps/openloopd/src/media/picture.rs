@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use openloop_protocol::MediaKind;
+use openloop_protocol::{MAX_PICTURE_BYTES, MediaKind};
 
 use super::places::{self, Allowed, Places, kind_of};
 use super::probe::probe;
@@ -19,8 +19,10 @@ const LIMIT: Duration = Duration::from_secs(30);
 /// The cache is trimmed back to [`TRIM_TO`] once it grows past this.
 const CACHE_CAP: u64 = 512 << 20;
 const TRIM_TO: u64 = 384 << 20;
-/// How many pictures are made between looks at the cache's size.
-const TRIM_EVERY: u64 = 64;
+/// The sides a picture may be asked for: `ffmpeg` keeps an even width and height, and larger
+/// pictures are not made.
+const SMALLEST: u16 = 2;
+const LARGEST: u16 = 4096;
 /// A movie's frame is taken this far in, or [`FRAME_AT_MOST`] in, whichever is earlier, past
 /// the titles and still clear of the plot.
 const FRAME_AT: f64 = 0.15;
@@ -32,7 +34,11 @@ const FOLDER_ART: &[&str] = &["poster", "folder", "cover", "front", "thumb"];
 pub struct Pictures {
     tools: Tools,
     cache: PathBuf,
-    made: AtomicU64,
+    /// The cache's size as last counted, plus what was kept since. It starts at the cap, so
+    /// the first picture kept counts what is there.
+    used: AtomicU64,
+    /// Names the temporary files of pictures being kept, which several workers write at once.
+    writes: AtomicU64,
 }
 
 impl Pictures {
@@ -40,16 +46,30 @@ impl Pictures {
         Pictures {
             tools,
             cache,
-            made: AtomicU64::new(0),
+            used: AtomicU64::new(CACHE_CAP),
+            writes: AtomicU64::new(0),
         }
     }
 
     /// The JPEG for `path`, at most `size` pixels on a side, from the cache when it is there.
     pub fn picture(&self, places: &Places, path: &Allowed, size: u16) -> Result<Vec<u8>, String> {
-        let size = size.clamp(32, 4096);
+        if size < SMALLEST {
+            return Err(format!("a picture is at least {SMALLEST} pixels on a side"));
+        }
+        let size = size.min(LARGEST);
         let kind = kind_of(&path.text()).ok_or("folders have no picture")?;
-        let (secs, nanos, bytes) = places::identity(path).map_err(|e| e.to_string())?;
-        let key = format!("{}\0{size}\0{secs}.{nanos}\0{bytes}", path.text());
+        // The art beside a movie or song is part of what the picture is made from, so a poster
+        // or cover put there, changed or taken away makes it anew.
+        let art = match kind {
+            MediaKind::Video => art_beside(places, path, true),
+            MediaKind::Audio => art_beside(places, path, false),
+            _ => None,
+        };
+        let mut key = format!("{size}");
+        for file in std::iter::once(path).chain(&art) {
+            let (secs, nanos, bytes) = places::identity(file).map_err(|e| e.to_string())?;
+            key.push_str(&format!("\0{}\0{secs}.{nanos}\0{bytes}", file.text()));
+        }
         let cached = self
             .cache
             .join(format!("{:032x}.jpg", fnv128(key.as_bytes())));
@@ -60,7 +80,7 @@ impl Pictures {
         if let Ok(why) = fs::read_to_string(&none) {
             return Err(why);
         }
-        match self.make(places, path, kind, size) {
+        match self.make(path, kind, art.as_ref(), size) {
             Ok(jpeg) => {
                 self.keep(&cached, &jpeg);
                 Ok(jpeg)
@@ -75,32 +95,37 @@ impl Pictures {
 
     fn make(
         &self,
-        places: &Places,
         path: &Allowed,
         kind: MediaKind,
+        art: Option<&Allowed>,
         size: u16,
     ) -> Result<Vec<u8>, Problem> {
         match kind {
-            MediaKind::Image => self.encode(path, None, size).map_err(Failed),
+            MediaKind::Image => self.encode(path, None, None, size).map_err(Failed),
             MediaKind::Video => {
-                if let Some(art) = art_beside(places, path, true) {
-                    return self.encode(&art, None, size).map_err(Failed);
+                if let Some(art) = art {
+                    return self.encode(art, None, None, size).map_err(Failed);
                 }
                 let file = places::open(path, false).map_err(|e| Failed(e.to_string()))?;
                 let info = probe(&self.tools, file).map_err(Failed)?;
+                let video = info
+                    .video
+                    .as_ref()
+                    .ok_or_else(|| Missing("no picture".into()))?;
                 let seconds = info.duration_us as f64 / 1e6;
                 let at =
                     (seconds * FRAME_AT).min(FRAME_AT_MOST) + info.start_us.max(0) as f64 / 1e6;
-                self.encode(path, Some(at), size).map_err(Failed)
+                self.encode(path, Some(video.index), Some(at), size)
+                    .map_err(Failed)
             }
             MediaKind::Audio => {
                 let file = places::open(path, false).map_err(|e| Failed(e.to_string()))?;
                 let info = probe(&self.tools, file).map_err(Failed)?;
-                if info.cover.is_some() {
-                    return self.encode(path, None, size).map_err(Failed);
+                if let Some(cover) = info.cover {
+                    return self.encode(path, Some(cover), None, size).map_err(Failed);
                 }
-                match art_beside(places, path, false) {
-                    Some(art) => self.encode(&art, None, size).map_err(Failed),
+                match art {
+                    Some(art) => self.encode(art, None, None, size).map_err(Failed),
                     None => Err(Missing("no album art".into())),
                 }
             }
@@ -108,8 +133,15 @@ impl Pictures {
         }
     }
 
-    /// The first video stream's frame, at `at` seconds if given, as a JPEG within `size`.
-    fn encode(&self, path: &Allowed, at: Option<f64>, size: u16) -> Result<Vec<u8>, String> {
+    /// Stream `stream`'s frame, or the first video stream's, at `at` seconds if given, as a
+    /// JPEG within `size`.
+    fn encode(
+        &self,
+        path: &Allowed,
+        stream: Option<usize>,
+        at: Option<f64>,
+        size: u16,
+    ) -> Result<Vec<u8>, String> {
         let file = places::open(path, false).map_err(|e| e.to_string())?;
         let mut command = self.tools.ffmpeg();
         if let Some(at) = at.filter(|&at| at > 0.0) {
@@ -117,13 +149,14 @@ impl Pictures {
             command.args(["-noaccurate_seek", "-ss", &format!("{at:.3}")]);
         }
         let quality = if size <= 512 { "4" } else { "2" };
+        let map = stream.map_or_else(|| "0:v:0".to_owned(), |index| format!("0:{index}"));
         command.args([
             "-protocol_whitelist",
             "fd",
             "-i",
             "fd:",
             "-map",
-            "0:v:0",
+            &map,
             "-frames:v",
             "1",
             "-vf",
@@ -139,7 +172,7 @@ impl Pictures {
             "image2pipe",
             "-",
         ]);
-        let jpeg = run(command, Some(file), LIMIT)?;
+        let jpeg = run(command, Some(file), MAX_PICTURE_BYTES, LIMIT)?;
         if jpeg.starts_with(&[0xff, 0xd8]) {
             Ok(jpeg)
         } else {
@@ -147,25 +180,31 @@ impl Pictures {
         }
     }
 
-    /// Writes beside nothing but the cache, through a temporary name, so a reader never sees half
-    /// a file.
+    /// Writes beside nothing but the cache, through a temporary file of its own, so a reader
+    /// never sees half a file.
     fn keep(&self, at: &Path, bytes: &[u8]) {
+        let temporary = at.with_extension(format!(
+            "tmp{}-{}",
+            std::process::id(),
+            self.writes.fetch_add(1, Ordering::Relaxed)
+        ));
         let written = fs::create_dir_all(&self.cache).and_then(|()| {
-            let temporary = at.with_extension(format!("tmp{}", std::process::id()));
-            let mut file = fs::File::create(&temporary)?;
+            let mut file = fs::File::options()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)?;
             file.write_all(bytes)?;
             fs::rename(&temporary, at)
         });
         if let Err(e) = written {
+            let _ = fs::remove_file(&temporary);
             crate::log!("media cache {}: {e}", self.cache.display());
             return;
         }
-        if self
-            .made
-            .fetch_add(1, Ordering::Relaxed)
-            .is_multiple_of(TRIM_EVERY)
-        {
-            trim(&self.cache, CACHE_CAP, TRIM_TO);
+        let used = self.used.fetch_add(bytes.len() as u64, Ordering::Relaxed) + bytes.len() as u64;
+        if used > CACHE_CAP {
+            self.used
+                .store(trim(&self.cache, CACHE_CAP, TRIM_TO), Ordering::Relaxed);
         }
     }
 }
@@ -221,10 +260,10 @@ fn art_beside(places: &Places, path: &Allowed, movie: bool) -> Option<Allowed> {
 }
 
 /// Removes the oldest pictures until the cache holds at most `to` bytes, once it holds more
-/// than `cap`.
-fn trim(cache: &Path, cap: u64, to: u64) {
+/// than `cap`; what it holds then.
+fn trim(cache: &Path, cap: u64, to: u64) -> u64 {
     let Ok(entries) = fs::read_dir(cache) else {
-        return;
+        return 0;
     };
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
         .filter_map(Result::ok)
@@ -237,7 +276,7 @@ fn trim(cache: &Path, cap: u64, to: u64) {
         .collect();
     let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
     if total <= cap {
-        return;
+        return total;
     }
     files.sort();
     for (_, len, path) in files {
@@ -248,6 +287,7 @@ fn trim(cache: &Path, cap: u64, to: u64) {
             total -= len;
         }
     }
+    total
 }
 
 /// FNV-1a over 128 bits: a cache key with no realistic collisions, and the same in every build.
@@ -288,13 +328,13 @@ mod tests {
                 .set_modified(when)
                 .unwrap();
         }
-        trim(&dir, 1_000, 150);
+        assert_eq!(trim(&dir, 1_000, 150), 300);
         assert_eq!(
             fs::read_dir(&dir).unwrap().count(),
             3,
             "under the cap: kept"
         );
-        trim(&dir, 250, 150);
+        assert_eq!(trim(&dir, 250, 150), 100);
         let mut left: Vec<String> = fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

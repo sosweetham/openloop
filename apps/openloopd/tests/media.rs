@@ -86,6 +86,7 @@ fn make_home(home: &Path, scratch: &Path) {
         clip.to_str().unwrap(),
     ]);
     fs::copy(&clip, home.join("Videos/.hidden/Secret.mkv")).unwrap();
+    fs::copy(&clip, scratch.join("Outside.mkv")).unwrap();
     ffmpeg(&[
         "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25",
         "-f", "lavfi", "-i", "sine=frequency=600:sample_rate=44100",
@@ -608,12 +609,37 @@ fn the_wearers_media_is_browsed_pictured_and_played_and_never_changed() {
             start_ms: 0,
         })
     );
-    let report = waited(&headset, "a photo was played", |r| {
+    waited(&headset, "a photo was played", |r| {
         r.media
             .ended
             .last()
             .is_some_and(|e| e.note.contains("not a movie or a song"))
     });
+    for movie in [
+        dir.join("scratch/Outside.mkv"),
+        home.join("Videos/.hidden/Secret.mkv"),
+    ] {
+        let path = movie.to_string_lossy().into_owned();
+        assert!(headset.send(&Message::PlayMedia {
+            path: path.clone(),
+            start_ms: 0,
+        }));
+        waited(&headset, "a movie outside the places was played", |r| {
+            r.media.ended.last().is_some_and(|e| {
+                e.note.starts_with(&path) && e.note.contains("is not in the home folder")
+            })
+        });
+    }
+    let report = headset.report();
+    assert!(
+        !report
+            .media
+            .started
+            .iter()
+            .any(|s| s.path.contains("Outside") || s.path.contains("Secret")),
+        "{:#?}",
+        report.media.started
+    );
     assert!(report.passed, "{:#?}", report.errors);
 
     drop(headset);
