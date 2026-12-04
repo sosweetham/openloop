@@ -15,7 +15,9 @@ pub struct ToneStats {
 /// Measures one channel of interleaved stereo.
 pub fn tone_stats(samples: &[i16], channel: usize, sample_rate: u32) -> ToneStats {
     let values: Vec<f64> = samples
-        .chunks_exact(CHANNELS)
+        .as_chunks::<CHANNELS>()
+        .0
+        .iter()
         .map(|frame| f64::from(frame[channel.min(CHANNELS - 1)]) / 32768.0)
         .collect();
     if values.is_empty() {
@@ -47,7 +49,9 @@ pub fn tone_stats(samples: &[i16], channel: usize, sample_rate: u32) -> ToneStat
 pub fn first_loud_frame(samples: &[i16], threshold: f64) -> Option<usize> {
     let limit = threshold * 32768.0;
     samples
-        .chunks_exact(CHANNELS)
+        .as_chunks::<CHANNELS>()
+        .0
+        .iter()
         .position(|frame| frame.iter().any(|&s| f64::from(s).abs() > limit))
 }
 

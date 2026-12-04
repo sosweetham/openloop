@@ -6,7 +6,7 @@
   import { onMount, untrack } from "svelte";
   import { asCallError, describeError } from "./api";
   import Chart, { type Line } from "./Chart.svelte";
-  import { clockTime } from "./format";
+  import { clockTime, routeName, telemetryRoute } from "./format";
   import { ORIENTATION_IDS } from "./pose";
   import PoseReadout from "./PoseReadout.svelte";
   import PoseView from "./PoseView.svelte";
@@ -265,12 +265,15 @@
   const badges = $derived.by(() => {
     void feed.version;
     const up = latest("scalars", "link.up") === 1;
-    const route = latest("scalars", "link.route");
+    const route = telemetryRoute(latest("scalars", "link.route"));
     const charging = latest("headset", "headset.charging");
     const thermal = latest("headset", "headset.thermal_status");
     return {
       link: up
-        ? { text: route === 2 ? "Linked over USB networking" : route === 1 ? "Linked over adb" : "Linked", tone: route === 2 ? "usb" : "accent" }
+        ? {
+            text: route ? `Linked over ${routeName(route)}` : "Linked",
+            tone: route === null || route === "adb" ? "accent" : "usb",
+          }
         : { text: "Not linked", tone: "" },
       charging: Number.isFinite(charging) ? (charging === 1 ? "Charging" : "On battery") : null,
       thermal: Number.isFinite(thermal) ? { text: THERMAL[thermal] ?? `Thermal ${thermal}`, tone: thermal >= 3 ? "red" : thermal >= 2 ? "orange" : "" } : null,

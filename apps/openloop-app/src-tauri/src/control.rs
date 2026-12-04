@@ -67,6 +67,7 @@ fn unexpected(response: Response) -> CallError {
         Response::TelemetryUsage(_) => "telemetry_usage",
         Response::Written { .. } => "written",
         Response::Done { .. } => "done",
+        Response::Wifi { .. } => "wifi",
         Response::Error { .. } => "error",
     };
     CallError::failed(format!("openloopd answered with an unexpected `{kind}`"))

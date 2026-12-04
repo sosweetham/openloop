@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
-use crate::control::Command;
+use crate::command::Command;
 use crate::events::{EndReason, Event};
 use crate::ring::{CHANNELS, CaptureRing, Chunk};
 use crate::time::{frames_to_ns, now_ns};
@@ -66,7 +66,7 @@ impl Generator {
     /// Writes frames `first..` into `dst`, the same sample on both channels.
     pub fn fill(&self, first: u64, dst: &mut [f32]) {
         let rate = f64::from(self.tone.sample_rate);
-        for (i, frame) in dst.chunks_exact_mut(CHANNELS).enumerate() {
+        for (i, frame) in dst.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
             let n = first + i as u64;
             let cycles = (n as f64 * self.tone.frequency_hz / rate).fract();
             let gate = match self.tone.beep {

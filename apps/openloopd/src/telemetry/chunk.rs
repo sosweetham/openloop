@@ -362,9 +362,9 @@ impl<R: Read> ChunkReader<R> {
                 continue;
             };
             let mut values = vec![f32::NAN; track.width()];
-            for (column, bytes) in listed.columns.iter().zip(raw.chunks_exact(4)) {
+            for (column, bytes) in listed.columns.iter().zip(raw.as_chunks::<4>().0) {
                 if let Some(at) = column {
-                    values[*at] = f32::from_le_bytes(bytes.try_into().expect("four bytes"));
+                    values[*at] = f32::from_le_bytes(*bytes);
                 }
             }
             return Some(Row {

@@ -110,14 +110,15 @@ pub struct UsbNet {
 }
 
 impl UsbNet {
-    /// `kick` shuts the link if it runs over adb.
+    /// `kick` shuts the link if it runs over adb or Wi-Fi.
     pub fn start(
         choice: LinkChoice,
         foreground: Arc<Foreground>,
         kick: Box<dyn Fn() + Send>,
     ) -> Self {
         let shared = Arc::new(Shared::default());
-        let thread = (choice != LinkChoice::Adb)
+        let thread = choice
+            .allows(Route::UsbNetwork)
             .then(|| {
                 let shared = shared.clone();
                 thread::Builder::new()
@@ -256,8 +257,10 @@ fn run(shared: &Shared, choice: LinkChoice, foreground: &Foreground, kick: &dyn 
                     *slot = Some(peer);
                     drop(slot);
                     unanswered = false;
-                    if shared.current.get() == Some(Route::Adb) && !shared.shaky(&peer) {
-                        move_off_adb(shared, peer, &mut refused, kick);
+                    if let Some(from @ (Route::Adb | Route::Wifi)) = shared.current.get()
+                        && !shared.shaky(&peer)
+                    {
+                        move_onto_usb(shared, peer, from, &mut refused, kick);
                     }
                 }
                 Err(e) => {
@@ -275,12 +278,18 @@ fn run(shared: &Shared, choice: LinkChoice, foreground: &Foreground, kick: &dyn 
     }
 }
 
-/// Moves a link over adb onto USB networking: dials the Mac there and, once it answers, hands
-/// the stream to the net thread and shuts the adb link. Dialling first leaves the adb link alone
-/// when nothing on the Mac listens on the USB network (`openloopd --no-ncm`, the in-process
-/// runtime, or a listener not yet bound), and is retried at each probe; on the Mac the new link
-/// replaces the adb one as soon as it is accepted.
-fn move_off_adb(shared: &Shared, peer: Peer, refused: &mut Option<Peer>, kick: &dyn Fn()) {
+/// Moves a link over adb or Wi-Fi onto USB networking: dials the Mac there and, once it answers,
+/// hands the stream to the net thread and shuts the old link. Dialling first leaves the old link
+/// alone when nothing on the Mac listens on the USB network (`openloopd --no-ncm`, the
+/// in-process runtime, or a listener not yet bound), and is retried at each probe; on the Mac the
+/// new link replaces the old one as soon as it is accepted.
+fn move_onto_usb(
+    shared: &Shared,
+    peer: Peer,
+    from: Route,
+    refused: &mut Option<Peer>,
+    kick: &dyn Fn(),
+) {
     if shared.has_ready() {
         return;
     }
@@ -289,12 +298,12 @@ fn move_off_adb(shared: &Shared, peer: Peer, refused: &mut Option<Peer>, kick: &
             *refused = None;
             *lock(&shared.ready) = Some((stream, peer));
             kick();
-            log::info!("moving the link from adb to USB networking");
+            log::info!("moving the link from {from} to USB networking");
         }
         Err(e) => {
             if *refused != Some(peer) {
                 log::info!(
-                    "the Mac does not take links over USB networking yet ({e}); staying on adb"
+                    "the Mac does not take links over USB networking yet ({e}); staying on {from}"
                 );
                 *refused = Some(peer);
             }
@@ -483,7 +492,7 @@ pub fn dial(peer: &Peer) -> io::Result<TcpStream> {
     Ok(stream)
 }
 
-/// The `debug.openloop.link` system property: `auto` (or unset), `adb` or `ncm`.
+/// The `debug.openloop.link` system property: `auto` (or unset), `adb`, `ncm` or `wifi`.
 pub fn link_choice() -> LinkChoice {
     let mut value = [0 as libc::c_char; libc::PROP_VALUE_MAX as usize];
     // SAFETY: a NUL-terminated name and a buffer of PROP_VALUE_MAX bytes, as the call requires.
@@ -498,7 +507,7 @@ pub fn link_choice() -> LinkChoice {
         String::new()
     };
     LinkChoice::parse(&text).unwrap_or_else(|| {
-        log::warn!("debug.openloop.link is auto, adb or ncm, not {text:?}; using auto");
+        log::warn!("debug.openloop.link is auto, adb, ncm or wifi, not {text:?}; using auto");
         LinkChoice::Auto
     })
 }

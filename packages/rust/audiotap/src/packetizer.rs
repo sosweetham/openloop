@@ -467,7 +467,7 @@ pub(crate) mod tests {
         // SAFETY: tests are single-producer.
         let pushed = unsafe {
             ring.push(chunk, frames, |dst, offset| {
-                for (i, frame) in dst.chunks_exact_mut(CHANNELS).enumerate() {
+                for (i, frame) in dst.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
                     let n = (value + (offset + i) as i64) as f32 / 32768.0;
                     frame[0] = n;
                     frame[1] = -n;
@@ -546,9 +546,9 @@ pub(crate) mod tests {
         let Owned::Packet { samples, .. } = &items[3] else {
             panic!()
         };
-        for (i, frame) in samples.chunks_exact(CHANNELS).enumerate() {
+        for (i, frame) in samples.as_chunks::<CHANNELS>().0.iter().enumerate() {
             let n = (480 + i) as i16;
-            assert_eq!(frame, [n, -n]);
+            assert_eq!(*frame, [n, -n]);
         }
         assert!(p.poll().is_none());
 

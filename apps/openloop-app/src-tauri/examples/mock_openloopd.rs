@@ -330,6 +330,19 @@ fn answer(stream: UnixStream, scene: Scene, daemon: &mut Daemon) -> io::Result<(
         Request::DraftApp { session } => Response::Error {
             message: format!("Session {session} has ended."),
         },
+        Request::WifiStatus => Response::Wifi {
+            status: ctl::WifiStatus {
+                on: daemon.running.wifi,
+                port: daemon.running.wifi_port,
+                ..ctl::WifiStatus::default()
+            },
+            message: String::new(),
+        },
+        // The app does not pair headsets, so the mock keeps no pairings to change; saying it
+        // did would hide a caller that starts relying on these.
+        Request::WifiPair { .. } | Request::WifiForget { .. } => {
+            error("The mock openloopd pairs no headsets over Wi-Fi.".into())
+        }
         Request::TelemetryCatalog => daemon.telemetry.catalog(),
         Request::Telemetry {
             since,

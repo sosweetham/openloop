@@ -1,62 +1,180 @@
-//! A futex-style wakeup word in shared memory (`<os/os_sync_wait_on_address.h>`), and the clock
-//! its deadlines are in (docs/ARCHITECTURE.md § Runtime ↔ openloopd).
+//! A futex-style wakeup word in shared memory, and the clock its deadlines are in
+//! (docs/ARCHITECTURE.md § Runtime ↔ openloopd): `<os/os_sync_wait_on_address.h>` on macOS,
+//! futex(2) on Linux.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::c_void;
 use std::io;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
-// <os/os_sync_wait_on_address.h> (macOS 14.4+) and <os/clock.h>.
-const OS_SYNC_WAIT_ON_ADDRESS_SHARED: u32 = 1;
-const OS_SYNC_WAKE_BY_ADDRESS_SHARED: u32 = 1;
-const OS_CLOCK_MACH_ABSOLUTE_TIME: u32 = 32;
+pub use sys::now_ns;
 
-#[repr(C)]
-struct MachTimebase {
-    numer: u32,
-    denom: u32,
-}
+#[cfg(target_os = "macos")]
+mod sys {
+    use std::ffi::{c_int, c_void};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-unsafe extern "C" {
-    fn os_sync_wait_on_address(addr: *mut c_void, value: u64, size: usize, flags: u32) -> c_int;
-    fn os_sync_wait_on_address_with_deadline(
-        addr: *mut c_void,
-        value: u64,
-        size: usize,
-        flags: u32,
-        clockid: u32,
-        deadline: u64,
-    ) -> c_int;
-    fn os_sync_wake_by_address_any(addr: *mut c_void, size: usize, flags: u32) -> c_int;
-    fn os_sync_wake_by_address_all(addr: *mut c_void, size: usize, flags: u32) -> c_int;
-    // <time.h>, macOS 10.12+.
-    fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
-    // <mach/mach_time.h>.
-    fn mach_timebase_info(info: *mut MachTimebase) -> c_int;
-}
+    // <os/os_sync_wait_on_address.h> (macOS 14.4+) and <os/clock.h>.
+    const OS_SYNC_WAIT_ON_ADDRESS_SHARED: u32 = 1;
+    const OS_SYNC_WAKE_BY_ADDRESS_SHARED: u32 = 1;
+    const OS_CLOCK_MACH_ABSOLUTE_TIME: u32 = 32;
 
-/// The Mac's monotonic clock in nanoseconds (`CLOCK_UPTIME_RAW`): the `XrTime` domain, and the
-/// clock every `*_mac_ns` field in the region is in.
-pub fn now_ns() -> i64 {
-    // SAFETY: CLOCK_UPTIME_RAW is always available on macOS.
-    unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) as i64 }
-}
-
-/// `mach_absolute_time` ticks for a time on [`now_ns`]'s clock, which counts the same instants
-/// in nanoseconds (clock_gettime(3)).
-fn mach_ticks(ns: i64) -> u64 {
-    // `numer << 32 | denom`. Racing first calls store the same value, so a real-time waiter
-    // never blocks here the way a once-initializer could.
-    static TIMEBASE: AtomicU64 = AtomicU64::new(0);
-    let mut packed = TIMEBASE.load(Ordering::Relaxed);
-    if packed == 0 {
-        let mut timebase = MachTimebase { numer: 1, denom: 1 };
-        // SAFETY: a valid out pointer.
-        unsafe { mach_timebase_info(&mut timebase) };
-        packed = (u64::from(timebase.numer) << 32) | u64::from(timebase.denom.max(1));
-        TIMEBASE.store(packed, Ordering::Relaxed);
+    #[repr(C)]
+    struct MachTimebase {
+        numer: u32,
+        denom: u32,
     }
-    let (numer, denom) = ((packed >> 32).max(1), packed & 0xffff_ffff);
-    (u128::from(ns.max(0) as u64) * u128::from(denom) / u128::from(numer)) as u64
+
+    unsafe extern "C" {
+        fn os_sync_wait_on_address(addr: *mut c_void, value: u64, size: usize, flags: u32)
+        -> c_int;
+        fn os_sync_wait_on_address_with_deadline(
+            addr: *mut c_void,
+            value: u64,
+            size: usize,
+            flags: u32,
+            clockid: u32,
+            deadline: u64,
+        ) -> c_int;
+        fn os_sync_wake_by_address_any(addr: *mut c_void, size: usize, flags: u32) -> c_int;
+        fn os_sync_wake_by_address_all(addr: *mut c_void, size: usize, flags: u32) -> c_int;
+        // <time.h>, macOS 10.12+.
+        fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
+        // <mach/mach_time.h>.
+        fn mach_timebase_info(info: *mut MachTimebase) -> c_int;
+    }
+
+    /// The Mac's monotonic clock in nanoseconds (`CLOCK_UPTIME_RAW`): the `XrTime` domain, and
+    /// the clock every `*_mac_ns` field in the region is in.
+    pub fn now_ns() -> i64 {
+        // SAFETY: CLOCK_UPTIME_RAW is always available on macOS.
+        unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) as i64 }
+    }
+
+    /// `mach_absolute_time` ticks for a time on [`now_ns`]'s clock, which counts the same
+    /// instants in nanoseconds (clock_gettime(3)).
+    fn mach_ticks(ns: i64) -> u64 {
+        // `numer << 32 | denom`. Racing first calls store the same value, so a real-time waiter
+        // never blocks here the way a once-initializer could.
+        static TIMEBASE: AtomicU64 = AtomicU64::new(0);
+        let mut packed = TIMEBASE.load(Ordering::Relaxed);
+        if packed == 0 {
+            let mut timebase = MachTimebase { numer: 1, denom: 1 };
+            // SAFETY: a valid out pointer.
+            unsafe { mach_timebase_info(&mut timebase) };
+            packed = (u64::from(timebase.numer) << 32) | u64::from(timebase.denom.max(1));
+            TIMEBASE.store(packed, Ordering::Relaxed);
+        }
+        let (numer, denom) = ((packed >> 32).max(1), packed & 0xffff_ffff);
+        (u128::from(ns.max(0) as u64) * u128::from(denom) / u128::from(numer)) as u64
+    }
+
+    /// # Safety
+    /// `word` is a 4-aligned word in a MAP_SHARED region.
+    pub unsafe fn wake(word: *mut c_void, all: bool) {
+        // SAFETY: the caller's guarantee; ENOENT (nobody left) is fine.
+        unsafe {
+            if all {
+                os_sync_wake_by_address_all(word, 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+            } else {
+                os_sync_wake_by_address_any(word, 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+            }
+        }
+    }
+
+    /// Sleeps while the word holds `seen`, until `deadline_ns`; the error number on failure.
+    ///
+    /// # Safety
+    /// As for [`wake`].
+    pub unsafe fn wait(word: *mut c_void, seen: u32, deadline_ns: Option<i64>) -> Result<(), i32> {
+        // SAFETY: the caller's guarantee. The kernel compares the word with `seen` and only
+        // sleeps while they are equal.
+        let result = unsafe {
+            match deadline_ns {
+                None => os_sync_wait_on_address(
+                    word,
+                    u64::from(seen),
+                    4,
+                    OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+                ),
+                Some(deadline) => os_sync_wait_on_address_with_deadline(
+                    word,
+                    u64::from(seen),
+                    4,
+                    OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+                    OS_CLOCK_MACH_ABSOLUTE_TIME,
+                    mach_ticks(deadline).max(1),
+                ),
+            }
+        };
+        match result {
+            0.. => Ok(()),
+            _ => Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)),
+        }
+    }
+
+    /// Early returns the header says to retry after re-reading the word.
+    pub const RETRY: [i32; 3] = [libc::EINTR, libc::EFAULT, libc::ENOMEM];
+}
+
+#[cfg(target_os = "linux")]
+mod sys {
+    use std::ffi::c_void;
+
+    /// `CLOCK_MONOTONIC` in nanoseconds: the `XrTime` domain on Linux, and the clock every
+    /// `*_mac_ns` field in the region is in.
+    pub fn now_ns() -> i64 {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: a valid out pointer; CLOCK_MONOTONIC is always available.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        ts.tv_sec * 1_000_000_000 + ts.tv_nsec
+    }
+
+    /// # Safety
+    /// `word` is a 4-aligned word in a MAP_SHARED region, so the futex is not process-private.
+    pub unsafe fn wake(word: *mut c_void, all: bool) {
+        let count = if all { i32::MAX } else { 1 };
+        // SAFETY: the caller's guarantee; FUTEX_WAKE reads no other argument.
+        unsafe { libc::syscall(libc::SYS_futex, word, libc::FUTEX_WAKE, count, 0, 0, 0) };
+    }
+
+    /// Sleeps while the word holds `seen`, until `deadline_ns`; the error number on failure.
+    ///
+    /// # Safety
+    /// As for [`wake`].
+    pub unsafe fn wait(word: *mut c_void, seen: u32, deadline_ns: Option<i64>) -> Result<(), i32> {
+        // FUTEX_WAIT_BITSET takes an absolute CLOCK_MONOTONIC deadline, so retries after EINTR
+        // never stretch the wait.
+        let deadline = deadline_ns.map(|ns| libc::timespec {
+            tv_sec: ns.max(0) / 1_000_000_000,
+            tv_nsec: ns.max(0) % 1_000_000_000,
+        });
+        let timeout = deadline
+            .as_ref()
+            .map_or(std::ptr::null(), |ts| ts as *const libc::timespec);
+        // SAFETY: the caller's guarantee; `timeout` is null or a valid timespec. The kernel
+        // compares the word with `seen` and only sleeps while they are equal.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_futex,
+                word,
+                libc::FUTEX_WAIT_BITSET,
+                seen,
+                timeout,
+                std::ptr::null::<u32>(),
+                libc::FUTEX_BITSET_MATCH_ANY,
+            )
+        };
+        match result {
+            0.. => Ok(()),
+            _ => Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)),
+        }
+    }
+
+    /// EAGAIN: the word no longer held `seen` when the kernel looked.
+    pub const RETRY: [i32; 2] = [libc::EINTR, libc::EAGAIN];
 }
 
 /// A word in shared memory that one side sleeps on until the other rings it.
@@ -86,8 +204,8 @@ impl Doorbell {
     /// Wakes one sleeper.
     pub fn ring(&self) {
         if self.announce() {
-            // SAFETY: the word lives in a MAP_SHARED region; ENOENT (nobody left) is fine.
-            unsafe { os_sync_wake_by_address_any(self.word(), 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED) };
+            // SAFETY: the word lives in a MAP_SHARED region.
+            unsafe { sys::wake(self.word(), false) };
         }
     }
 
@@ -95,7 +213,7 @@ impl Doorbell {
     pub fn ring_all(&self) {
         if self.announce() {
             // SAFETY: as in `ring`.
-            unsafe { os_sync_wake_by_address_all(self.word(), 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED) };
+            unsafe { sys::wake(self.word(), true) };
         }
     }
 
@@ -117,37 +235,17 @@ impl Doorbell {
             }
             self.sleepers.fetch_add(1, Ordering::SeqCst);
             let result = if self.rings.load(Ordering::SeqCst) != seen {
-                0
+                Ok(())
             } else {
-                // SAFETY: the word lives in a MAP_SHARED region, 4-aligned. The kernel compares it
-                // with `seen` and only sleeps while they are equal.
-                unsafe {
-                    match deadline_ns {
-                        None => os_sync_wait_on_address(
-                            self.word(),
-                            u64::from(seen),
-                            4,
-                            OS_SYNC_WAIT_ON_ADDRESS_SHARED,
-                        ),
-                        Some(deadline) => os_sync_wait_on_address_with_deadline(
-                            self.word(),
-                            u64::from(seen),
-                            4,
-                            OS_SYNC_WAIT_ON_ADDRESS_SHARED,
-                            OS_CLOCK_MACH_ABSOLUTE_TIME,
-                            mach_ticks(deadline).max(1),
-                        ),
-                    }
-                }
+                // SAFETY: the word lives in a MAP_SHARED region, 4-aligned.
+                unsafe { sys::wait(self.word(), seen, deadline_ns) }
             };
-            let error = (result < 0).then(io::Error::last_os_error);
             self.sleepers.fetch_sub(1, Ordering::SeqCst);
-            match error.and_then(|e| e.raw_os_error()) {
-                None => {}
-                Some(libc::ETIMEDOUT) => return Ok(Wake::TimedOut),
-                // Early returns the header says to retry after re-reading the word.
-                Some(libc::EINTR | libc::EFAULT | libc::ENOMEM) => {}
-                Some(code) => return Err(io::Error::from_raw_os_error(code)),
+            match result {
+                Ok(()) => {}
+                Err(libc::ETIMEDOUT) => return Ok(Wake::TimedOut),
+                Err(code) if sys::RETRY.contains(&code) => {}
+                Err(code) => return Err(io::Error::from_raw_os_error(code)),
             }
         }
     }

@@ -4,7 +4,9 @@
 //! for the other: a full ring drops the producer's chunk and counts it.
 
 use std::cell::UnsafeCell;
-use std::ffi::{c_int, c_void};
+#[cfg(target_os = "macos")]
+use std::ffi::c_int;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -272,9 +274,12 @@ const EMPTY_STAMP: Stamp = Stamp {
 };
 
 // <os/os_sync_wait_on_address.h> (macOS 14.4+) and <os/clock.h>.
+#[cfg(target_os = "macos")]
 const OS_SYNC_NONE: u32 = 0;
+#[cfg(target_os = "macos")]
 const OS_CLOCK_MACH_ABSOLUTE_TIME: u32 = 32;
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn os_sync_wait_on_address_with_timeout(
         addr: *mut c_void,
@@ -312,8 +317,8 @@ impl Doorbell {
     fn ring(&self) {
         self.rings.fetch_add(1, Ordering::SeqCst);
         if self.sleepers.load(Ordering::SeqCst) != 0 {
-            // SAFETY: a live, 4-byte-aligned word; ENOENT (nobody waiting any more) is fine.
-            unsafe { os_sync_wake_by_address_any(self.word(), 4, OS_SYNC_NONE) };
+            // SAFETY: a live, 4-byte-aligned word; nobody waiting any more is fine.
+            unsafe { wake_one(self.word()) };
         }
     }
 
@@ -323,19 +328,9 @@ impl Doorbell {
         }
         self.sleepers.fetch_add(1, Ordering::SeqCst);
         if self.rings() == seen {
-            let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX).max(1);
             // SAFETY: a live, 4-byte-aligned word. The kernel sleeps only while it still holds
             // `seen`; timeouts, spurious wakes and EINTR all just return.
-            unsafe {
-                os_sync_wait_on_address_with_timeout(
-                    self.word(),
-                    u64::from(seen),
-                    4,
-                    OS_SYNC_NONE,
-                    OS_CLOCK_MACH_ABSOLUTE_TIME,
-                    timeout_ns,
-                )
-            };
+            unsafe { wait_on(self.word(), seen, timeout) };
         }
         self.sleepers.fetch_sub(1, Ordering::SeqCst);
         self.rings() != seen
@@ -344,6 +339,72 @@ impl Doorbell {
     fn word(&self) -> *mut c_void {
         self.rings.as_ptr().cast()
     }
+}
+
+/// # Safety
+/// `word` is a live, 4-byte-aligned word.
+#[cfg(target_os = "macos")]
+unsafe fn wake_one(word: *mut c_void) {
+    // SAFETY: the caller's guarantee; ENOENT is nobody waiting.
+    unsafe { os_sync_wake_by_address_any(word, 4, OS_SYNC_NONE) };
+}
+
+/// # Safety
+/// As for [`wake_one`].
+#[cfg(target_os = "macos")]
+unsafe fn wait_on(word: *mut c_void, seen: u32, timeout: Duration) {
+    let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX).max(1);
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        os_sync_wait_on_address_with_timeout(
+            word,
+            u64::from(seen),
+            4,
+            OS_SYNC_NONE,
+            OS_CLOCK_MACH_ABSOLUTE_TIME,
+            timeout_ns,
+        )
+    };
+}
+
+/// # Safety
+/// As for the macOS `wake_one`; the word is private to this process.
+#[cfg(target_os = "linux")]
+unsafe fn wake_one(word: *mut c_void) {
+    // SAFETY: the caller's guarantee; FUTEX_WAKE reads no other argument.
+    unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            word,
+            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
+            1,
+            0,
+            0,
+            0,
+        )
+    };
+}
+
+/// # Safety
+/// As for [`wake_one`].
+#[cfg(target_os = "linux")]
+unsafe fn wait_on(word: *mut c_void, seen: u32, timeout: Duration) {
+    let timeout = libc::timespec {
+        tv_sec: timeout.as_secs().min(i64::MAX as u64) as libc::time_t,
+        tv_nsec: libc::c_long::from(timeout.subsec_nanos().max(1)),
+    };
+    // SAFETY: the caller's guarantee; a relative timeout.
+    unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            word,
+            libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+            seen,
+            &raw const timeout,
+            0,
+            0,
+        )
+    };
 }
 
 #[cfg(test)]
@@ -367,7 +428,7 @@ mod tests {
         // SAFETY: tests are single-producer.
         unsafe {
             ring.push(chunk(1), frames, |dst, offset| {
-                for (i, frame) in dst.chunks_exact_mut(CHANNELS).enumerate() {
+                for (i, frame) in dst.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
                     let n = (first + (offset + i) as u64) as f32;
                     frame[0] = n;
                     frame[1] = -n;
@@ -411,9 +472,9 @@ mod tests {
                 assert_eq!(stamp.frames as usize, size);
                 assert_eq!(stamp.position, expected);
                 assert_eq!(stamp.host_ns, Some(7));
-                for (i, frame) in frames.chunks_exact(CHANNELS).enumerate() {
+                for (i, frame) in frames.as_chunks::<CHANNELS>().0.iter().enumerate() {
                     let n = (expected + i as u64) as f32;
-                    assert_eq!(frame, [n, -n]);
+                    assert_eq!(*frame, [n, -n]);
                 }
                 expected += size as u64;
             }
@@ -510,7 +571,7 @@ mod tests {
                 ring_position += u64::from(stamp.frames);
                 dropped_seen += u64::from(stamp.dropped_before);
                 next_value += u64::from(stamp.dropped_before);
-                for frame in frames.chunks_exact(CHANNELS) {
+                for frame in frames.as_chunks::<CHANNELS>().0 {
                     assert_eq!(frame[0], next_value as f32);
                     assert_eq!(frame[1], -(next_value as f32));
                     next_value += 1;

@@ -3,24 +3,28 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
 use openloop_ipc::control::{Hello, Peer, Service, SessionGrant, Status, Welcome};
 use openloop_ipc::now_ns;
 use openloop_ipc::records::HeadsetInfo;
-use openloop_stream::{Change, HeadsetState, Observer, Route, shared};
+use openloop_protocol::Message;
+use openloop_stream::{Change, HeadsetState, Observer, Reply, Route, shared};
 
 use crate::audio::Audio;
 use crate::library;
 use crate::log;
+use crate::media;
 use crate::session::{Owner, Phase, Session, spawn_forwarder};
 use crate::stage::Stage;
 use crate::telemetry::Counters;
+use crate::wifi::Wifi;
 
 /// The beat a runtime watches to tell a live `openloopd` from a gone one.
 const HEARTBEAT: Duration = Duration::from_millis(100);
@@ -45,6 +49,13 @@ pub struct Hub {
     linked_ms: AtomicU64,
     /// The app library's thread, told of what concerns it.
     library: OnceLock<Sender<library::Event>>,
+    /// The media service, told the headset's media requests and of every link change.
+    media: OnceLock<Sender<media::Event>>,
+    /// The media playback that holds the headset's sound, 0 for none (docs/ARCHITECTURE.md
+    /// § Media).
+    media_playing: Arc<AtomicU32>,
+    /// Wi-Fi, told the headset's requests to pair; unset while Wi-Fi is off.
+    wifi: OnceLock<Arc<Wifi>>,
     /// What the link thread and the forwarders count for telemetry.
     pub telemetry: Counters,
 }
@@ -116,6 +127,30 @@ impl Hub {
         if let Some(events) = self.library.get() {
             let _ = events.send(event);
         }
+    }
+
+    pub fn watch_media(&self, events: Sender<media::Event>) {
+        let _ = self.media.set(events);
+    }
+
+    pub fn watch_wifi(&self, wifi: Arc<Wifi>) {
+        let _ = self.wifi.set(wifi);
+    }
+
+    fn tell_media(&self, event: media::Event) {
+        if let Some(events) = self.media.get() {
+            let _ = events.send(event);
+        }
+    }
+
+    /// What the media service sets while a playback holds the headset's sound.
+    pub fn media_playing(&self) -> Arc<AtomicU32> {
+        self.media_playing.clone()
+    }
+
+    /// Media plays in the headset, so the apps' sound waits.
+    pub fn media_has_sound(&self) -> bool {
+        self.media_playing.load(Ordering::Acquire) != 0
     }
 
     pub fn linked_ms(&self) -> u64 {
@@ -196,10 +231,21 @@ impl Hub {
 }
 
 impl Observer for Hub {
+    fn media(&self, request: Message, link: u64) {
+        self.tell_media(media::Event::Request { request, link });
+    }
+
+    fn pair_wifi(&self, key: [u8; 32], route: Route, reply: Reply) {
+        if let Some(wifi) = self.wifi.get() {
+            wifi.asked(key, route, reply);
+        }
+    }
+
     fn changed(&self, state: &HeadsetState, change: Change) {
         match change {
             Change::Linked => {
                 self.tell_library(library::Event::Link);
+                self.tell_media(media::Event::Link { link: state.link() });
                 self.linked_ms
                     .store(crate::log::unix_ms(), Ordering::Release);
                 let adb = state.route == Some(Route::Adb);
@@ -212,6 +258,7 @@ impl Observer for Hub {
             }
             Change::Unlinked => {
                 self.tell_library(library::Event::Link);
+                self.tell_media(media::Event::Link { link: state.link() });
                 self.adb_since.store(0, Ordering::Release);
                 log!("headset disconnected");
             }
@@ -278,7 +325,7 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn new(hub: Arc<Hub>, stage: Arc<Stage>, audio: Audio, reports: PathBuf) -> Daemon {
-        let registry_id = MTLCreateSystemDefaultDevice().map_or(0, |device| device.registryID());
+        let registry_id = gpu_registry_id();
         Daemon {
             hub,
             stage,
@@ -356,6 +403,18 @@ impl Daemon {
     }
 }
 
+/// The GPU this openloopd would share images on, as `hello` tells the runtime.
+#[cfg(target_os = "macos")]
+fn gpu_registry_id() -> u64 {
+    MTLCreateSystemDefaultDevice().map_or(0, |device| device.registryID())
+}
+
+/// None: no image crosses processes on Linux.
+#[cfg(not(target_os = "macos"))]
+fn gpu_registry_id() -> u64 {
+    0
+}
+
 fn owner(peer: &Peer) -> Owner {
     Owner {
         pid: peer.pid,
@@ -410,13 +469,18 @@ impl Service for Daemon {
             }
         }
         let id = self.next_session.fetch_add(1, Ordering::Relaxed);
-        let audio_pid = peer.audit_token.map(|token| token.pid().0);
+        let audio_pid = match peer.audit_token {
+            Some(token) => Some(token.pid().0),
+            // No audit token on Linux: the pid the kernel gave when the runtime connected.
+            None if cfg!(target_os = "linux") => Some(peer.pid),
+            None => None,
+        };
         let session =
             Session::new(id, owner, app, engine, audio_pid, self.boot_id).map_err(|e| {
                 log!("cannot make a session region: {e}");
                 Status::Failed
             })?;
-        let region = session.region().to_xpc().map_err(|e| {
+        let region = session.region().share().map_err(|e| {
             log!("cannot share a session region: {e}");
             Status::Failed
         })?;

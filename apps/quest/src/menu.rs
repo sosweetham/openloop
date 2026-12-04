@@ -1,25 +1,31 @@
 //! OpenLoop's in-headset menu. Horizon OS keeps the Meta button to itself, so holding the left
-//! controller's menu button opens it instead; a short press still reaches the app, on release.
-//! Either controller points at it and its trigger chooses. The app gets no button input while
-//! the menu is open.
+//! controller's menu button opens it instead; a short press still reaches a streaming app, on
+//! release, and opens and closes the menu while nothing streams. Either controller points at it
+//! and its trigger chooses. The app gets no button input while the menu is open.
 //!
-//! It has two pages: the Mac's app library (docs/ARCHITECTURE.md § App library), which opens by
-//! itself whenever the link is up and nothing streams, and the headset's settings.
+//! Its pages: the Mac's app library (docs/ARCHITECTURE.md § App library), which opens by itself
+//! whenever the link is up and nothing streams; the wearer's files on the Mac and what plays from
+//! them (§ Media); and the headset's settings. With the menu closed and nothing streaming, the
+//! buttons and thumbsticks step through photos and play movies and music.
 //!
 //! The panel is a curved section of a cylinder around the viewer (XR_KHR_composition_layer_cylinder),
 //! or a flat quad on runtimes without that extension. The pointing controller shows a beam to the
 //! panel and a cursor where it lands (`crate::pointer`).
 
+mod files;
+mod playing;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use glam::{Quat, Vec3};
-use openloop_protocol::{ControllerState, Pose, button};
+use openloop_protocol::{ClientTime, ControllerState, MediaControl, Pose, button};
 
 use crate::library::{App, Library, Notice, Request};
+use crate::media::{Intent, Media, SKIP_US};
 use crate::pointer::{self, Beam, Cursor};
 use crate::route::Route;
-use crate::ui::{Canvas, Rgba};
+use crate::ui::{Canvas, Rect, Rgba};
 
 const HOLD: Duration = Duration::from_millis(700);
 /// How long a short press is shown to the app after the button is released.
@@ -27,7 +33,14 @@ const PULSE: Duration = Duration::from_millis(80);
 /// How long a tile says it is starting or stopping without word from the Mac.
 const PENDING_FOR: Duration = Duration::from_secs(20);
 const LEFT: usize = 0;
+const RIGHT: usize = 1;
 const TRIGGER_DOWN: f32 = 0.6;
+/// A thumbstick pushed past this steps once, then again every [`REPEAT_EVERY`] from
+/// [`REPEAT_AFTER`] on while it stays pushed; it is let go below [`STICK_RELEASED`].
+const STICK_PUSHED: f32 = 0.7;
+const STICK_RELEASED: f32 = 0.4;
+const REPEAT_AFTER: Duration = Duration::from_millis(450);
+const REPEAT_EVERY: Duration = Duration::from_millis(180);
 
 pub const PIXELS: (usize, usize) = (1600, 902);
 /// Layout units: drawing and hit testing use these, the canvas scales them to pixels.
@@ -38,6 +51,8 @@ pub const ASPECT: f32 = PIXELS.0 as f32 / PIXELS.1 as f32;
 pub const CENTRAL_ANGLE: f32 = ARC_M / RADIUS_M;
 const HEIGHT_M: f32 = ARC_M / ASPECT;
 const BELOW_EYES_M: f32 = 0.1;
+/// Lower while a photo or a movie is on the screen behind the panel, so it hides less of it.
+const BELOW_SCREEN_M: f32 = 0.42;
 
 const MARGIN: f32 = 56.0;
 const CONTENT_W: f32 = LAYOUT.0 - 2.0 * MARGIN;
@@ -65,6 +80,8 @@ const FRONT: Rgba = [56, 108, 224, 255];
 const STOP: Rgba = [172, 56, 60, 255];
 const STOP_HOVER: Rgba = [222, 82, 86, 255];
 const NOTICE: Rgba = [244, 186, 92, 255];
+const DISABLED: Rgba = [30, 33, 40, 255];
+const DISABLED_INK: Rgba = [80, 86, 98, 255];
 /// Fallback tile colours, picked by the app's name.
 const SWATCHES: [Rgba; 6] = [
     [86, 110, 200, 255],
@@ -92,6 +109,8 @@ pub enum Command {
     Recenter,
     TogglePassthrough,
     ToggleSharpening,
+    /// The next (1) or the previous (-1) of the music's visualizers.
+    Visualizer(i8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,12 +132,33 @@ const ITEMS: [(Item, &str); 4] = [
 enum Page {
     #[default]
     Library,
+    Files,
+    /// Only while something plays.
+    Playing,
     Settings,
 }
 
-const PAGES: [(Page, &str); 2] = [(Page::Library, "Library"), (Page::Settings, "Settings")];
+const PAGES: [(Page, &str); 4] = [
+    (Page::Library, "Library"),
+    (Page::Files, "Files"),
+    (Page::Playing, "Playing"),
+    (Page::Settings, "Settings"),
+];
 
-/// What the pointer is on. Tiles and stop buttons carry the app's index in the library.
+/// The playing media's buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Transport {
+    Previous,
+    Back,
+    PlayPause,
+    Forward,
+    Next,
+    Stop,
+    Visualizer,
+}
+
+/// What the pointer is on. Tiles and stop buttons carry the app's index in the library; entries
+/// their index in the folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
     Tab(Page),
@@ -127,6 +167,13 @@ enum Target {
     Stop(usize),
     Previous,
     Next,
+    Entry(usize),
+    Up,
+    ClosePhoto,
+    FilesPrevious,
+    FilesNext,
+    Transport(Transport),
+    Progress,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,6 +184,12 @@ pub struct Status {
     /// Whether the headset's compositor sharpens the stream; `None` where it cannot.
     pub sharpening: Option<bool>,
     pub route: Option<Route>,
+    /// A Mac on the Wi-Fi refused this headset, which it has not paired.
+    pub unpaired: bool,
+    /// A photo or a movie is on the screen.
+    pub screen: bool,
+    /// The music's visualizer, in [`crate::media::VISUALIZERS`].
+    pub visualizer: usize,
 }
 
 impl Status {
@@ -151,6 +204,8 @@ pub struct Outcome {
     pub command: Option<Command>,
     /// For the Mac.
     pub request: Option<Request>,
+    /// For [`Media::act`].
+    pub media: Option<Intent>,
     /// Hand to give a short haptic tick.
     pub buzz: Option<usize>,
 }
@@ -171,6 +226,46 @@ struct Shown {
     revision: u64,
     pending: Option<Request>,
     notice: Option<u64>,
+    media: u64,
+    /// The playing media's position on show, in whole seconds.
+    second: i64,
+}
+
+/// A thumbstick axis as steps: one when pushed, then more while it is held.
+#[derive(Default)]
+struct Repeater {
+    held: i8,
+    next: Option<Instant>,
+}
+
+impl Repeater {
+    fn step(&mut self, value: f32, now: Instant) -> i8 {
+        let direction = if value > STICK_PUSHED {
+            1
+        } else if value < -STICK_PUSHED {
+            -1
+        } else if value.abs() < STICK_RELEASED {
+            0
+        } else {
+            self.held
+        };
+        if direction == 0 {
+            *self = Self::default();
+            return 0;
+        }
+        if direction != self.held {
+            self.held = direction;
+            self.next = Some(now + REPEAT_AFTER);
+            return direction;
+        }
+        match self.next {
+            Some(at) if now >= at => {
+                self.next = Some(at + REPEAT_EVERY);
+                direction
+            }
+            _ => 0,
+        }
+    }
 }
 
 pub struct Menu {
@@ -185,6 +280,8 @@ pub struct Menu {
     /// The panel opened by itself on going idle, so it closes by itself when a stream starts.
     opened_for_idle: bool,
     was_idle: bool,
+    /// The screen is behind the panel, which opens lower.
+    low: bool,
     page: Page,
     library: Arc<Library>,
     /// The library page shown.
@@ -198,6 +295,14 @@ pub struct Menu {
     beam: Option<Beam>,
     hover: Option<Target>,
     triggers: [bool; 2],
+    /// Each hand's buttons at the last sample.
+    buttons: [u32; 2],
+    stick_x: Repeater,
+    stick_y: Repeater,
+    /// The playback at the last sample, and whether it is a movie.
+    was_playing: Option<(u32, bool)>,
+    /// A photo was on show at the last sample.
+    was_viewing: bool,
     drawn: Option<Shown>,
     pub canvas: Canvas,
 }
@@ -219,6 +324,7 @@ impl Menu {
             panel: None,
             opened_for_idle: false,
             was_idle: false,
+            low: false,
             page: Page::default(),
             library: Arc::default(),
             shelf: 0,
@@ -229,6 +335,11 @@ impl Menu {
             beam: None,
             hover: None,
             triggers: [false; 2],
+            buttons: [0; 2],
+            stick_x: Repeater::default(),
+            stick_y: Repeater::default(),
+            was_playing: None,
+            was_viewing: false,
             drawn: None,
             canvas,
         }
@@ -240,6 +351,11 @@ impl Menu {
 
     pub fn panel(&self) -> Option<Pose> {
         self.panel
+    }
+
+    /// The Files page is on show, so the folder it shows is wanted.
+    pub fn shows_files(&self) -> bool {
+        self.panel.is_some() && self.page == Page::Files
     }
 
     fn open(&mut self, head: &Pose) {
@@ -309,9 +425,11 @@ impl Menu {
         controllers: &mut [ControllerState; 2],
         head: &Pose,
         status: &Status,
+        media: &Media,
         now: Instant,
     ) -> Outcome {
         let mut out = Outcome::default();
+        self.low = status.screen;
         let idle = status.idle();
         if idle && !self.was_idle && self.panel.is_none() {
             self.open(head);
@@ -327,6 +445,7 @@ impl Menu {
         {
             self.pending = None;
         }
+        self.follow(media, head);
 
         let menu_down = controllers[LEFT].buttons & button::MENU != 0;
         controllers[LEFT].buttons &= !button::MENU;
@@ -337,18 +456,14 @@ impl Menu {
             }
             (true, Some(at)) if !self.press_toggled && now - at >= HOLD => {
                 self.press_toggled = true;
-                if self.panel.is_some() {
-                    self.close();
-                } else {
-                    self.open(head);
-                }
+                self.toggle(head);
                 out.buzz = Some(LEFT);
             }
             (false, Some(_)) => {
                 self.pressed_at = None;
                 if !self.press_toggled {
-                    if self.panel.is_some() {
-                        self.close();
+                    if self.panel.is_some() || status.video.is_none() {
+                        self.toggle(head);
                     } else {
                         self.pulse_until = Some(now + PULSE);
                     }
@@ -368,9 +483,51 @@ impl Menu {
             pulled[hand] = down && !self.triggers[hand];
             self.triggers[hand] = down;
         }
+        let pressed = |bit: u32| {
+            (0..2)
+                .find(|&hand| controllers[hand].buttons & bit != 0 && self.buttons[hand] & bit == 0)
+        };
+        let (primary, secondary) = (pressed(button::PRIMARY), pressed(button::SECONDARY));
+        self.buttons = controllers.each_ref().map(|c| c.buttons);
+        let steer = |axis: usize| {
+            controllers
+                .iter()
+                .filter(|c| c.active)
+                .map(|c| c.thumbstick[axis])
+                .fold(0.0f32, |a, b| if b.abs() > a.abs() { b } else { a })
+        };
+        let (across, up) = (steer(0), steer(1));
+        let (step_x, step_y) = (self.stick_x.step(across, now), self.stick_y.step(up, now));
+
         let Some(panel) = self.panel else {
+            if status.video.is_none()
+                && let Some(shortcut) = shortcut(
+                    media,
+                    primary.is_some(),
+                    secondary.is_some(),
+                    step_x,
+                    step_y,
+                )
+            {
+                match shortcut {
+                    Shortcut::Media(intent) => out.media = Some(intent),
+                    Shortcut::Command(command) => out.command = Some(command),
+                    Shortcut::Open => {
+                        self.open(head);
+                        self.page = Page::Playing;
+                    }
+                }
+                out.buzz = Some(primary.or(secondary).unwrap_or(RIGHT));
+                for c in controllers.iter_mut() {
+                    c.buttons &= !(button::PRIMARY | button::SECONDARY);
+                    c.thumbstick = [0.0; 2];
+                }
+            }
             return out;
         };
+        if step_x != 0 {
+            self.turn_page(step_x, media, &mut out);
+        }
         if let Some(hand) = pulled.iter().position(|&p| p) {
             self.pointer = hand;
         }
@@ -382,12 +539,12 @@ impl Menu {
         self.beam = aim.active.then(|| beam(&aim.aim, cast, head)).flatten();
         self.hover = self
             .cursor
-            .and_then(|at| target_at(self.page, &self.library, self.shelf, at));
+            .and_then(|at| target_at(self.page, &self.library, self.shelf, media, at));
         if pulled[self.pointer]
             && let Some(target) = self.hover
         {
             out.buzz = Some(self.pointer);
-            self.choose(target, now, &mut out);
+            self.choose(target, media, now, &mut out);
         }
         for c in controllers.iter_mut() {
             c.buttons = 0;
@@ -399,7 +556,58 @@ impl Menu {
         out
     }
 
-    fn choose(&mut self, target: Target, now: Instant, out: &mut Outcome) {
+    fn toggle(&mut self, head: &Pose) {
+        if self.panel.is_some() {
+            self.close();
+        } else {
+            self.open(head);
+        }
+    }
+
+    /// Follows what the media did since the last sample: a photo or a movie takes the panel
+    /// away, the music's page comes up when the wearer starts a song, and once the screen is
+    /// empty again the files come back.
+    fn follow(&mut self, media: &Media, head: &Pose) {
+        let playing = media.playback().map(|p| (p.session, p.is_movie()));
+        let viewing = media.viewer().is_some();
+        let started = playing.is_some() && playing.map(|p| p.0) != self.was_playing.map(|p| p.0);
+        if (viewing && !self.was_viewing) || (started && playing.is_some_and(|p| p.1)) {
+            self.close();
+        }
+        let music_was = self.was_playing.is_some_and(|p| !p.1);
+        if started && playing.is_some_and(|p| !p.1) && !music_was && self.panel.is_some() {
+            self.page = Page::Playing;
+        }
+        if self.page == Page::Playing && playing.is_none() {
+            self.page = Page::Files;
+        }
+        let screen_was = self.was_viewing || self.was_playing.is_some_and(|p| p.1);
+        let screen_is = viewing || playing.is_some_and(|p| p.1);
+        if screen_was && !screen_is && self.panel.is_none() {
+            self.open(head);
+            self.page = Page::Files;
+        }
+        self.was_playing = playing;
+        self.was_viewing = viewing;
+    }
+
+    fn turn_page(&mut self, step: i8, media: &Media, out: &mut Outcome) {
+        match self.page {
+            Page::Library => {
+                let last = pages(self.library.apps.len()) - 1;
+                self.shelf = self.shelf.saturating_add_signed(step.into()).min(last);
+            }
+            Page::Files => {
+                let page = media.page().saturating_add_signed(step.into());
+                if page != media.page() && page < media.pages() {
+                    out.media = Some(Intent::Page(page));
+                }
+            }
+            Page::Playing | Page::Settings => {}
+        }
+    }
+
+    fn choose(&mut self, target: Target, media: &Media, now: Instant, out: &mut Outcome) {
         match target {
             Target::Tab(page) => self.page = page,
             Target::Setting(Item::Recenter) => {
@@ -435,6 +643,18 @@ impl Menu {
                 });
                 out.request = Some(request);
             }
+            Target::Entry(index) => out.media = Some(Intent::Open(index)),
+            Target::Up => out.media = Some(Intent::Up),
+            Target::ClosePhoto => out.media = Some(Intent::ClosePhoto),
+            Target::FilesPrevious => self.turn_page(-1, media, out),
+            Target::FilesNext => self.turn_page(1, media, out),
+            Target::Transport(Transport::Visualizer) => out.command = Some(Command::Visualizer(1)),
+            Target::Transport(transport) => out.media = playing::intent(transport, media),
+            Target::Progress => {
+                if let Some((x, _)) = self.cursor {
+                    out.media = Some(Intent::SeekTo(playing::share_at(x)));
+                }
+            }
         }
     }
 
@@ -446,7 +666,11 @@ impl Menu {
     }
 
     /// Repaints the canvas if anything visible changed; `true` when it did.
-    pub fn redraw(&mut self, status: Status) -> bool {
+    pub fn redraw(&mut self, status: Status, media: &Media, now: ClientTime) -> bool {
+        let second = match (self.page, media.playback()) {
+            (Page::Playing, Some(playback)) => playback.position_us(now) / 1_000_000,
+            _ => 0,
+        };
         // Redrawn only when what it shows changes: rasterising every frame stalls the frame loop.
         let shown = Shown {
             hover: self.hover,
@@ -456,6 +680,8 @@ impl Menu {
             revision: self.library.revision,
             pending: self.pending.map(|p| p.request),
             notice: self.notice().map(|n| n.seq),
+            media: media.revision(),
+            second,
         };
         if self.drawn == Some(shown) {
             return false;
@@ -464,12 +690,18 @@ impl Menu {
         let (w, h) = LAYOUT;
         let notice = self.notice().cloned();
         let library = &*self.library;
+        let playing = media.playback().is_some();
         let c = &mut self.canvas;
         c.clear();
         c.rounded_rect(0.0, 0.0, w, h, 28.0, BACKGROUND);
         c.text(MARGIN, 84.0, 46.0, "OpenLoop", WHITE);
         let route = status.route.map_or(String::new(), |r| format!(" · {r}"));
         let status_line = match status {
+            Status {
+                connected: false,
+                unpaired: true,
+                ..
+            } => "Waiting for the Mac · not paired for Wi-Fi".to_owned(),
             Status {
                 connected: false, ..
             } => "Waiting for the Mac".to_owned(),
@@ -481,7 +713,9 @@ impl Menu {
         };
         c.text_fit(MARGIN, 122.0, 24.0, 540.0, &status_line, MUTED);
         for (page, label) in PAGES {
-            let (x, y, bw, bh) = tab_rect(page);
+            let Some((x, y, bw, bh)) = tab_rect(page, playing) else {
+                continue;
+            };
             let fill = match (self.hover == Some(Target::Tab(page)), self.page == page) {
                 (true, _) => HOVER,
                 (false, true) => [64, 72, 88, 255],
@@ -501,26 +735,41 @@ impl Menu {
                 draw_library(c, library, &status, self.shelf, self.hover, pending);
                 self.hover.and_then(|t| hint(library, t))
             }
+            Page::Files => {
+                files::draw(c, media, &status, self.hover);
+                self.hover.and_then(|t| files::hint(media, t))
+            }
+            Page::Playing => {
+                playing::draw(c, media, &status, self.hover, now);
+                self.hover.and_then(|t| playing::hint(media, &status, t))
+            }
         };
-        let paged = self.page == Page::Library && pages(library.apps.len()) > 1;
+        let paged = match self.page {
+            Page::Library => pages(library.apps.len()) > 1,
+            Page::Files => media.pages() > 1,
+            Page::Playing | Page::Settings => false,
+        };
         let room = if paged { 700.0 } else { CONTENT_W };
-        match (&notice, hint) {
-            (Some(notice), _) if self.page == Page::Library => {
+        let media_note = media.note().filter(|_| self.page == Page::Files);
+        match (&notice, hint, media_note) {
+            (Some(notice), _, _) if self.page == Page::Library => {
                 let name = library
                     .app(notice.id)
                     .map_or("The Mac", |a| a.name.as_str());
                 let line = format!("{name}: {}", notice.text);
                 c.text_fit(MARGIN, FOOTER_BASELINE, 22.0, room, &line, NOTICE);
             }
-            (_, Some(hint)) => c.text_fit(MARGIN, FOOTER_BASELINE, 22.0, room, &hint, MUTED),
-            _ => c.text_fit(
-                MARGIN,
-                FOOTER_BASELINE,
-                22.0,
-                room,
-                "Point and pull the trigger to choose  ·  hold Menu to close",
-                MUTED,
-            ),
+            (_, _, Some(note)) => {
+                c.text_fit(MARGIN, FOOTER_BASELINE, 22.0, room, &note.text, NOTICE)
+            }
+            (_, Some(hint), _) => c.text_fit(MARGIN, FOOTER_BASELINE, 22.0, room, &hint, MUTED),
+            _ => {
+                let line = match self.page {
+                    Page::Playing => "With the menu closed, A pauses and the thumbstick skips",
+                    _ => "Point and pull the trigger to choose  ·  hold Menu to close",
+                };
+                c.text_fit(MARGIN, FOOTER_BASELINE, 22.0, room, line, MUTED);
+            }
         }
         true
     }
@@ -533,7 +782,12 @@ impl Menu {
             .try_normalize()
             .unwrap_or(Vec3::NEG_Z);
         let yaw = (-flat.x).atan2(-flat.z);
-        let mut centre = Vec3::from_array(head.position) - Vec3::Y * BELOW_EYES_M;
+        let below = if self.low {
+            BELOW_SCREEN_M
+        } else {
+            BELOW_EYES_M
+        };
+        let mut centre = Vec3::from_array(head.position) - Vec3::Y * below;
         if self.shape == Shape::Flat {
             centre += flat * RADIUS_M;
         }
@@ -587,6 +841,47 @@ impl Menu {
     }
 }
 
+/// What the buttons and thumbsticks do with the menu closed and nothing streaming.
+#[derive(Debug, PartialEq)]
+enum Shortcut {
+    Media(Intent),
+    Command(Command),
+    /// The panel, on the playing media's page.
+    Open,
+}
+
+/// A photo on show steps with the thumbstick and closes with B or Y. What plays pauses and
+/// resumes with A or X, and B or Y brings its page up; the thumbstick skips back and forth in a
+/// movie and between songs, and up and down it changes the music's visualizer.
+fn shortcut(media: &Media, primary: bool, secondary: bool, across: i8, up: i8) -> Option<Shortcut> {
+    if media.viewer().is_some() {
+        return match (secondary, across) {
+            (true, _) => Some(Shortcut::Media(Intent::ClosePhoto)),
+            (false, 0) => None,
+            (false, step) => Some(Shortcut::Media(Intent::Photo(step.into()))),
+        };
+    }
+    let playback = media.playback()?;
+    if primary {
+        let control = if playback.paused() {
+            MediaControl::Resume
+        } else {
+            MediaControl::Pause
+        };
+        return Some(Shortcut::Media(Intent::Control(control)));
+    }
+    if secondary {
+        return Some(Shortcut::Open);
+    }
+    match (across, up, playback.is_movie()) {
+        (0, 0, _) | (0, _, true) => None,
+        (0, up, false) => Some(Shortcut::Command(Command::Visualizer(up))),
+        (step, _, true) => Some(Shortcut::Media(Intent::Skip(i64::from(step) * SKIP_US))),
+        (step, _, false) if step > 0 => Some(Shortcut::Media(Intent::Control(MediaControl::Next))),
+        (_, _, false) => Some(Shortcut::Media(Intent::Control(MediaControl::Previous))),
+    }
+}
+
 /// From the controller to the panel, or `REACH_M` into the room when the ray misses it. A miss
 /// stops at the panel's surface too, so it never runs behind the panel, over which it is drawn.
 fn beam(aim: &Pose, cast: Option<(f32, Option<(f32, f32)>)>, head: &Pose) -> Option<Beam> {
@@ -600,19 +895,26 @@ fn beam(aim: &Pose, cast: Option<(f32, Option<(f32, f32)>)>, head: &Pose) -> Opt
     Beam::between(from, to, Vec3::from_array(head.position))
 }
 
-type Rect = (f32, f32, f32, f32);
-
 fn contains((x, y, w, h): Rect, (px, py): (f32, f32)) -> bool {
     (x..x + w).contains(&px) && (y..y + h).contains(&py)
 }
 
-fn tab_rect(page: Page) -> Rect {
-    let (w, gap) = (168.0, 12.0);
-    let right = LAYOUT.0 - MARGIN;
-    match page {
-        Page::Library => (right - 2.0 * w - gap, 36.0, w, 60.0),
-        Page::Settings => (right - w, 36.0, w, 60.0),
-    }
+/// The tab for `page`, right-aligned with the others on show; none for Playing while nothing
+/// plays.
+fn tab_rect(page: Page, playing: bool) -> Option<Rect> {
+    let shown = |p: &Page| playing || *p != Page::Playing;
+    let count = PAGES.iter().filter(|(p, _)| shown(p)).count() as f32;
+    let index = PAGES
+        .iter()
+        .filter(|(p, _)| shown(p))
+        .position(|(p, _)| *p == page)? as f32;
+    let (w, gap) = if count > 3.0 {
+        (138.0, 10.0)
+    } else {
+        (150.0, 12.0)
+    };
+    let left = LAYOUT.0 - MARGIN - count * w - (count - 1.0) * gap;
+    Some((left + index * (w + gap), 36.0, w, 60.0))
 }
 
 /// The two switches share the middle row.
@@ -668,8 +970,18 @@ fn on_page(library: &Library, shelf: usize) -> impl Iterator<Item = (usize, &App
         .take(PER_PAGE)
 }
 
-fn target_at(page: Page, library: &Library, shelf: usize, at: (f32, f32)) -> Option<Target> {
-    if let Some((page, _)) = PAGES.iter().find(|(p, _)| contains(tab_rect(*p), at)) {
+fn target_at(
+    page: Page,
+    library: &Library,
+    shelf: usize,
+    media: &Media,
+    at: (f32, f32),
+) -> Option<Target> {
+    let playing = media.playback().is_some();
+    if let Some((page, _)) = PAGES
+        .iter()
+        .find(|(p, _)| tab_rect(*p, playing).is_some_and(|r| contains(r, at)))
+    {
         return Some(Target::Tab(*page));
     }
     match page {
@@ -677,6 +989,8 @@ fn target_at(page: Page, library: &Library, shelf: usize, at: (f32, f32)) -> Opt
             .iter()
             .find(|(item, _)| contains(button_rect(*item), at))
             .map(|(item, _)| Target::Setting(*item)),
+        Page::Files => files::target_at(media, at),
+        Page::Playing => playing::target_at(media, at),
         Page::Library => {
             for (slot, (index, app)) in on_page(library, shelf).enumerate() {
                 let tile = tile_rect(slot);
@@ -751,6 +1065,11 @@ fn draw_library(
     if library.apps.is_empty() {
         let (title, detail) = if status.connected {
             ("No apps in the library", "Add apps in OpenLoop on the Mac")
+        } else if status.unpaired {
+            (
+                "Pair this headset with the Mac",
+                "Link it up over USB once, or run openloopd wifi pair on the Mac",
+            )
         } else {
             (
                 "Waiting for the Mac",
@@ -765,25 +1084,58 @@ fn draw_library(
         let pending = pending.filter(|r| r.id() == app.id);
         draw_tile(c, tile_rect(slot), app, hover, index, pending);
     }
-    let count = pages(library.apps.len());
-    if count > 1 {
-        for (next, label, enabled) in [(false, "‹", shelf > 0), (true, "›", shelf + 1 < count)]
-        {
+    let pager = Pager {
+        page: shelf,
+        pages: pages(library.apps.len()),
+        previous: Target::Previous,
+        next: Target::Next,
+    };
+    pager.draw(c, hover);
+}
+
+/// The page turners under a grid, and which page is on show.
+struct Pager {
+    page: usize,
+    pages: usize,
+    previous: Target,
+    next: Target,
+}
+
+impl Pager {
+    fn draw(&self, c: &mut Canvas, hover: Option<Target>) {
+        if self.pages <= 1 {
+            return;
+        }
+        let turners = [
+            (false, self.previous, self.page > 0),
+            (true, self.next, self.page + 1 < self.pages),
+        ];
+        for (next, target, enabled) in turners {
             let (x, y, w, h) = pager_rect(next);
-            let target = if next { Target::Next } else { Target::Previous };
             let fill = match (enabled, hover == Some(target)) {
                 (true, true) => HOVER,
                 (true, false) => BUTTON,
-                (false, _) => [30, 33, 40, 255],
+                (false, _) => DISABLED,
             };
             c.rounded_rect(x, y, w, h, 22.0, fill);
-            let ink = if enabled { WHITE } else { [80, 86, 98, 255] };
-            c.text_centred(x + w / 2.0, y + 40.0, 40.0, w, label, ink);
+            let ink = if enabled { WHITE } else { DISABLED_INK };
+            chevron(c, (x + w / 2.0, y + h / 2.0), 11.0, next, ink);
         }
-        let label = format!("{} / {count}", shelf + 1);
+        let label = format!("{} / {}", self.page + 1, self.pages);
         let between = (pager_rect(false).0 + 64.0 + pager_rect(true).0) / 2.0;
-        c.text_centred(between, FOOTER_BASELINE, 20.0, 64.0, &label, MUTED);
+        c.text_centred(between, FOOTER_BASELINE, 20.0, 84.0, &label, MUTED);
     }
+}
+
+/// A chevron `size` tall pointing right or left, centred on `at`.
+fn chevron(c: &mut Canvas, (x, y): (f32, f32), size: f32, right: bool, ink: Rgba) {
+    let (tip, back) = if right {
+        (x + size * 0.45, x - size * 0.45)
+    } else {
+        (x - size * 0.45, x + size * 0.45)
+    };
+    c.segment((back, y - size), (tip, y), 5.0, ink);
+    c.segment((tip, y), (back, y + size), 5.0, ink);
 }
 
 fn draw_tile(
@@ -851,8 +1203,12 @@ fn rotation(p: &Pose) -> Quat {
 mod tests {
     use super::*;
     use crate::library::Icon;
-    use crate::ui::load_font;
-    use crate::ui::tests::HOST_FONT;
+    use crate::media::VISUALIZERS;
+    use crate::pictures::Picture;
+    use crate::ui::tests::host_font;
+    use openloop_protocol::{
+        MediaClock, MediaEntry, MediaKind, MediaListing, MediaStarted, MediaVideoFormat, VideoCodec,
+    };
 
     fn app(id: u32, name: &str, running: bool, in_front: bool) -> App {
         App {
@@ -879,6 +1235,9 @@ mod tests {
             passthrough: false,
             sharpening: Some(true),
             route: connected.then_some(Route::UsbNetwork),
+            unpaired: false,
+            screen: false,
+            visualizer: 0,
         }
     }
 
@@ -897,7 +1256,13 @@ mod tests {
 
     fn step(m: &mut Menu, status: &Status) -> Outcome {
         let mut controllers = [ControllerState::default(); 2];
-        m.input(&mut controllers, &HEAD, status, Instant::now())
+        m.input(
+            &mut controllers,
+            &HEAD,
+            status,
+            &Media::default(),
+            Instant::now(),
+        )
     }
 
     #[test]
@@ -921,7 +1286,8 @@ mod tests {
         assert_eq!(pages(8), 1);
         assert_eq!(pages(9), 2);
         let lib = library((0..10).map(|i| app(i, "x", false, false)).collect());
-        let at = |shelf, point| target_at(Page::Library, &lib, shelf, point);
+        let media = Media::default();
+        let at = |shelf, point| target_at(Page::Library, &lib, shelf, &media, point);
         assert_eq!(at(1, centre(tile_rect(0))), Some(Target::Tile(8)));
         assert_eq!(at(1, centre(tile_rect(2))), None);
         assert_eq!(at(0, centre(pager_rect(true))), Some(Target::Next));
@@ -933,7 +1299,8 @@ mod tests {
     #[test]
     fn a_running_app_has_a_stop_button_and_a_stopped_one_does_not() {
         let lib = library(vec![app(1, "A", true, false), app(2, "B", false, false)]);
-        let at = |point| target_at(Page::Library, &lib, 0, point);
+        let media = Media::default();
+        let at = |point| target_at(Page::Library, &lib, 0, &media, point);
         let on_stop = |slot| centre(stop_rect(tile_rect(slot)));
         assert_eq!(at(on_stop(0)), Some(Target::Stop(0)));
         assert_eq!(at(on_stop(1)), Some(Target::Tile(1)));
@@ -943,15 +1310,28 @@ mod tests {
     #[test]
     fn tabs_and_settings_are_hit_on_their_page() {
         let lib = library(vec![]);
+        let media = Media::default();
+        let settings = centre(tab_rect(Page::Settings, false).unwrap());
         assert_eq!(
-            target_at(Page::Library, &lib, 0, centre(tab_rect(Page::Settings))),
+            target_at(Page::Library, &lib, 0, &media, settings),
             Some(Target::Tab(Page::Settings))
         );
         assert_eq!(
-            target_at(Page::Settings, &lib, 0, centre(button_rect(Item::Recenter))),
+            target_at(
+                Page::Settings,
+                &lib,
+                0,
+                &media,
+                centre(button_rect(Item::Recenter))
+            ),
             Some(Target::Setting(Item::Recenter))
         );
-        assert_eq!(target_at(Page::Library, &lib, 0, (4.0, 4.0)), None);
+        assert_eq!(target_at(Page::Library, &lib, 0, &media, (4.0, 4.0)), None);
+        assert_eq!(
+            tab_rect(Page::Playing, false),
+            None,
+            "only while something plays"
+        );
     }
 
     #[test]
@@ -966,7 +1346,7 @@ mod tests {
         let now = Instant::now();
         let choose = |m: &mut Menu, target| {
             let mut out = Outcome::default();
-            m.choose(target, now, &mut out);
+            m.choose(target, &Media::default(), now, &mut out);
             out.request
         };
         assert_eq!(choose(&mut m, Target::Tile(0)), Some(Request::Launch(10)));
@@ -991,7 +1371,12 @@ mod tests {
         let mut m = menu();
         m.set_library(library(vec![app(1, "Kenbu", false, false)]));
         m.panel = Some(HEAD);
-        m.choose(Target::Tile(0), Instant::now(), &mut Outcome::default());
+        m.choose(
+            Target::Tile(0),
+            &Media::default(),
+            Instant::now(),
+            &mut Outcome::default(),
+        );
         m.set_library(library(vec![app(1, "Kenbu", true, false)]));
         assert!(m.pending.is_some(), "running but not yet in front");
         m.set_library(library(vec![app(1, "Kenbu", true, true)]));
@@ -1004,7 +1389,12 @@ mod tests {
         let mut m = menu();
         m.set_library(library(vec![app(1, "Kenbu", true, false)]));
         m.panel = Some(HEAD);
-        m.choose(Target::Stop(0), Instant::now(), &mut Outcome::default());
+        m.choose(
+            Target::Stop(0),
+            &Media::default(),
+            Instant::now(),
+            &mut Outcome::default(),
+        );
         m.set_library(library(vec![app(1, "Kenbu", false, false)]));
         assert!(m.pending.is_none());
         assert!(m.panel.is_some(), "the library stays up after a stop");
@@ -1016,7 +1406,12 @@ mod tests {
         let apps = vec![app(1, "Kenbu", false, false)];
         m.set_library(library(apps.clone()));
         m.panel = Some(HEAD);
-        m.choose(Target::Tile(0), Instant::now(), &mut Outcome::default());
+        m.choose(
+            Target::Tile(0),
+            &Media::default(),
+            Instant::now(),
+            &mut Outcome::default(),
+        );
         m.set_library(Arc::new(Library {
             apps,
             notice: Some(Notice {
@@ -1029,7 +1424,12 @@ mod tests {
         assert!(m.pending.is_none());
         assert!(m.panel.is_some());
         assert_eq!(m.notice().map(|n| n.seq), Some(1));
-        m.choose(Target::Tile(0), Instant::now(), &mut Outcome::default());
+        m.choose(
+            Target::Tile(0),
+            &Media::default(),
+            Instant::now(),
+            &mut Outcome::default(),
+        );
         assert!(m.notice().is_none(), "read once the wearer tries again");
     }
 
@@ -1038,10 +1438,21 @@ mod tests {
         let mut m = menu();
         m.set_library(library(vec![app(1, "Kenbu", false, false)]));
         let start = Instant::now();
-        m.choose(Target::Tile(0), start, &mut Outcome::default());
+        m.choose(
+            Target::Tile(0),
+            &Media::default(),
+            start,
+            &mut Outcome::default(),
+        );
         let mut controllers = [ControllerState::default(); 2];
         let s = status(true, Some((1, 1)));
-        m.input(&mut controllers, &HEAD, &s, start + PENDING_FOR);
+        m.input(
+            &mut controllers,
+            &HEAD,
+            &s,
+            &Media::default(),
+            start + PENDING_FOR,
+        );
         assert!(m.pending.is_none());
     }
 
@@ -1088,8 +1499,21 @@ mod tests {
         controllers[1].active = true;
         controllers[1].trigger = 1.0;
         let closed = status(false, None);
-        m.input(&mut controllers.clone(), &HEAD, &closed, Instant::now());
-        let out = m.input(&mut controllers, &HEAD, &status(true, None), Instant::now());
+        let media = Media::default();
+        m.input(
+            &mut controllers.clone(),
+            &HEAD,
+            &closed,
+            &media,
+            Instant::now(),
+        );
+        let out = m.input(
+            &mut controllers,
+            &HEAD,
+            &status(true, None),
+            &media,
+            Instant::now(),
+        );
         assert!(m.panel.is_some());
         assert_eq!(out.request, None);
         assert_eq!(out.buzz, None);
@@ -1128,7 +1552,14 @@ mod tests {
     }
 
     fn point(m: &mut Menu, mut controllers: [ControllerState; 2]) {
-        m.input(&mut controllers, &HEAD, &status(true, None), Instant::now());
+        let s = status(true, None);
+        m.input(
+            &mut controllers,
+            &HEAD,
+            &s,
+            &Media::default(),
+            Instant::now(),
+        );
     }
 
     fn beam_end(beam: &Beam) -> Vec3 {
@@ -1216,11 +1647,12 @@ mod tests {
     fn redraw_only_on_change() {
         let mut m = menu();
         let s = status(true, None);
-        assert!(m.redraw(s));
-        assert!(!m.redraw(s));
+        let media = Media::default();
+        assert!(m.redraw(s, &media, ClientTime(0)));
+        assert!(!m.redraw(s, &media, ClientTime(0)));
         m.set_library(library(vec![app(1, "A", false, false)]));
-        assert!(m.redraw(s));
-        assert!(!m.redraw(s));
+        assert!(m.redraw(s, &media, ClientTime(0)));
+        assert!(!m.redraw(s, &media, ClientTime(0)));
     }
 
     fn sample_icon(size: usize, hue: [f32; 3]) -> Arc<Icon> {
@@ -1384,6 +1816,324 @@ mod tests {
         std::fs::write(path, png).unwrap();
     }
 
+    fn entry(name: &str, kind: MediaKind) -> MediaEntry {
+        MediaEntry {
+            name: name.into(),
+            path: format!("/home/me/{name}"),
+            kind,
+            size: 0,
+        }
+    }
+
+    fn folder(entries: Vec<MediaEntry>) -> Media {
+        Media::showing(MediaListing {
+            request: 1,
+            path: "/home/me".into(),
+            title: "me".into(),
+            parent: String::new(),
+            entries,
+            note: String::new(),
+        })
+    }
+
+    fn playing(session: u32, movie: bool) -> MediaStarted {
+        MediaStarted {
+            session,
+            path: "/home/me/x".into(),
+            title: if movie { "A Film" } else { "A Song" }.into(),
+            artist: "Someone".into(),
+            album: "Something".into(),
+            duration_ms: 225_000,
+            video: movie.then(|| MediaVideoFormat {
+                codec: VideoCodec::Hevc,
+                width: 3840,
+                height: 2160,
+                config: Vec::new(),
+            }),
+            track: 2,
+            tracks: if movie { 0 } else { 9 },
+        }
+    }
+
+    fn run(
+        m: &mut Menu,
+        media: &Media,
+        controllers: &mut [ControllerState; 2],
+        at: Instant,
+    ) -> Outcome {
+        m.input(controllers, &HEAD, &status(true, None), media, at)
+    }
+
+    /// A Menu open on `page` and settled, with what `media` holds.
+    fn settled(page: Page, media: &Media) -> Menu {
+        let mut m = menu();
+        run(
+            &mut m,
+            media,
+            &mut [ControllerState::default(); 2],
+            Instant::now(),
+        );
+        m.page = page;
+        m
+    }
+
+    #[test]
+    fn the_files_grid_fits_and_its_tiles_are_the_entries() {
+        for slot in 0..crate::media::PER_PAGE {
+            let (x, y, w, h) = files::tile_rect(slot);
+            assert!(x >= MARGIN - 0.01 && x + w <= LAYOUT.0 - MARGIN + 0.01);
+            let (_, up_y, _, up_h) = files::up_rect();
+            assert!(y >= up_y + up_h && y + h <= pager_rect(false).1);
+        }
+        let media = folder(
+            (0..12)
+                .map(|i| entry(&format!("{i}.jpg"), MediaKind::Image))
+                .collect(),
+        );
+        let lib = library(vec![]);
+        let at = |point| target_at(Page::Files, &lib, 0, &media, point);
+        assert_eq!(at(centre(files::tile_rect(0))), Some(Target::Entry(0)));
+        assert_eq!(at(centre(files::tile_rect(9))), Some(Target::Entry(9)));
+        assert_eq!(at(centre(files::up_rect())), Some(Target::Up));
+        assert_eq!(at(centre(pager_rect(true))), Some(Target::FilesNext));
+        assert_eq!(at(centre(pager_rect(false))), None, "on the first page");
+        assert_eq!(
+            at(centre(files::close_photo_rect())),
+            None,
+            "no photo on show"
+        );
+        let tab = centre(tab_rect(Page::Files, false).unwrap());
+        assert_eq!(at(tab), Some(Target::Tab(Page::Files)));
+    }
+
+    #[test]
+    fn the_thumbstick_turns_pages_once_then_again_while_held() {
+        let media = folder(
+            (0..35)
+                .map(|i| entry(&format!("{i}"), MediaKind::Folder))
+                .collect(),
+        );
+        let mut m = settled(Page::Files, &media);
+        let mut stick = [ControllerState::default(); 2];
+        stick[1].active = true;
+        stick[1].thumbstick = [1.0, 0.0];
+        let t0 = Instant::now();
+        let out = run(&mut m, &media, &mut stick.clone(), t0);
+        assert_eq!(out.media, Some(Intent::Page(1)));
+        let held = run(
+            &mut m,
+            &media,
+            &mut stick.clone(),
+            t0 + Duration::from_millis(100),
+        );
+        assert_eq!(held.media, None);
+        let again = run(&mut m, &media, &mut stick.clone(), t0 + REPEAT_AFTER);
+        assert_eq!(
+            again.media,
+            Some(Intent::Page(1)),
+            "media has not turned yet"
+        );
+        stick[1].thumbstick = [-1.0, 0.0];
+        let back = run(&mut m, &media, &mut stick, t0 + REPEAT_AFTER * 2);
+        assert_eq!(back.media, None, "nothing before the first page");
+    }
+
+    #[test]
+    fn a_stick_repeats_after_a_pause_and_lets_go_below_the_release() {
+        let mut r = Repeater::default();
+        let t0 = Instant::now();
+        assert_eq!(r.step(0.9, t0), 1);
+        assert_eq!(r.step(0.6, t0), 0, "held between release and push");
+        assert_eq!(r.step(0.9, t0 + REPEAT_AFTER), 1);
+        assert_eq!(r.step(0.9, t0 + REPEAT_AFTER + REPEAT_EVERY / 2), 0);
+        assert_eq!(r.step(0.9, t0 + REPEAT_AFTER + REPEAT_EVERY), 1);
+        assert_eq!(r.step(0.1, t0 + REPEAT_AFTER * 3), 0);
+        assert_eq!(r.step(-0.9, t0 + REPEAT_AFTER * 3), -1);
+    }
+
+    #[test]
+    fn a_short_press_opens_and_closes_the_menu_while_nothing_streams() {
+        let media = Media::default();
+        let mut m = settled(Page::Library, &media);
+        m.close();
+        let t0 = Instant::now();
+        let press = |m: &mut Menu, video, at: Instant| {
+            let s = status(true, video);
+            let mut down = [ControllerState::default(); 2];
+            down[LEFT].buttons = button::MENU;
+            m.input(&mut down, &HEAD, &s, &media, at);
+            let mut up = [ControllerState::default(); 2];
+            m.input(&mut up, &HEAD, &s, &media, at + Duration::from_millis(100));
+            up
+        };
+        press(&mut m, None, t0);
+        assert!(m.panel.is_some());
+        press(&mut m, None, t0 + HOLD);
+        assert!(m.panel.is_none());
+        let seen = press(&mut m, Some((10, 10)), t0 + HOLD * 2);
+        assert!(m.panel.is_none(), "a streaming app gets the press");
+        assert_eq!(seen[LEFT].buttons & button::MENU, button::MENU);
+    }
+
+    #[test]
+    fn with_the_menu_closed_the_buttons_step_photos_and_play_media() {
+        let mut media = folder(vec![
+            entry("a.jpg", MediaKind::Image),
+            entry("b.jpg", MediaKind::Image),
+        ]);
+        let short = |media: &Media, a, b, x, y| shortcut(media, a, b, x, y);
+        assert_eq!(short(&media, true, true, 1, 1), None, "nothing on show");
+        let (now, at) = (ClientTime(0), Instant::now());
+        media.act(Intent::Open(0), now, at);
+        assert_eq!(
+            short(&media, false, false, 1, 0),
+            Some(Shortcut::Media(Intent::Photo(1)))
+        );
+        assert_eq!(
+            short(&media, false, true, 0, 0),
+            Some(Shortcut::Media(Intent::ClosePhoto))
+        );
+        media.started(playing(1, true), at);
+        let pause = Shortcut::Media(Intent::Control(MediaControl::Pause));
+        assert_eq!(short(&media, true, false, 0, 0), Some(pause));
+        assert_eq!(
+            short(&media, false, false, -1, 0),
+            Some(Shortcut::Media(Intent::Skip(-SKIP_US)))
+        );
+        assert_eq!(
+            short(&media, false, false, 0, 1),
+            None,
+            "a movie has no visualizer"
+        );
+        assert_eq!(short(&media, false, true, 0, 0), Some(Shortcut::Open));
+        media.clocked(MediaClock {
+            session: 1,
+            paused: true,
+            ..MediaClock::default()
+        });
+        let resume = Shortcut::Media(Intent::Control(MediaControl::Resume));
+        assert_eq!(short(&media, true, false, 0, 0), Some(resume));
+        media.started(playing(2, false), at);
+        let next = Shortcut::Media(Intent::Control(MediaControl::Next));
+        assert_eq!(short(&media, false, false, 1, 0), Some(next));
+        let previous = Shortcut::Media(Intent::Control(MediaControl::Previous));
+        assert_eq!(short(&media, false, false, -1, 0), Some(previous));
+        let visualizer = Shortcut::Command(Command::Visualizer(-1));
+        assert_eq!(short(&media, false, false, 0, -1), Some(visualizer));
+    }
+
+    #[test]
+    fn a_shortcut_is_kept_from_the_mac_and_ticks_the_hand() {
+        let mut media = folder(vec![entry("a.jpg", MediaKind::Image)]);
+        media.act(Intent::Open(0), ClientTime(0), Instant::now());
+        let mut m = settled(Page::Files, &media);
+        assert!(m.panel.is_none(), "a photo takes the panel away");
+        let mut controllers = [ControllerState::default(); 2];
+        controllers[RIGHT].active = true;
+        controllers[RIGHT].buttons = button::SECONDARY;
+        let out = run(&mut m, &media, &mut controllers, Instant::now());
+        assert_eq!(out.media, Some(Intent::ClosePhoto));
+        assert_eq!(out.buzz, Some(RIGHT));
+        assert_eq!(controllers[RIGHT].buttons, 0);
+        let again = run(&mut m, &media, &mut controllers.clone(), Instant::now());
+        assert_eq!(again.media, None, "a held button acts once");
+    }
+
+    #[test]
+    fn the_panel_makes_way_for_the_screen_and_comes_back_after() {
+        let mut media = folder(vec![
+            entry("a.jpg", MediaKind::Image),
+            entry("film.mkv", MediaKind::Video),
+            entry("song.mp3", MediaKind::Audio),
+        ]);
+        let mut m = settled(Page::Files, &media);
+        let (now, at) = (ClientTime(0), Instant::now());
+        let step = |m: &mut Menu, media: &Media| {
+            run(
+                m,
+                media,
+                &mut [ControllerState::default(); 2],
+                Instant::now(),
+            );
+        };
+        media.act(Intent::Open(0), now, at);
+        step(&mut m, &media);
+        assert!(m.panel.is_none(), "the photo");
+        media.act(Intent::ClosePhoto, now, at);
+        step(&mut m, &media);
+        assert!(m.panel.is_some() && m.page == Page::Files);
+        media.started(playing(1, true), at);
+        step(&mut m, &media);
+        assert!(m.panel.is_none(), "the movie");
+        media.ended(1, String::new());
+        step(&mut m, &media);
+        assert!(m.panel.is_some() && m.page == Page::Files);
+        media.started(playing(2, false), at);
+        step(&mut m, &media);
+        assert_eq!(m.page, Page::Playing, "a song chosen shows its page");
+        m.page = Page::Files;
+        media.started(playing(3, false), at);
+        step(&mut m, &media);
+        assert_eq!(
+            m.page,
+            Page::Files,
+            "the next song leaves the wearer where they are"
+        );
+        m.page = Page::Playing;
+        media.ended(3, String::new());
+        step(&mut m, &media);
+        assert_eq!(m.page, Page::Files);
+        assert!(m.panel.is_some());
+    }
+
+    #[test]
+    fn the_playing_page_pauses_skips_and_seeks() {
+        let mut media = Media::default();
+        let at = Instant::now();
+        media.started(playing(5, false), at);
+        let lib = library(vec![]);
+        let mut m = settled(Page::Playing, &media);
+        let on = |transport| {
+            playing::buttons(false)
+                .into_iter()
+                .find(|(t, _)| *t == transport)
+                .map(|(_, rect)| centre(rect))
+                .unwrap()
+        };
+        let hit = |point| target_at(Page::Playing, &lib, 0, &media, point);
+        assert_eq!(
+            hit(on(Transport::PlayPause)),
+            Some(Target::Transport(Transport::PlayPause))
+        );
+        let mut out = Outcome::default();
+        m.choose(
+            Target::Transport(Transport::PlayPause),
+            &media,
+            at,
+            &mut out,
+        );
+        assert_eq!(out.media, Some(Intent::Control(MediaControl::Pause)));
+        let mut out = Outcome::default();
+        m.choose(
+            Target::Transport(Transport::Visualizer),
+            &media,
+            at,
+            &mut out,
+        );
+        assert_eq!(out.command, Some(Command::Visualizer(1)));
+        let (x, y, w, h) = playing::PROGRESS;
+        let quarter = (x + w / 4.0, y + h / 2.0);
+        assert_eq!(hit(quarter), Some(Target::Progress));
+        m.cursor = Some(quarter);
+        let mut out = Outcome::default();
+        m.choose(Target::Progress, &media, at, &mut out);
+        assert_eq!(out.media, Some(Intent::SeekTo(0.25)));
+        assert!(tab_rect(Page::Playing, true).is_some());
+        assert_eq!(playing::clock_text(3_725_000_000), "1:02:05");
+        assert_eq!(playing::clock_text(65_000_000), "1:05");
+        assert_eq!(VISUALIZERS.len(), 4);
+    }
+
     /// Draws the panel in several states to PNGs, to look at:
     /// `OPENLOOP_MENU_PNG=<dir> cargo test -p openloop-quest menu::tests::render`.
     #[test]
@@ -1394,11 +2144,11 @@ mod tests {
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).unwrap();
         let shoot = |name: &str, set: &dyn Fn(&mut Menu) -> Status| {
-            let font = load_font(HOST_FONT);
+            let font = host_font();
             let canvas = Canvas::with_font(PIXELS.0, PIXELS.1, PIXELS.0 as f32 / LAYOUT.0, font);
             let mut m = Menu::with_canvas(Shape::Curved, canvas);
             let s = set(&mut m);
-            m.redraw(s);
+            m.redraw(s, &Media::default(), ClientTime(0));
             if let Some(cursor) = m.cursor() {
                 draw_cursor(&mut m.canvas, cursor);
             }
@@ -1450,5 +2200,143 @@ mod tests {
             m.hover = Some(Target::Setting(Item::Passthrough));
             status(true, Some((3360, 1760)))
         });
+        let media = sample_media();
+        let shoot_media = |name: &str, media: &Media, set: &dyn Fn(&mut Menu) -> Status| {
+            let canvas =
+                Canvas::with_font(PIXELS.0, PIXELS.1, PIXELS.0 as f32 / LAYOUT.0, host_font());
+            let mut m = Menu::with_canvas(Shape::Curved, canvas);
+            let s = set(&mut m);
+            m.redraw(s, media, ClientTime(61_000_000_000));
+            write_png(&dir.join(format!("{name}.png")), &m.canvas);
+        };
+        shoot_media("files", &media, &|m| {
+            m.page = Page::Files;
+            m.hover = Some(Target::Entry(4));
+            status(true, None)
+        });
+        let mut viewing = sample_media();
+        viewing.act(Intent::Open(3), ClientTime(0), Instant::now());
+        viewing.act(Intent::Page(1), ClientTime(0), Instant::now());
+        shoot_media("files-photo-page-2", &viewing, &|m| {
+            m.page = Page::Files;
+            m.hover = Some(Target::ClosePhoto);
+            Status {
+                screen: true,
+                ..status(true, None)
+            }
+        });
+        shoot_media("files-empty", &folder(Vec::new()), &|m| {
+            m.page = Page::Files;
+            m.hover = Some(Target::Up);
+            status(true, None)
+        });
+        shoot_media("files-opening", &Media::default(), &|m| {
+            m.page = Page::Files;
+            status(true, None)
+        });
+        let mut song = sample_media();
+        song.started(playing(9, false), Instant::now());
+        song.clocked(MediaClock {
+            session: 9,
+            position_us: 61_000_000,
+            at: ClientTime(61_000_000_000),
+            ..MediaClock::default()
+        });
+        song.set_art(sample_art());
+        shoot_media("playing-song", &song, &|m| {
+            m.page = Page::Playing;
+            m.hover = Some(Target::Transport(Transport::Visualizer));
+            status(true, None)
+        });
+        let mut film = sample_media();
+        film.started(playing(10, true), Instant::now());
+        film.clocked(MediaClock {
+            session: 10,
+            position_us: 4_000_000_000,
+            at: ClientTime(61_000_000_000),
+            paused: true,
+            ..MediaClock::default()
+        });
+        shoot_media("playing-movie", &film, &|m| {
+            m.page = Page::Playing;
+            m.hover = Some(Target::Progress);
+            Status {
+                screen: true,
+                ..status(true, None)
+            }
+        });
+        let (width, height) = crate::screen::CAPTION_PIXELS;
+        let mut caption = Canvas::with_font(width, height, 1.0, host_font());
+        crate::screen::draw_caption(
+            &mut caption,
+            "I have been waiting for you for a very long time,\nlonger than you would believe",
+        );
+        write_png(&dir.join("caption.png"), &caption);
+    }
+
+    /// A gradient picture with a disc, `width` × `height`, in colours from `hue`.
+    fn sample_picture(width: usize, height: usize, hue: [f32; 3]) -> Arc<Picture> {
+        let mut rgba = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let (u, v) = (x as f32 / width as f32, y as f32 / height as f32);
+                let d = (u - 0.65).hypot((v - 0.4) * height as f32 / width as f32);
+                let disc = if d < 0.18 {
+                    1.0
+                } else {
+                    0.35 + 0.5 * (1.0 - v)
+                };
+                rgba.extend(hue.map(|h| ((h * disc + 0.15 * u) * 255.0).min(255.0) as u8));
+                rgba.push(255);
+            }
+        }
+        Arc::new(Picture {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    fn sample_art() -> Arc<Picture> {
+        sample_picture(256, 256, [0.95, 0.45, 0.2])
+    }
+
+    fn sample_media() -> Media {
+        let names = [
+            ("Holiday 2024", MediaKind::Folder),
+            ("Extreme Pro", MediaKind::Drive),
+            ("beach.jpg", MediaKind::Image),
+            (
+                "sunset over the harbour with a long name.jpg",
+                MediaKind::Image,
+            ),
+            ("portrait.png", MediaKind::Image),
+            ("The Long Film (2019).mkv", MediaKind::Video),
+            ("clip.mp4", MediaKind::Video),
+            ("01 - Opening.flac", MediaKind::Audio),
+            ("02 - Song.mp3", MediaKind::Audio),
+            ("waiting.heic", MediaKind::Image),
+            ("next-page.jpg", MediaKind::Image),
+        ];
+        let mut media = folder(names.iter().map(|(n, k)| entry(n, *k)).collect());
+        let pictures = [
+            ("beach.jpg", sample_picture(256, 170, [0.2, 0.6, 0.95])),
+            (
+                "sunset over the harbour with a long name.jpg",
+                sample_picture(256, 144, [0.95, 0.5, 0.3]),
+            ),
+            ("portrait.png", sample_picture(170, 256, [0.5, 0.85, 0.4])),
+            (
+                "The Long Film (2019).mkv",
+                sample_picture(256, 107, [0.7, 0.3, 0.9]),
+            ),
+            ("01 - Opening.flac", sample_art()),
+            ("next-page.jpg", sample_picture(256, 192, [0.9, 0.8, 0.2])),
+        ];
+        for (name, picture) in pictures {
+            media.set_thumb(&format!("/home/me/{name}"), Some(picture));
+        }
+        media.set_thumb("/home/me/clip.mp4", None);
+        media
     }
 }

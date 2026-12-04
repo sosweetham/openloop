@@ -269,6 +269,235 @@ impl ClientStats {
     pub const UNKNOWN: u8 = u8::MAX;
 }
 
+/// A wire code this build does not know. Only decoding makes one, so a known code always
+/// arrives as its own variant and every value survives a round trip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Unknown(u8);
+
+impl Unknown {
+    pub fn code(self) -> u8 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for Unknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// What a [`MediaEntry`] is. A kind this build does not know arrives as `Other`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MediaKind {
+    Folder,
+    /// A removable drive's top folder.
+    Drive,
+    Video,
+    Audio,
+    Image,
+    Other(Unknown),
+}
+
+impl MediaKind {
+    pub fn code(self) -> u8 {
+        match self {
+            MediaKind::Folder => 1,
+            MediaKind::Drive => 2,
+            MediaKind::Video => 3,
+            MediaKind::Audio => 4,
+            MediaKind::Image => 5,
+            MediaKind::Other(unknown) => unknown.code(),
+        }
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => MediaKind::Folder,
+            2 => MediaKind::Drive,
+            3 => MediaKind::Video,
+            4 => MediaKind::Audio,
+            5 => MediaKind::Image,
+            code => MediaKind::Other(Unknown(code)),
+        }
+    }
+
+    /// Opening it lists what it holds.
+    pub fn is_folder(self) -> bool {
+        matches!(self, MediaKind::Folder | MediaKind::Drive)
+    }
+}
+
+/// One thing in a folder of the Mac's (docs/ARCHITECTURE.md § Media).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaEntry {
+    pub name: String,
+    /// The Mac's own name for it, which the client sends back as is to open it.
+    pub path: String,
+    pub kind: MediaKind,
+    /// Bytes; 0 for folders.
+    pub size: u64,
+}
+
+/// The answer to [`Message::BrowseMedia`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaListing {
+    pub request: u32,
+    /// The folder listed, as the Mac names it; empty for the places (home, drives).
+    pub path: String,
+    /// What to call it.
+    pub title: String,
+    /// The folder above it, or empty for the places.
+    pub parent: String,
+    /// Folders first, then by name.
+    pub entries: Vec<MediaEntry>,
+    /// For the wearer: why the folder could not be listed or was cut short; empty when it was
+    /// listed whole.
+    pub note: String,
+}
+
+/// The answer to [`Message::FetchPicture`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaPicture {
+    pub request: u32,
+    /// A baseline JPEG, upright, at most the size asked for on its longer side; empty when the
+    /// entry has no picture.
+    pub jpeg: Vec<u8>,
+    /// Why there is none; empty when there is one.
+    pub note: String,
+}
+
+/// A coding format a [`MediaVideoFormat`] carries. The Mac converts anything else to one of
+/// these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+    Other(Unknown),
+}
+
+impl VideoCodec {
+    pub fn code(self) -> u8 {
+        match self {
+            VideoCodec::H264 => 1,
+            VideoCodec::Hevc => 2,
+            VideoCodec::Other(unknown) => unknown.code(),
+        }
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => VideoCodec::H264,
+            2 => VideoCodec::Hevc,
+            code => VideoCodec::Other(Unknown(code)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaVideoFormat {
+    pub codec: VideoCodec,
+    pub width: u32,
+    pub height: u32,
+    /// The parameter sets the decoder is configured with, Annex-B.
+    pub config: Vec<u8>,
+}
+
+/// A movie or a song started playing (docs/ARCHITECTURE.md § Media). Its sound comes as an
+/// ordinary audio stream; its pictures as [`Message::MediaFrame`]s.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaStarted {
+    /// Names this playback in every message about it; it counts up across links.
+    pub session: u32,
+    pub path: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// 0 when unknown.
+    pub duration_ms: u64,
+    /// `None` for sound alone.
+    pub video: Option<MediaVideoFormat>,
+    /// Which of the folder's tracks this is, from 1, and how many there are; 0 for a movie.
+    pub track: u16,
+    pub tracks: u16,
+}
+
+/// One access unit of a playing movie, Annex-B, or a piece of one: a unit larger than
+/// [`MAX_MEDIA_CHUNK`] is cut into pieces so sound and clock pings are not held up behind it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaFrame {
+    pub session: u32,
+    /// Counts the times the Mac restarted the stream, at a seek; a segment's first unit is a
+    /// keyframe, and units of an older segment are stale.
+    pub segment: u32,
+    /// Media time, microseconds.
+    pub pts_us: i64,
+    pub keyframe: bool,
+    /// Where `data` starts in the unit, and the unit's whole length.
+    pub offset: u32,
+    pub total: u32,
+    pub data: Vec<u8>,
+}
+
+/// Where a playback is: media time `position_us` is shown and heard at client time `at`, and
+/// from there runs at rate 1 unless `paused`. Sent at every start, seek, pause and resume, and
+/// about once a second between.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MediaClock {
+    pub session: u32,
+    pub segment: u32,
+    pub position_us: i64,
+    pub at: ClientTime,
+    pub paused: bool,
+}
+
+/// A subtitle: `text` is shown from media time `start_us` until `end_us`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaCue {
+    pub session: u32,
+    pub segment: u32,
+    pub start_us: i64,
+    pub end_us: i64,
+    pub text: String,
+}
+
+/// What the wearer asks of the playing media.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaControl {
+    Pause,
+    Resume,
+    Seek {
+        position_ms: u64,
+    },
+    /// The folder's next or previous track.
+    Next,
+    Previous,
+    Stop,
+}
+
+/// A Mac the headset can reach over Wi-Fi.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WifiHost {
+    /// The key its Wi-Fi node is known by.
+    pub key: [u8; 32],
+    /// What the wearer knows it by: its host name.
+    pub name: String,
+    /// Where it listens on the local network, as `ip:port`; mDNS finds it again once these
+    /// change.
+    pub addresses: Vec<String>,
+}
+
+/// The most addresses one [`WifiHost`] carries.
+pub const MAX_WIFI_ADDRESSES: usize = 32;
+/// The most entries one [`MediaListing`] carries.
+pub const MAX_MEDIA_ENTRIES: usize = 20_000;
+/// The most bytes the entries of one [`MediaListing`] take on the wire: room to spare inside a
+/// framed message, however long their names.
+pub const MAX_MEDIA_LISTING_BYTES: usize = 16 << 20;
+/// The largest piece of an access unit one [`Message::MediaFrame`] carries.
+pub const MAX_MEDIA_CHUNK: usize = 256 << 10;
+/// The largest JPEG one [`MediaPicture`] carries.
+pub const MAX_PICTURE_BYTES: usize = 16 << 20;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
     ClientHello(ClientHello),
@@ -331,4 +560,53 @@ pub enum Message {
     },
     /// Client → Mac, about once a second.
     ClientStats(ClientStats),
+    /// Client → Mac: list folder `path`, or the places (home, drives) for an empty one. Only
+    /// folders and media are listed, and only under the places (docs/ARCHITECTURE.md § Media).
+    BrowseMedia {
+        request: u32,
+        path: String,
+    },
+    /// Mac → client.
+    MediaListing(MediaListing),
+    /// Client → Mac: a picture of entry `path` at most `size` pixels on a side: the photo
+    /// itself, a movie's poster or a frame of it, a song's album art.
+    FetchPicture {
+        request: u32,
+        path: String,
+        size: u16,
+    },
+    /// Mac → client.
+    MediaPicture(MediaPicture),
+    /// Client → Mac: play movie or song `path` from `start_ms`, replacing whatever plays; a song
+    /// is followed by the rest of its folder's.
+    PlayMedia {
+        path: String,
+        start_ms: u64,
+    },
+    /// Client → Mac: about playback `session`; ignored for any other.
+    ControlMedia {
+        session: u32,
+        control: MediaControl,
+    },
+    /// Mac → client.
+    MediaStarted(MediaStarted),
+    /// Mac → client.
+    MediaFrame(MediaFrame),
+    /// Mac → client.
+    MediaClock(MediaClock),
+    /// Mac → client.
+    MediaCue(MediaCue),
+    /// Mac → client: playback `session` is over; `note` says why when it did not just end.
+    MediaEnded {
+        session: u32,
+        note: String,
+    },
+    /// Client → Mac, after its hello on every route: the key the headset's Wi-Fi node is known
+    /// by. The Mac answers with [`Message::WifiHost`]; over USB it also pairs the key
+    /// (docs/ARCHITECTURE.md § Wi-Fi).
+    PairWifi {
+        key: [u8; 32],
+    },
+    /// Mac → client: how to reach the Mac over Wi-Fi.
+    WifiHost(WifiHost),
 }

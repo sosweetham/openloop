@@ -1,15 +1,19 @@
-//! The Mac's clocks: `mach_absolute_time` ticks, the unit of `AudioTimeStamp::mHostTime`, and
-//! `XrTime`, nanoseconds on `CLOCK_UPTIME_RAW`. clock_gettime(3): CLOCK_UPTIME_RAW "is identical
-//! to the result of mach_absolute_time() after the appropriate mach_timebase conversion".
+//! The host's clocks. On the Mac, `mach_absolute_time` ticks, the unit of
+//! `AudioTimeStamp::mHostTime`, and `XrTime`, nanoseconds on `CLOCK_UPTIME_RAW`. clock_gettime(3):
+//! CLOCK_UPTIME_RAW "is identical to the result of mach_absolute_time() after the appropriate
+//! mach_timebase conversion". On Linux, `XrTime` is `CLOCK_MONOTONIC` and a tick a nanosecond.
 
+#[cfg(target_os = "macos")]
 use std::sync::OnceLock;
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct MachTimebaseInfo {
     numer: u32,
     denom: u32,
 }
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     // <mach/mach_time.h>
     fn mach_absolute_time() -> u64;
@@ -19,11 +23,25 @@ unsafe extern "C" {
 }
 
 /// `XrTime` now: nanoseconds on the Mac's monotonic clock.
+#[cfg(target_os = "macos")]
 pub fn now_ns() -> i64 {
     // SAFETY: CLOCK_UPTIME_RAW is always available on macOS.
     unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) as i64 }
 }
 
+/// `XrTime` now: nanoseconds on `CLOCK_MONOTONIC`.
+#[cfg(not(target_os = "macos"))]
+pub fn now_ns() -> i64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a valid out pointer; CLOCK_MONOTONIC is always available.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec * 1_000_000_000 + ts.tv_nsec
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn host_ticks() -> u64 {
     // SAFETY: reads the commpage clock; no preconditions.
     unsafe { mach_absolute_time() }
@@ -38,6 +56,12 @@ pub struct Timebase {
 }
 
 impl Timebase {
+    #[cfg(not(target_os = "macos"))]
+    pub fn host() -> Timebase {
+        Timebase { numer: 1, denom: 1 }
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn host() -> Timebase {
         static HOST: OnceLock<Timebase> = OnceLock::new();
         *HOST.get_or_init(|| {
@@ -96,6 +120,7 @@ mod tests {
         assert_eq!(tb.ticks_to_ns(u64::MAX), i64::MAX);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn host_ticks_land_on_uptime_raw() {
         let tb = Timebase::host();

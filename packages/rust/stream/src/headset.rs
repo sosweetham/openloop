@@ -6,8 +6,8 @@ use std::thread;
 use std::time::Duration;
 
 use openloop_protocol::{
-    AudioFormat, AudioHeader, ClientStats, ControllerState, DeviceProfile, Message,
-    PROTOCOL_VERSION, ServerHello, Tracking, VideoHeader, View,
+    AudioFormat, AudioHeader, ClientStats, ControllerState, DeviceProfile, MediaFrameHeader,
+    Message, PROTOCOL_VERSION, ServerHello, Tracking, VideoHeader, View,
 };
 
 use crate::link::{Link, Route, Traffic, Transport};
@@ -100,6 +100,9 @@ pub struct HeadsetState {
     pub route: Option<Route>,
     /// A link is up and its client said hello.
     greeted: bool,
+    /// Numbers the links: it moves on each time one comes or goes and survives `retire`, so a
+    /// request tagged with it can be told apart from one the previous link sent.
+    link: u64,
     /// OpenLoop's menu holds input focus on the headset. Cleared with the link, so a lost headset
     /// never leaves an app unfocused.
     focus_lost: bool,
@@ -122,6 +125,11 @@ impl HeadsetState {
         self.greeted
     }
 
+    /// The number of the current link, or of the gap after one; see [`Observer::media`].
+    pub fn link(&self) -> u64 {
+        self.link
+    }
+
     /// Whether the app should have input focus.
     pub fn app_focused(&self) -> bool {
         !self.focus_lost
@@ -137,6 +145,7 @@ impl HeadsetState {
             },
             profile: self.profile.take(),
             recenters: self.recenters,
+            link: self.link,
             ..Self::default()
         };
     }
@@ -177,6 +186,29 @@ pub enum Change {
 /// in order. It must not call back into the [`Headset`].
 pub trait Observer: Send + Sync {
     fn changed(&self, state: &HeadsetState, change: Change);
+    /// The wearer's `BrowseMedia`, `FetchPicture`, `PlayMedia` or `ControlMedia`, told on the
+    /// link thread without the state locked (docs/ARCHITECTURE.md § Media). It must not block.
+    /// `link` is [`HeadsetState::link`] when the request was read: every `Linked` and `Unlinked`
+    /// moves that number on before it is told, so a request whose number is no longer the latest
+    /// came from a link that has since gone. Answer it with [`Headset::send_on`].
+    fn media(&self, _request: Message, _link: u64) {}
+    /// The headset's `PairWifi` with its key, the route it came over and the way back to the link
+    /// that sent it, told as `media` is (docs/ARCHITECTURE.md § Wi-Fi).
+    fn pair_wifi(&self, _key: [u8; 32], _route: Route, _reply: Reply) {}
+}
+
+/// The link a request came over, for its answer: a link that has since been replaced or closed
+/// drops the answer rather than handing it to another headset.
+#[derive(Clone)]
+pub struct Reply(std::sync::Weak<dyn Link>);
+
+impl Reply {
+    /// Sends on the requesting link; `false` once that link is gone.
+    pub fn send(&self, message: &Message) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|link| link.send(message).is_ok())
+    }
 }
 
 /// Owns the transport and the current headset link; shared between its owner and its threads.
@@ -243,6 +275,19 @@ impl Headset {
         self.current().and_then(|link| link.traffic())
     }
 
+    /// Sends to the current headset if it is still link number `link` ([`HeadsetState::link`]);
+    /// dropped otherwise, so an answer never reaches a headset that did not ask.
+    pub fn send_on(&self, link: u64, message: &Message) -> bool {
+        let target = {
+            let state = self.state();
+            if state.link != link {
+                return false;
+            }
+            self.current()
+        };
+        target.is_some_and(|target| target.send(message).is_ok())
+    }
+
     /// Sends to the current headset; dropped when none is connected.
     pub fn send(&self, message: &Message) -> bool {
         self.current()
@@ -295,6 +340,13 @@ impl Headset {
             .is_some_and(|link| link.send_audio(header, samples).is_ok())
     }
 
+    /// Sends a piece of a media access unit without copying it; dropped when no headset is
+    /// connected.
+    pub fn send_media_frame(&self, header: MediaFrameHeader, data: &[u8]) -> bool {
+        self.current()
+            .is_some_and(|link| link.send_media_frame(header, data).is_ok())
+    }
+
     /// Tells the headset `stream` is over, if it is the one it was told about.
     pub fn end_audio(&self, stream: u16) {
         let mut state = self.state();
@@ -306,18 +358,21 @@ impl Headset {
     }
 
     fn serve(self: &Arc<Self>, link: Arc<dyn Link>, route: Route) {
-        if let Some(old) = self
-            .link
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(link.clone())
         {
-            old.shutdown();
-        }
-        {
+            // The link is swapped and numbered under the state lock (always taken before the
+            // link's), so `send_on` never sees the new link under the old number.
             let mut state = self.state();
+            if let Some(old) = self
+                .link
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replace(link.clone())
+            {
+                old.shutdown();
+            }
             state.retire();
             state.route = Some(route);
+            state.link = state.link.wrapping_add(1);
             self.notify(&state, Change::Linked);
         }
 
@@ -336,16 +391,19 @@ impl Headset {
             .expect("spawning the ping thread");
 
         while let Ok(message) = link.recv() {
-            self.handle(&link, message);
+            self.handle(&link, route, message);
         }
         // A writer blocked on a peer that stopped reading returns once the socket is shut.
         link.shutdown();
+        // Unlinked under the state lock too, in the same order as above: a new link swapped in
+        // meanwhile is never retired by the old one's ending.
+        let mut state = self.state();
         let mut current = self.link.lock().unwrap_or_else(|e| e.into_inner());
         if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &link)) {
             *current = None;
             drop(current);
-            let mut state = self.state();
             state.retire();
+            state.link = state.link.wrapping_add(1);
             self.notify(&state, Change::Unlinked);
         }
     }
@@ -356,7 +414,35 @@ impl Headset {
         }
     }
 
-    fn handle(&self, link: &Arc<dyn Link>, message: Message) {
+    fn handle(&self, link: &Arc<dyn Link>, route: Route, message: Message) {
+        let request = matches!(
+            message,
+            Message::PairWifi { .. }
+                | Message::BrowseMedia { .. }
+                | Message::FetchPicture { .. }
+                | Message::PlayMedia { .. }
+                | Message::ControlMedia { .. }
+        );
+        if request {
+            // Only the current link's client, once it said hello in this protocol version.
+            let number = {
+                let state = self.state();
+                let current = self.current().is_some_and(|c| Arc::ptr_eq(&c, link));
+                if !current || !state.greeted {
+                    return;
+                }
+                state.link
+            };
+            if let Some(observer) = &self.observer {
+                match message {
+                    Message::PairWifi { key } => {
+                        observer.pair_wifi(key, route, Reply(Arc::downgrade(link)));
+                    }
+                    request => observer.media(request, number),
+                }
+            }
+            return;
+        }
         let now = now_ns();
         let mut state = self.state();
         let change = match message {
@@ -425,7 +511,20 @@ impl Headset {
             | Message::AudioStop { .. }
             | Message::Library(_)
             | Message::AppIcon { .. }
-            | Message::AppNotice { .. } => return,
+            | Message::AppNotice { .. }
+            | Message::BrowseMedia { .. }
+            | Message::MediaListing(_)
+            | Message::FetchPicture { .. }
+            | Message::MediaPicture(_)
+            | Message::PlayMedia { .. }
+            | Message::ControlMedia { .. }
+            | Message::MediaStarted(_)
+            | Message::MediaFrame(_)
+            | Message::MediaClock(_)
+            | Message::MediaCue(_)
+            | Message::MediaEnded { .. }
+            | Message::PairWifi { .. }
+            | Message::WifiHost(_) => return,
         };
         self.notify(&state, change);
     }
@@ -506,6 +605,119 @@ mod tests {
         assert!(
             state.app_focused(),
             "a lost headset hands focus back to the app"
+        );
+    }
+
+    /// Plays `script` to the Mac and records what it sends back, until it is shut.
+    #[derive(Default)]
+    struct Scripted {
+        script: Mutex<std::collections::VecDeque<Message>>,
+        sent: Mutex<Vec<Message>>,
+        shut: std::sync::atomic::AtomicBool,
+    }
+
+    impl Link for Scripted {
+        fn send(&self, message: &Message) -> std::io::Result<()> {
+            if self.shut.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            self.sent.lock().unwrap().push(message.clone());
+            Ok(())
+        }
+        fn recv(&self) -> std::io::Result<Message> {
+            self.script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| std::io::ErrorKind::UnexpectedEof.into())
+        }
+        fn shutdown(&self) {
+            self.shut.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Default)]
+    struct Requests(Mutex<Vec<Message>>, Mutex<Vec<u64>>);
+
+    impl Observer for Requests {
+        fn changed(&self, _state: &HeadsetState, _change: Change) {}
+        fn media(&self, request: Message, link: u64) {
+            self.0.lock().unwrap().push(request);
+            self.1.lock().unwrap().push(link);
+        }
+        fn pair_wifi(&self, key: [u8; 32], _route: Route, reply: Reply) {
+            self.0.lock().unwrap().push(Message::PairWifi { key });
+            assert!(reply.send(&Message::StreamEnded));
+        }
+    }
+
+    fn served(script: Vec<Message>) -> (Vec<Message>, Vec<Message>) {
+        let requests = Arc::new(Requests::default());
+        let headset = Headset::observed(Some(requests.clone()));
+        let link = Arc::new(Scripted {
+            script: Mutex::new(script.into()),
+            ..Default::default()
+        });
+        headset.serve(link.clone(), Route::UsbNetwork);
+        let sent = link.sent.lock().unwrap().clone();
+        let requests = requests.0.lock().unwrap().clone();
+        (requests, sent)
+    }
+
+    fn hello(version: u16) -> Message {
+        Message::ClientHello(openloop_protocol::ClientHello {
+            version,
+            profile: DeviceProfile::default(),
+        })
+    }
+
+    #[test]
+    fn requests_wait_for_a_compatible_hello() {
+        let browse = Message::BrowseMedia {
+            request: 1,
+            path: String::new(),
+        };
+        let pair = Message::PairWifi { key: [7; 32] };
+
+        let (requests, sent) = served(vec![browse.clone(), pair.clone()]);
+        assert!(requests.is_empty(), "nothing is served before hello");
+        assert!(!sent.contains(&Message::StreamEnded));
+
+        let (requests, _) = served(vec![hello(PROTOCOL_VERSION + 1), browse.clone()]);
+        assert!(requests.is_empty(), "nor after a refused hello");
+
+        let (requests, sent) = served(vec![hello(PROTOCOL_VERSION), browse.clone(), pair.clone()]);
+        assert_eq!(requests, vec![browse, pair]);
+        assert!(
+            sent.contains(&Message::StreamEnded),
+            "the answer goes back on the requesting link"
+        );
+    }
+
+    #[test]
+    fn a_request_carries_its_link_and_its_answer_waits_for_it() {
+        let requests = Arc::new(Requests::default());
+        let headset = Headset::observed(Some(requests.clone()));
+        let browse = Message::BrowseMedia {
+            request: 1,
+            path: String::new(),
+        };
+        for _ in 0..2 {
+            let link = Arc::new(Scripted {
+                script: Mutex::new(vec![hello(PROTOCOL_VERSION), browse.clone()].into()),
+                ..Default::default()
+            });
+            headset.serve(link, Route::UsbNetwork);
+        }
+        assert_eq!(
+            *requests.1.lock().unwrap(),
+            vec![1, 3],
+            "each link has its own number, and the gap after one has another"
+        );
+        assert_eq!(headset.state().link(), 4);
+        assert!(
+            !headset.send_on(3, &Message::StreamEnded),
+            "the link that asked is gone"
         );
     }
 

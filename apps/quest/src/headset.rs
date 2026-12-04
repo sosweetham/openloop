@@ -8,29 +8,38 @@ use std::time::Instant;
 
 use glow::HasContext;
 use openloop_protocol::{
-    ControllerState, DeviceProfile, Fov, Haptics, Message, PROTOCOL_VERSION, Pose, Tracking,
-    Velocity, View, button,
+    ClientTime, ControllerState, DeviceProfile, Fov, Haptics, Message, PROTOCOL_VERSION, Pose,
+    Tracking, Velocity, View, button,
 };
 use openxr as xr;
 
-use crate::audio::Audio;
+use crate::audio::{Audio, Granted};
+use crate::cinema::Cinema;
 use crate::decoder::Decoder;
 use crate::egl::Egl;
+use crate::media::{Assembler, Media, VISUALIZERS};
 use crate::menu::{self, Command, Menu, Shape, Status};
-use crate::net::{Event, Net};
+use crate::net::{Event, Net, now_ns};
 use crate::panel::Panel;
 use crate::passthrough::{self, Passthrough};
+use crate::pictures::{self, Colour};
 use crate::pointer;
 use crate::render::Renderer;
 use crate::route::Foreground;
+use crate::scope::{Scope, Spectrum, WINDOW};
 use crate::stats::{AudioTotals, Counters};
 use crate::ui::Canvas;
 use crate::video::VideoTexture;
+use crate::visualizer::{Scene, Visualizer};
 
 const VIEW_TYPE: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STEREO;
 const GL_SRGB8_ALPHA8: u32 = 0x8C43;
 const TOUCH: &str = "/interaction_profiles/oculus/touch_controller";
 const PREFERRED_REFRESH: f32 = 90.0;
+/// A visualizer comes and goes over this long.
+const FADE_S: f32 = 1.2;
+/// The visualizers' clock wraps around, so that it keeps its precision.
+const SCENE_TIME_S: f32 = 3600.0;
 
 struct Eye {
     swapchain: xr::Swapchain<xr::OpenGlEs>,
@@ -172,6 +181,23 @@ pub struct Headset {
     stats: Arc<Counters>,
     /// The previous display frame's predicted display time, client clock.
     last_display_ns: Option<i64>,
+    /// The head at the last tracking sample.
+    head: Option<Pose>,
+    media: Media,
+    assembler: Assembler,
+    cinema: Cinema,
+    visualizer: Visualizer,
+    /// What the headset plays, for the visualizers to listen to.
+    scope: Arc<Scope>,
+    spectrum: Spectrum,
+    samples: Box<[f32; WINDOW]>,
+    granted: Arc<Granted>,
+    /// How far the visualizer has faded in, 0..1.
+    fade: f32,
+    /// The scene and colours last shown, kept while it fades out.
+    scene: (i32, [Colour; 3]),
+    started: Instant,
+    last_frame: Option<Instant>,
     // Declared last so it is dropped after the session that uses it.
     _egl: Egl,
 }
@@ -227,7 +253,11 @@ impl Headset {
     /// `activity` is the Activity's JNI object. `ndk_context` holds the Application instead,
     /// and Meta's runtime only binds a session to an activity's window, and ends the shell's
     /// launch transition, when it is given the Activity.
-    pub fn new(activity: *mut std::ffi::c_void) -> Result<Self, Box<dyn Error>> {
+    /// `data` is the app's own storage.
+    pub fn new(
+        activity: *mut std::ffi::c_void,
+        data: Option<std::path::PathBuf>,
+    ) -> Result<Self, Box<dyn Error>> {
         let context = ndk_context::android_context();
         // SAFETY: android-activity publishes the process JavaVM and keeps a global reference to
         // the Activity alive while the app runs.
@@ -341,7 +371,10 @@ impl Headset {
             mediump.map(|p| p.precision)
         );
         let video = VideoTexture::new(&egl, &gl)?;
+        let screen_video = VideoTexture::new(&egl, &gl)?;
         let renderer = Renderer::new(gl)?;
+        let visualizer = Visualizer::new(&renderer.gl)?;
+        let cinema = Cinema::new(&session, &renderer, screen_video, format)?;
         let panel = Panel::new(&session, &renderer.gl, format, menu::PIXELS)?;
         let beam = Panel::new(&session, &renderer.gl, format, pointer::BEAM_TEXELS)?;
         let (beam_width, beam_height) = pointer::BEAM_TEXELS;
@@ -356,7 +389,9 @@ impl Headset {
         log::info!("menu panel: {shape:?}");
         let (packets, playout) = openloop_playout::new(openloop_playout::Config::default());
         let playing = playout.clone();
-        let audio = Audio::start(playout);
+        let scope = Arc::new(Scope::default());
+        let audio = Audio::start(playout, scope.clone());
+        let granted = audio.granted();
         let underruns = audio.underruns();
         let audio_totals = Box::new(move || {
             let s = playing.stats().snapshot();
@@ -403,6 +438,9 @@ impl Headset {
                 passthrough: false,
                 sharpening: filters.offered.then_some(filters.sharpen),
                 route: None,
+                unpaired: false,
+                screen: false,
+                visualizer: 0,
             },
             passthrough: None,
             view_space,
@@ -420,6 +458,7 @@ impl Headset {
                 foreground.clone(),
                 stats.clone(),
                 audio_totals,
+                data,
             ),
             foreground,
             _audio: audio,
@@ -428,6 +467,19 @@ impl Headset {
             shown: None,
             stats,
             last_display_ns: None,
+            head: None,
+            media: Media::default(),
+            assembler: Assembler::default(),
+            cinema,
+            visualizer,
+            scope,
+            spectrum: Spectrum::default(),
+            samples: Box::new([0.0; WINDOW]),
+            granted,
+            fade: 0.0,
+            scene: (0, pictures::DEFAULT_PALETTE),
+            started: Instant::now(),
+            last_frame: None,
             _egl: egl,
         })
     }
@@ -468,6 +520,7 @@ impl Headset {
                 {
                     log::info!("system recenter");
                     self.net.send(&Message::Recenter);
+                    self.cinema.replace();
                 }
                 xr::Event::InstanceLossPending(_) => return Ok(false),
                 _ => {}
@@ -483,12 +536,60 @@ impl Headset {
                     log::info!("streaming link up over {route}");
                     self.status.connected = true;
                     self.status.route = Some(route);
+                    self.status.unpaired = false;
+                    // What was asked before the link is lost; the Files page asks again.
+                    self.media.reset();
                 }
+                Event::Unpaired => self.status.unpaired = true,
                 Event::Disconnected => {
                     log::info!("streaming link down");
                     self.status.connected = false;
                     self.status.route = None;
                     self.end_video();
+                    self.media.reset();
+                    self.assembler = Assembler::default();
+                    self.cinema.ended(None);
+                }
+                Event::Picture(answer) => {
+                    let pictures::Answer {
+                        request,
+                        picture,
+                        note,
+                    } = answer;
+                    self.media.pictured(request, picture, note, Instant::now());
+                }
+                Event::Message(Message::MediaListing(listing)) => self.media.listed(listing),
+                Event::Message(Message::MediaStarted(started)) => {
+                    log::info!(
+                        "media session {} started: {}",
+                        started.session,
+                        if started.video.is_some() {
+                            "movie"
+                        } else {
+                            "song"
+                        }
+                    );
+                    self.cinema.started(&started);
+                    self.media.started(started, Instant::now());
+                }
+                Event::Message(Message::MediaFrame(frame)) => {
+                    if let Some(unit) = self.assembler.piece(frame) {
+                        self.cinema.submit(unit);
+                    }
+                }
+                Event::Message(Message::MediaClock(clock)) => {
+                    if self.media.clocked(clock) {
+                        self.cinema.clocked(clock);
+                    }
+                }
+                Event::Message(Message::MediaCue(cue)) => {
+                    self.media.cued(cue, ClientTime(now_ns()));
+                }
+                Event::Message(Message::MediaEnded { session, note }) => {
+                    log::info!("media session {session} ended");
+                    if self.media.ended(session, note) {
+                        self.cinema.ended(Some(session));
+                    }
                 }
                 Event::Message(Message::StreamEnded) => {
                     log::info!("video stream ended");
@@ -593,17 +694,32 @@ impl Headset {
         self.frame_stream.begin()?;
         let time = state.predicted_display_time;
         let display_ns = self.to_monotonic(time);
+        let period_ns = state.predicted_display_period.as_nanos();
         self.stats.display_frame(
             display_ns,
-            state.predicted_display_period.as_nanos(),
+            period_ns,
             self.last_display_ns.replace(display_ns),
         );
+        // A movie's picture taken at the start of a frame is seen at its display time and
+        // stays a frame: released half a frame before it is due, it is seen when due, give or
+        // take half a frame.
+        self.cinema.set_lead(display_ns - now_ns() + period_ns / 2);
         self.send_tracking(time)?;
+        for message in self.media.outbox.drain(..) {
+            self.net.post(message);
+        }
         if !state.should_render {
             self.frame_stream
                 .end(time, xr::EnvironmentBlendMode::OPAQUE, &[])?;
             return Ok(());
         }
+        self.cinema.frame(
+            &self.renderer,
+            &self.session,
+            &self.media,
+            self.head.as_ref(),
+            ClientTime(display_ns),
+        )?;
 
         if let Some(meant_ns) = self.latest_video() {
             self.stats.displayed(display_ns, meant_ns);
@@ -618,10 +734,20 @@ impl Headset {
                 })
             }
         };
+        let visualize = self.listen();
+        let eased = self.fade * self.fade * (3.0 - 2.0 * self.fade);
+        let scene = Scene {
+            mode: self.scene.0,
+            time: self.started.elapsed().as_secs_f32() % SCENE_TIME_S,
+            spectrum: &self.spectrum,
+            palette: self.scene.1,
+            fade: eased,
+        };
         for (index, eye) in self.eyes.iter_mut().enumerate() {
             let image = eye.swapchain.acquire_image()?;
             eye.swapchain.wait_image(xr::Duration::INFINITE)?;
             let target = eye.images[image as usize];
+            let size = (eye.width, eye.height);
             if self.shown.is_some() {
                 self.renderer.eye(
                     target,
@@ -631,6 +757,9 @@ impl Headset {
                     self.picture,
                     index,
                 );
+            } else if visualize {
+                self.visualizer
+                    .draw(&self.renderer, target, size, &views[index], &scene);
             } else {
                 self.renderer.placeholder(target, eye.width, eye.height);
             }
@@ -641,6 +770,11 @@ impl Headset {
             .iter()
             .zip(&views)
             .map(|(eye, view)| {
+                let (width, height) = if visualize && self.shown.is_none() {
+                    Visualizer::extent((eye.width, eye.height))
+                } else {
+                    (eye.width, eye.height)
+                };
                 xr::CompositionLayerProjectionView::new()
                     .pose(posef(&view.pose))
                     .fov(fovf(&view.fov))
@@ -650,14 +784,15 @@ impl Headset {
                             .image_rect(xr::Rect2Di {
                                 offset: xr::Offset2Di { x: 0, y: 0 },
                                 extent: xr::Extent2Di {
-                                    width: eye.width as i32,
-                                    height: eye.height as i32,
+                                    width: width as i32,
+                                    height: height as i32,
                                 },
                             }),
                     )
             })
             .collect();
-        let video_filter = self.filters.video();
+        // Sharpening is for the stream, which is magnified towards the lens centre.
+        let video_filter = self.filters.video().filter(|_| self.shown.is_some());
         let mut video = xr::CompositionLayerProjection::new()
             .space(&self.space)
             .views(&projection)
@@ -666,10 +801,25 @@ impl Headset {
         // SAFETY: the builder's own fields, and `video_filter`, which outlives `end` below.
         let video = unsafe { xr::CompositionLayerProjection::from_raw(video) };
         let room = self.passthrough.as_ref().map(Passthrough::layer);
-        let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::OpenGlEs>> = Vec::with_capacity(3);
+        let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::OpenGlEs>> = Vec::with_capacity(5);
         match &room {
             Some(room) => layers.push(passthrough::as_base(room)),
             None => layers.push(&*video),
+        }
+        // Photos and movies have more texels than the display has pixels for them.
+        let screen_filter = self.filters.menu();
+        let screen = self.cinema.screen(&self.space).map(|quad| {
+            let mut raw = quad.into_raw();
+            chain(screen_filter.as_ref(), &mut raw.next);
+            // SAFETY: the builder's own fields, and `screen_filter`, which outlives `end`.
+            unsafe { xr::CompositionLayerQuad::from_raw(raw) }
+        });
+        if let Some(screen) = &screen {
+            layers.push(screen);
+        }
+        let caption = self.cinema.caption(&self.space);
+        if let Some(caption) = &caption {
+            layers.push(caption);
         }
         let Some(panel_pose) = self.menu.panel() else {
             let ended = self
@@ -678,7 +828,10 @@ impl Headset {
             self.unfiltered_if_refused(ended)?;
             return Ok(());
         };
-        if self.menu.redraw(self.status) {
+        if self
+            .menu
+            .redraw(self.status, &self.media, ClientTime(display_ns))
+        {
             self.panel.upload(&self.renderer.gl, &self.menu.canvas);
         }
         self.panel.draw(&self.renderer.gl, self.menu.cursor())?;
@@ -754,6 +907,35 @@ impl Headset {
         }
     }
 
+    /// Fades the visualizer in while a song plays and one is chosen, and out after, and listens
+    /// to what plays while it shows; whether it shows this frame. The stream and passthrough
+    /// take its place.
+    fn listen(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = self
+            .last_frame
+            .replace(now)
+            .map_or(0.0, |at| now.duration_since(at).as_secs_f32())
+            .min(0.1);
+        let off = VISUALIZERS.len() - 1;
+        let song = self
+            .media
+            .playback()
+            .filter(|p| !p.is_movie() && self.status.visualizer < off);
+        if let Some(song) = song {
+            self.scene = (self.status.visualizer as i32, song.palette);
+        }
+        let step = if song.is_some() { dt } else { -dt } / FADE_S;
+        self.fade = (self.fade + step).clamp(0.0, 1.0);
+        let shows = self.fade > 0.0 && self.shown.is_none() && self.passthrough.is_none();
+        if shows {
+            self.scope.read(&mut self.samples[..]);
+            let (rate, _) = self.granted.get();
+            self.spectrum.update(&self.samples, rate, dt);
+        }
+        shows
+    }
+
     fn toggle_passthrough(&mut self) {
         if self.passthrough.take().is_some() {
             log::info!("passthrough off");
@@ -785,14 +967,32 @@ impl Headset {
             return Ok(());
         }
         let mut controllers = self.input.sample(&self.session, &self.space, time)?;
+        let head_pose = pose(head.pose);
+        self.head = Some(head_pose);
+        self.status.screen =
+            self.media.viewer().is_some() || self.media.playback().is_some_and(|p| p.is_movie());
         let outcome = self.menu.input(
             &mut controllers,
-            &pose(head.pose),
+            &head_pose,
             &self.status,
+            &self.media,
             Instant::now(),
         );
         if let Some(request) = outcome.request {
             self.net.request(request);
+        }
+        if let Some(intent) = outcome.media {
+            self.media.act(intent, ClientTime(now_ns()), Instant::now());
+        }
+        if self.menu.shows_files() {
+            self.media.show_files();
+            self.media.fetch_pictures(Instant::now());
+        }
+        if let Some(Command::Visualizer(step)) = outcome.command {
+            let count = VISUALIZERS.len() as i32;
+            let next = (self.status.visualizer as i32 + i32::from(step)).rem_euclid(count);
+            self.status.visualizer = next as usize;
+            log::info!("visualizer {}", VISUALIZERS[self.status.visualizer]);
         }
         // The app pauses and hides its controllers while the menu holds input focus.
         let open = self.menu.panel().is_some();
@@ -811,6 +1011,7 @@ impl Headset {
         if outcome.command == Some(Command::Recenter) {
             log::info!("recenter from the menu");
             self.net.send(&Message::Recenter);
+            self.cinema.replace();
         }
         if let Some(hand) = outcome.buzz {
             let tick = Haptics {

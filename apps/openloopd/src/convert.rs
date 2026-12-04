@@ -78,7 +78,7 @@ impl Converter {
                 } else {
                     self.mixed.clear();
                     self.mixed
-                        .extend(samples.chunks_exact(IN_CHANNELS).map(downmix));
+                        .extend(samples.as_chunks::<IN_CHANNELS>().0.iter().map(downmix));
                     &self.mixed
                 };
                 emit(Converted {
@@ -98,7 +98,7 @@ impl Converter {
     }
 }
 
-fn downmix(frame: &[i16]) -> i16 {
+fn downmix(frame: &[i16; IN_CHANNELS]) -> i16 {
     ((i32::from(frame[0]) + i32::from(frame[1])) / 2) as i16
 }
 
@@ -211,7 +211,9 @@ impl Resampler {
         self.anchor = (first, host_time_ns);
         self.input.extend(
             samples
-                .chunks_exact(IN_CHANNELS)
+                .as_chunks::<IN_CHANNELS>()
+                .0
+                .iter()
                 .map(|f| [f32::from(f[0]) / 32768.0, f32::from(f[1]) / 32768.0]),
         );
         self.end = first + (samples.len() / IN_CHANNELS) as i64;
