@@ -17,10 +17,11 @@
 #                                           capture a 3 s test tone through the installed openloopd
 # OPENLOOP_USB_PORT, when set at install, moves its headset listeners off 47800 (and adb and USB
 # networking are then left alone); OPENLOOP_NCM=off leaves the headset on adb only;
-# OPENLOOP_AUDIO (tap, synthetic or off) sets where the app's sound comes from. Each of these
-# becomes a flag in the plist, which wins over the settings openloopd reads from
-# ~/Library/Application Support/OpenLoop/settings.json (the desktop app's), so leave them unset
-# to let the app's settings apply. KeepAlive is what relaunches openloopd when the app restarts it.
+# OPENLOOP_WIFI=off serves no headset over Wi-Fi; OPENLOOP_AUDIO (tap, synthetic or off) sets
+# where the app's sound comes from. Each of these becomes a flag in the plist, which wins over
+# the settings openloopd reads from ~/Library/Application Support/OpenLoop/settings.json (the
+# desktop app's), so leave them unset to let the app's settings apply. KeepAlive is what
+# relaunches openloopd when the app restarts it.
 # OPENLOOP_SIGN_IDENTITY and OPENLOOP_TEAM_ID choose the signing certificate and its team (scripts/signing.sh).
 set -euo pipefail
 
@@ -85,6 +86,14 @@ render_plist() {
     off) args+=$'\n'"    <string>--no-ncm</string>" ;;
     *)
       say "OPENLOOP_NCM is on or off, not \"$OPENLOOP_NCM\""
+      return 1
+      ;;
+  esac
+  case "${OPENLOOP_WIFI:-}" in
+    "" | on) ;;
+    off) args+=$'\n'"    <string>--no-wifi</string>" ;;
+    *)
+      say "OPENLOOP_WIFI is on or off, not \"$OPENLOOP_WIFI\""
       return 1
       ;;
   esac
@@ -366,7 +375,7 @@ case "$command" in
   audio-permission) audio_job permission "$@" ;;
   audio-check) audio_job check "$@" ;;
   *)
-    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
     ;;
 esac

@@ -45,6 +45,8 @@ mod kind {
     pub const MEDIA_CLOCK: u8 = 29;
     pub const MEDIA_CUE: u8 = 30;
     pub const MEDIA_ENDED: u8 = 31;
+    pub const PAIR_WIFI: u8 = 32;
+    pub const WIFI_HOST: u8 = 33;
 }
 
 mod control {
@@ -268,6 +270,8 @@ pub fn decode(bytes: &[u8]) -> Result<Option<Message>, DecodeError> {
             session: r.u32()?,
             note: r.str()?,
         },
+        kind::PAIR_WIFI => Message::PairWifi { key: r.array()? },
+        kind::WIFI_HOST => Message::WifiHost(r.wifi_host()?),
         _ => return Ok(None),
     }))
 }
@@ -644,6 +648,18 @@ impl Writer<'_> {
                 self.u32(*session);
                 self.str(note);
             }
+            Message::PairWifi { key } => {
+                self.u8(kind::PAIR_WIFI);
+                self.0.extend_from_slice(key);
+            }
+            Message::WifiHost(h) => {
+                self.u8(kind::WIFI_HOST);
+                self.0.extend_from_slice(&h.key);
+                self.str(&h.name);
+                let addresses = &h.addresses[..h.addresses.len().min(MAX_WIFI_ADDRESSES)];
+                self.u16(addresses.len() as u16);
+                addresses.iter().for_each(|a| self.str(a));
+            }
         }
     }
     fn media_frame(&mut self, h: MediaFrameHeader, data: &[u8]) {
@@ -789,6 +805,20 @@ impl<'a> Reader<'a> {
     fn str(&mut self) -> Result<String, DecodeError> {
         let len = self.u32()? as usize;
         String::from_utf8(self.take(len)?.to_vec()).map_err(|_| DecodeError::InvalidString)
+    }
+    fn wifi_host(&mut self) -> Result<WifiHost, DecodeError> {
+        let key = self.array()?;
+        let name = self.str()?;
+        let count = usize::from(self.u16()?);
+        if count > MAX_WIFI_ADDRESSES {
+            return Err(DecodeError::Malformed);
+        }
+        let addresses = (0..count).map(|_| self.str()).collect::<Result<_, _>>()?;
+        Ok(WifiHost {
+            key,
+            name,
+            addresses,
+        })
     }
     fn library(&mut self) -> Result<Vec<LibraryApp>, DecodeError> {
         let count = usize::from(self.u16()?);
@@ -1172,6 +1202,12 @@ mod tests {
                 session: 3,
                 note: "the file could not be read".into(),
             },
+            Message::PairWifi { key: [7; 32] },
+            Message::WifiHost(WifiHost {
+                key: [9; 32],
+                name: "studio".into(),
+                addresses: vec!["192.168.1.24:47801".into(), "[2001:db8::5]:47801".into()],
+            }),
         ]
     }
 
@@ -1277,7 +1313,7 @@ mod tests {
     #[test]
     fn every_kind_keeps_its_number() {
         let kinds: Vec<u8> = samples().iter().map(|m| encoded(m)[0]).collect();
-        assert_eq!(kinds, (1..=31).collect::<Vec<u8>>());
+        assert_eq!(kinds, (1..=33).collect::<Vec<u8>>());
     }
 
     #[test]

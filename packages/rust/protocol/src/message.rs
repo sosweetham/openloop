@@ -457,6 +457,20 @@ pub enum MediaControl {
     Stop,
 }
 
+/// A Mac the headset can reach over Wi-Fi.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WifiHost {
+    /// The key its Wi-Fi node is known by.
+    pub key: [u8; 32],
+    /// What the wearer knows it by: its host name.
+    pub name: String,
+    /// Where it listens on the local network, as `ip:port`; mDNS finds it again once these
+    /// change.
+    pub addresses: Vec<String>,
+}
+
+/// The most addresses one [`WifiHost`] carries.
+pub const MAX_WIFI_ADDRESSES: usize = 32;
 /// The most entries one [`MediaListing`] carries.
 pub const MAX_MEDIA_ENTRIES: usize = 20_000;
 /// The largest piece of an access unit one [`Message::MediaFrame`] carries.
@@ -567,4 +581,11 @@ pub enum Message {
         session: u32,
         note: String,
     },
+    /// Client → Mac, over USB: the key the headset's Wi-Fi node is known by, for the Mac to
+    /// pair; the Mac answers with [`Message::WifiHost`] (docs/ARCHITECTURE.md § Wi-Fi).
+    PairWifi {
+        key: [u8; 32],
+    },
+    /// Mac → client: how to reach the Mac over Wi-Fi.
+    WifiHost(WifiHost),
 }

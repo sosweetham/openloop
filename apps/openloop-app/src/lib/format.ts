@@ -28,7 +28,7 @@ export function hz(rate: number): string {
 }
 
 export function routeName(route: Route): string {
-  return route === "adb" ? "adb" : "USB networking";
+  return { adb: "adb", usb_network: "USB networking", wifi: "Wi-Fi" }[route];
 }
 
 export function sameSettings(a: Settings, b: Settings): boolean {
@@ -39,7 +39,9 @@ export function sameSettings(a: Settings, b: Settings): boolean {
     a.usb_network === b.usb_network &&
     a.usb_port === b.usb_port &&
     (a.ncm_interface ?? null) === (b.ncm_interface ?? null) &&
-    a.telemetry_cache_mb === b.telemetry_cache_mb
+    a.telemetry_cache_mb === b.telemetry_cache_mb &&
+    a.wifi === b.wifi &&
+    a.wifi_port === b.wifi_port
   );
 }
 

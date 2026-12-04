@@ -319,6 +319,7 @@ impl Sampler {
             None => 0.0,
             Some(Route::Adb) => 1.0,
             Some(Route::UsbNetwork) => 2.0,
+            Some(Route::Wifi) => 3.0,
         };
         if linked {
             row[scalar::RTT] = seen.rtt_ns.map_or(nan(), ms);

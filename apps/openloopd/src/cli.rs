@@ -1,10 +1,13 @@
-//! `openloopd apps ...`: the app library from a shell or a script, as a client of the running
-//! `openloopd`'s control API (docs/ARCHITECTURE.md § App library).
+//! `openloopd apps ...` and `openloopd wifi ...`: the app library and Wi-Fi pairing from a shell
+//! or a script, as a client of the running `openloopd`'s control API (docs/ARCHITECTURE.md § App
+//! library, § Wi-Fi).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use openloop_control::{Launch, RegisteredApp, Request, Response, call};
+use openloop_control::{Launch, RegisteredApp, Request, Response, WifiStatus, call};
+
+use crate::log;
 
 /// Runs `openloopd apps <args>`.
 pub fn run(args: impl Iterator<Item = String>, usage: &str) -> ExitCode {
@@ -96,6 +99,101 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Request, String> {
         "-h" | "--help" => return Err(String::new()),
         other => return Err(format!("unknown command {other:?}")),
     })
+}
+
+/// Runs `openloopd wifi <args>`.
+pub fn wifi(mut args: impl Iterator<Item = String>, usage: &str) -> ExitCode {
+    let request = match (args.next(), args.next(), args.next()) {
+        (None, ..) => Request::WifiStatus,
+        (Some(word), key, None) if word == "pair" => Request::WifiPair { key },
+        (Some(word), Some(key), None) if word == "forget" => Request::WifiForget { key },
+        _ => {
+            eprintln!("{usage}");
+            return ExitCode::from(2);
+        }
+    };
+    match call(&request) {
+        Ok(Response::Wifi { status, message }) => {
+            if !message.is_empty() {
+                println!("{message}");
+            }
+            if request == Request::WifiStatus && status.on {
+                print!("{}", wifi_table(&status, log::unix_ms()));
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(Response::Error { message }) => {
+            eprintln!("openloopd wifi: {message}");
+            ExitCode::FAILURE
+        }
+        Ok(other) => {
+            eprintln!("openloopd wifi: an unexpected answer: {other:?}");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!(
+                "openloopd wifi: cannot reach openloopd at {} ({e})",
+                openloop_control::socket_path().display()
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn wifi_table(status: &WifiStatus, now_ms: u64) -> String {
+    let short = |key: &str| key.get(..8).unwrap_or(key).to_owned();
+    let mut out = format!(
+        "This computer is {}\nWi-Fi on UDP port {}",
+        status.key, status.port
+    );
+    if !status.addresses.is_empty() {
+        out += &format!(" at {}", status.addresses.join(", "));
+    }
+    out.push('\n');
+    if status.paired.is_empty() {
+        out += "No headset is paired: link one up over USB once, or run `openloopd wifi pair`.\n";
+    } else {
+        out += "Paired:\n";
+        for headset in &status.paired {
+            let name = if headset.name.is_empty() {
+                "-"
+            } else {
+                &headset.name
+            };
+            out += &format!(
+                "  {}  {name}  paired {}\n",
+                short(&headset.key),
+                ago(now_ms, headset.at_ms)
+            );
+        }
+    }
+    if !status.refused.is_empty() {
+        out += "Refused lately (`openloopd wifi pair KEY` pairs one):\n";
+        for headset in &status.refused {
+            out += &format!(
+                "  {}  {}\n",
+                short(&headset.key),
+                ago(now_ms, headset.at_ms)
+            );
+        }
+    }
+    if let Some(until) = status.pairing_until_ms {
+        out += &format!(
+            "Pairing is open for {} s more: the next headset to connect is paired.\n",
+            until.saturating_sub(now_ms) / 1000
+        );
+    }
+    out
+}
+
+fn ago(now_ms: u64, at_ms: u64) -> String {
+    let s = now_ms.saturating_sub(at_ms) / 1000;
+    match s {
+        0..60 => format!("{s} s ago"),
+        60..3_600 => format!("{} min ago", s / 60),
+        3_600..86_400 => format!("{} h ago", s / 3_600),
+        _ => format!("{} days ago", s / 86_400),
+    }
 }
 
 fn register(mut args: impl Iterator<Item = String>) -> Result<RegisteredApp, String> {

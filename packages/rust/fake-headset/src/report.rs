@@ -4,7 +4,7 @@
 use openloop_protocol::{
     AudioFormat, AudioPacket, ClientTime, DeviceProfile, Haptics, LibraryApp, MediaClock, MediaCue,
     MediaFrame, MediaListing, MediaPicture, MediaStarted, PROTOCOL_VERSION, ServerHello,
-    VideoFrame,
+    VideoFrame, WifiHost,
 };
 use serde::Serialize;
 
@@ -182,6 +182,16 @@ pub struct MediaReport {
     pub ended: Vec<EndedEvent>,
 }
 
+/// A Mac's answer to the headset's `PairWifi`: how to reach it over Wi-Fi.
+#[derive(Clone, Debug, Serialize)]
+pub struct WifiHostEvent {
+    pub at_s: f64,
+    /// Its key, in hex.
+    pub key: String,
+    pub name: String,
+    pub addresses: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ListingEvent {
     pub at_s: f64,
@@ -326,6 +336,7 @@ pub struct Report {
     pub audio: AudioReport,
     pub library: LibraryReport,
     pub media: MediaReport,
+    pub wifi_hosts: Vec<WifiHostEvent>,
     pub tracking_sent: u64,
     pub client_stats_sent: u64,
     pub clock_pings: PingReport,
@@ -364,6 +375,7 @@ pub struct Recorder {
     haptics: Vec<HapticsEvent>,
     library: LibraryReport,
     media: MediaReport,
+    wifi_hosts: Vec<WifiHostEvent>,
     assembling: Option<Assembling>,
     tracking_sent: u64,
     client_stats_sent: u64,
@@ -403,6 +415,7 @@ impl Recorder {
             haptics: Vec::new(),
             library: LibraryReport::default(),
             media: MediaReport::default(),
+            wifi_hosts: Vec::new(),
             assembling: None,
             tracking_sent: 0,
             client_stats_sent: 0,
@@ -681,6 +694,16 @@ impl Recorder {
         });
     }
 
+    pub fn wifi_host(&mut self, at: i64, host: WifiHost) {
+        let at_s = self.seconds(at);
+        self.wifi_hosts.push(WifiHostEvent {
+            at_s,
+            key: host.key.iter().map(|b| format!("{b:02x}")).collect(),
+            name: host.name,
+            addresses: host.addresses,
+        });
+    }
+
     pub fn app_notice(&mut self, at: i64, id: u32, text: String) {
         let at_s = self.seconds(at);
         self.library.notices.push(NoticeEvent { at_s, id, text });
@@ -769,6 +792,7 @@ impl Recorder {
             audio: self.audio.report(),
             library: self.library.clone(),
             media: self.media.clone(),
+            wifi_hosts: self.wifi_hosts.clone(),
             tracking_sent: self.tracking_sent,
             client_stats_sent: self.client_stats_sent,
             clock_pings: PingReport {

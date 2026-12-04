@@ -330,6 +330,17 @@ fn answer(stream: UnixStream, scene: Scene, daemon: &mut Daemon) -> io::Result<(
         Request::DraftApp { session } => Response::Error {
             message: format!("Session {session} has ended."),
         },
+        // The app does not pair headsets; it only shows whether Wi-Fi is on.
+        Request::WifiStatus | Request::WifiPair { .. } | Request::WifiForget { .. } => {
+            Response::Wifi {
+                status: ctl::WifiStatus {
+                    on: daemon.running.wifi,
+                    port: daemon.running.wifi_port,
+                    ..ctl::WifiStatus::default()
+                },
+                message: String::new(),
+            }
+        }
         Request::TelemetryCatalog => daemon.telemetry.catalog(),
         Request::Telemetry {
             since,

@@ -1,6 +1,6 @@
 //! Which way the client reaches the Mac, and the rules for asking for USB networking and moving
 //! onto it, kept free of Android so they are tested on the Mac (docs/ARCHITECTURE.md
-//! § Transports).
+//! § Transports, § Wi-Fi).
 
 use std::fmt;
 use std::net::{Ipv6Addr, SocketAddrV6};
@@ -12,6 +12,7 @@ pub enum Route {
     /// `adb reverse` from the headset's own loopback.
     Adb,
     UsbNetwork,
+    Wifi,
 }
 
 impl fmt::Display for Route {
@@ -19,6 +20,7 @@ impl fmt::Display for Route {
         f.write_str(match self {
             Route::Adb => "adb",
             Route::UsbNetwork => "USB networking",
+            Route::Wifi => "Wi-Fi",
         })
     }
 }
@@ -26,10 +28,11 @@ impl fmt::Display for Route {
 /// The route the link takes as the `debug.openloop.link` property sets it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkChoice {
-    /// USB networking when it is up, else adb.
+    /// USB networking when it is up, else adb, else Wi-Fi.
     Auto,
     Adb,
     UsbNetwork,
+    Wifi,
 }
 
 impl LinkChoice {
@@ -38,14 +41,18 @@ impl LinkChoice {
             "" | "auto" => Some(Self::Auto),
             "adb" => Some(Self::Adb),
             "ncm" => Some(Self::UsbNetwork),
+            "wifi" => Some(Self::Wifi),
             _ => None,
         }
     }
 
     pub fn allows(self, route: Route) -> bool {
-        !matches!(
+        matches!(
             (self, route),
-            (Self::Adb, Route::UsbNetwork) | (Self::UsbNetwork, Route::Adb)
+            (Self::Auto, _)
+                | (Self::Adb, Route::Adb)
+                | (Self::UsbNetwork, Route::UsbNetwork)
+                | (Self::Wifi, Route::Wifi)
         )
     }
 }
@@ -86,6 +93,7 @@ impl Current {
             None => 0,
             Some(Route::Adb) => 1,
             Some(Route::UsbNetwork) => 2,
+            Some(Route::Wifi) => 3,
         };
         self.0.store(code, Ordering::Release);
     }
@@ -94,6 +102,7 @@ impl Current {
         match self.0.load(Ordering::Acquire) {
             1 => Some(Route::Adb),
             2 => Some(Route::UsbNetwork),
+            3 => Some(Route::Wifi),
             _ => None,
         }
     }
@@ -151,7 +160,7 @@ impl Requester {
     }
 
     pub fn step(&mut self, seen: Seen) -> Action {
-        if self.choice == LinkChoice::Adb {
+        if !self.choice.allows(Route::UsbNetwork) {
             return Action::Idle;
         }
         if let Some(held) = &mut self.held {
@@ -375,6 +384,10 @@ mod tests {
             Action::Idle
         );
         assert_eq!(
+            Requester::new(LinkChoice::Wifi).step(seen(now)),
+            Action::Idle
+        );
+        assert_eq!(
             Requester::new(LinkChoice::UsbNetwork).step(seen(now)),
             Action::Request
         );
@@ -479,17 +492,27 @@ mod tests {
         assert_eq!(LinkChoice::parse("auto"), Some(LinkChoice::Auto));
         assert_eq!(LinkChoice::parse("adb"), Some(LinkChoice::Adb));
         assert_eq!(LinkChoice::parse("ncm"), Some(LinkChoice::UsbNetwork));
-        assert_eq!(LinkChoice::parse("wifi"), None);
+        assert_eq!(LinkChoice::parse("wifi"), Some(LinkChoice::Wifi));
+        assert_eq!(LinkChoice::parse("bluetooth"), None);
         assert!(!LinkChoice::Adb.allows(Route::UsbNetwork));
+        assert!(!LinkChoice::Adb.allows(Route::Wifi));
         assert!(!LinkChoice::UsbNetwork.allows(Route::Adb));
-        assert!(LinkChoice::Auto.allows(Route::Adb) && LinkChoice::Auto.allows(Route::UsbNetwork));
+        assert!(!LinkChoice::Wifi.allows(Route::UsbNetwork));
+        assert!(LinkChoice::Wifi.allows(Route::Wifi));
+        let routes = [Route::Adb, Route::UsbNetwork, Route::Wifi];
+        assert!(routes.iter().all(|&r| LinkChoice::Auto.allows(r)));
     }
 
     #[test]
     fn the_current_route_round_trips() {
         let current = Current::default();
         assert_eq!(current.get(), None);
-        for route in [Some(Route::Adb), Some(Route::UsbNetwork), None] {
+        for route in [
+            Some(Route::Adb),
+            Some(Route::UsbNetwork),
+            Some(Route::Wifi),
+            None,
+        ] {
             current.set(route);
             assert_eq!(current.get(), route);
         }

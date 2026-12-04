@@ -24,6 +24,7 @@ use crate::media;
 use crate::session::{Owner, Phase, Session, spawn_forwarder};
 use crate::stage::Stage;
 use crate::telemetry::Counters;
+use crate::wifi::Wifi;
 
 /// The beat a runtime watches to tell a live `openloopd` from a gone one.
 const HEARTBEAT: Duration = Duration::from_millis(100);
@@ -53,6 +54,8 @@ pub struct Hub {
     /// The media playback that holds the headset's sound, 0 for none (docs/ARCHITECTURE.md
     /// § Media).
     media_playing: Arc<AtomicU32>,
+    /// Wi-Fi, told the headset's requests to pair; unset while Wi-Fi is off.
+    wifi: OnceLock<Arc<Wifi>>,
     /// What the link thread and the forwarders count for telemetry.
     pub telemetry: Counters,
 }
@@ -128,6 +131,10 @@ impl Hub {
 
     pub fn watch_media(&self, events: Sender<media::Event>) {
         let _ = self.media.set(events);
+    }
+
+    pub fn watch_wifi(&self, wifi: Arc<Wifi>) {
+        let _ = self.wifi.set(wifi);
     }
 
     fn tell_media(&self, event: media::Event) {
@@ -226,6 +233,12 @@ impl Hub {
 impl Observer for Hub {
     fn media(&self, request: Message) {
         self.tell_media(media::Event::Request(request));
+    }
+
+    fn pair_wifi(&self, key: [u8; 32], route: Route) {
+        if let Some(wifi) = self.wifi.get() {
+            wifi.asked(key, route);
+        }
     }
 
     fn changed(&self, state: &HeadsetState, change: Change) {

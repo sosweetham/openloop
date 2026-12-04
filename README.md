@@ -1,7 +1,8 @@
 # OpenLoop
 
 OpenLoop is an open-source OpenXR runtime that streams VR apps from your computer to a standalone
-headset: today from a Mac to a Meta Quest 3 over USB-C, with Wi-Fi and more platforms planned.
+headset: today from a Mac to a Meta Quest 3 over USB-C, with a first Wi-Fi link built and more
+platforms planned.
 
 Today OpenLoop runs on macOS, for apps that render with Metal, and streams to a Meta Quest 3 over
 USB-C. It is early, pre-release software: it has been tested on one Mac and one Quest 3 (see
@@ -118,6 +119,11 @@ Pre-release. Build from source. Planned work is tracked in the repository's
 - **The app library** (see [App library](#app-library)): apps and scripts registered with
   openloopd, which the OpenLoop app in the headset lists with their icons and starts, stops and
   brings to the front on the Mac. It is tested against a fake headset only.
+- **Wi-Fi** (see [Wi-Fi](#wi-fi)): the headset and openloopd link over the local network,
+  encrypted, and only once the headset is paired, which it is the first time it links up over
+  USB. Everything that runs over USB runs over it, as one reliable stream, which suits the media
+  service and the library; it is not tuned for streaming apps (R5). openloopd's side is tested
+  against a fake headset; the Quest app builds with it but has not yet run it.
 - **Your media, served to the headset** (see [Media](#media)): openloopd lists your home folder
   and drives, makes pictures of photos, movies and songs, and plays movies and songs to the
   headset, only ever reading them. It is tested against a fake headset; the Quest app has no
@@ -125,7 +131,8 @@ Pre-release. Build from source. Planned work is tracked in the repository's
 
 ### Not yet
 
-- Wi-Fi. USB-C is the only link.
+- Wi-Fi for streaming apps: without datagrams, FEC and adaptive bitrate (R5), a lost packet
+  holds up the frames behind it.
 - Frame pacing locked to the headset's display. `xrWaitFrame` paces a local timer at the
   headset's refresh rate; it predicts display the latency the headset reports frames reaching
   the eye in (40 ms until it reports, learnt from then on), and `openloopd` keeps how far poses
@@ -133,7 +140,7 @@ Pre-release. Build from source. Planned work is tracked in the repository's
   (docs/ARCHITECTURE.md § Time).
 - Compositing and encoding inside openloopd: today they run in the app's process. There are
   no real-time threads yet, and restarting openloopd ends running sessions.
-- Pairing, and registering OpenLoop as the system's OpenXR runtime. Apps are started through
+- Registering OpenLoop as the system's OpenXR runtime. Apps are started through
   `scripts/run.sh` or the [app library](#app-library).
 - Measured motion-to-photon latency, hand tracking, Vulkan apps (through MoltenVK), the
   Mac-window headset simulator and the OpenXR conformance test suite.
@@ -157,7 +164,7 @@ been tested on one setup:
 | Other Apple silicon Macs; macOS 14.4 or later | Not tested |
 | Intel Macs | Not tested |
 | Quest 2, Quest Pro and Quest 3S | Declared by the Quest app; not tested |
-| Wi-Fi | Planned; not started |
+| Wi-Fi | Built; tested against a fake headset only, and not yet tuned for streaming apps (R5) |
 | Linux hosts | openloopd and the Quest app build, openloopd's tests pass and it runs as a systemd user service; no headset has yet linked to it, and no app streams from Linux, the runtime being macOS only |
 | Windows hosts | Planned; not started |
 | A Linux client for Steam Frame; an Apple Vision Pro client | Planned; not started |
@@ -384,6 +391,8 @@ missing field, means the default:
 | `usb_network` | `true` | Listen on the headset's USB network |
 | `usb_port` | `47800` | The headset's port; on any other, adb and USB networking are left alone |
 | `ncm_interface` | none | Listen for USB networking on this interface instead of the Quest's own; never a shared network such as Wi-Fi |
+| `wifi` | `true` | Serve paired headsets over Wi-Fi; on any `usb_port` but 47800 it is off unless `--wifi-port` is given |
+| `wifi_port` | `47801` | The UDP port headsets reach openloopd on over Wi-Fi (any free one if it is taken) |
 | `telemetry_cache_mb` | `200` | The most the telemetry cache (`~/Library/Caches/OpenLoop/telemetry`) keeps on disk, in MB; the oldest goes first, and `0` keeps only the last 10 minutes in memory. Applies at once, without a restart |
 
 openloopd reads the file when it starts. The variables below that `scripts/openloopd.sh` turns
@@ -399,9 +408,11 @@ from the app takes effect when openloopd restarts, which the app offers to do; o
 | `OPENLOOP_AUDIO` | `scripts/openloopd.sh install` and `ensure` (so also `scripts/run.sh`); keep it set in your environment | `tap` (default), `synthetic` (a 440 Hz tone for every app, for tests) or `off` |
 | `OPENLOOP_USB_PORT` | `scripts/openloopd.sh install` and `ensure` (keep it set, as for `OPENLOOP_AUDIO`), or the app with `OPENLOOP_INPROCESS=1` | Moves the headset listeners off port 47800 (`0`: any free port) and leaves adb and USB networking alone; for tests |
 | `OPENLOOP_NCM` | `scripts/openloopd.sh install` and `ensure` (keep it set, as for `OPENLOOP_AUDIO`), which turn `off` into openloopd's `--no-ncm`; also openloopd itself, from its own environment | `on` (default) or `off`: openloopd does not listen on the headset's USB network, so the headset stays on adb (it still tries USB networking, which the Mac refuses) |
+| `OPENLOOP_WIFI` | `scripts/openloopd.sh install` and `ensure` (keep it set, as for `OPENLOOP_AUDIO`), which turn `off` into openloopd's `--no-wifi`; also openloopd itself, from its own environment | `on` (default) or `off`: openloopd serves no headset over Wi-Fi |
+| `OPENLOOP_WIFI_STATE` | openloopd | Moves the folder of its Wi-Fi key and paired headsets (default its state folder, beside the settings); for tests and a second instance |
 | `OPENLOOP_MEDIA_CACHE` | openloopd | Moves the cache of pictures made of your media (default `~/Library/Caches/OpenLoop/media`, or `$XDG_CACHE_HOME/openloop/media` on Linux) |
 | `OPENLOOP_MEDIA_MOUNTS` | openloopd | The folders whose subfolders are drives the headset may browse, `:`-separated (default `/Volumes` on macOS; `/run/media/$USER` and `/media/$USER` on Linux) |
-| `debug.openloop.link` | the Quest app, once when it starts: `adb shell setprop debug.openloop.link adb`, then `adb shell am force-stop openloop.quest` and open the app again | `auto` (default: USB networking when it is up, else adb), `adb` (never USB networking: no question, nothing asked of Android) or `ncm` (USB networking only, with no adb fallback: the headset waits while USB networking is down); for comparing the two |
+| `debug.openloop.link` | the Quest app, once when it starts: `adb shell setprop debug.openloop.link adb`, then `adb shell am force-stop openloop.quest` and open the app again | `auto` (default: USB networking when it is up, else adb, else Wi-Fi), `adb` (never USB networking: no question, nothing asked of Android), `ncm` (USB networking only, with no adb fallback: the headset waits while USB networking is down) or `wifi` (Wi-Fi only); for comparing them |
 | `OPENLOOP_INPROCESS=1` | `scripts/run.sh` | Runs the headset link inside the app, as before openloopd. Stop openloopd first (`scripts/openloopd.sh stop`). Kept for comparisons |
 | `OPENLOOP_SERVICE` | the app's process | Connects the runtime to another openloopd Mach service; used by tests |
 | `OPENLOOP_CONTROL_SOCKET` | openloopd, the desktop app and its mock | Moves the control socket that the desktop app talks to openloopd over; for tests and the mock |
@@ -571,6 +582,31 @@ touching their access times, nothing is written beside them, and hidden files an
 outside those places stay out of reach. The pictures it makes are kept in its own cache. The
 Quest app has no pages for it yet. See [Media](docs/ARCHITECTURE.md#media).
 
+## Wi-Fi
+
+Without a cable the headset reaches openloopd over Wi-Fi, encrypted, on the local network only,
+with nothing in between. openloopd lets in only the headsets it has paired:
+
+- **Pair over USB:** link the headset up over USB once, and it is paired from then on.
+- **Or at the computer:** open OpenLoop in the headset, then run `openloopd wifi pair` (with the
+  alias from [App library](#app-library)). It pairs the headset that was just refused, or, if none
+  was, the next one to connect in the next two minutes.
+
+```sh
+openloopd wifi                 # this computer's key and address, and the headsets paired and refused
+openloopd wifi pair [KEY]      # pair the headset just refused, or the one whose key starts with KEY
+openloopd wifi forget KEY      # unpair one, cutting its link
+```
+
+The headset prefers USB: it uses Wi-Fi only when neither USB networking nor adb connects, and
+moves onto USB networking when that comes up. It finds the computer over mDNS, or at the address
+the computer gave it over USB.
+
+A firewall must let UDP port 47801 in. With ufw on Linux, run `sudo ufw allow 47801/udp`;
+`scripts/openloopd.sh install` and `openloopd wifi` say so when ufw keeps it out. On macOS, allow
+openloopd on the local network if it asks (System Settings › Privacy & Security › Local Network).
+See [Wi-Fi](docs/ARCHITECTURE.md#wi-fi).
+
 ## Tests
 
 ```sh
@@ -608,6 +644,11 @@ command checks the encode-latency gate on this Mac's media engine. See
   headset's USB network is a network service of its own, which must not be disabled. With the
   Mac's firewall in stealth mode (`/usr/libexec/ApplicationFirewall/socketfilterfw
   --getstealthmode`) the headset cannot find the Mac on its USB network. The headset's log (`adb logcat -s OpenLoop`) says what it saw.
+- **The headset does not connect over Wi-Fi.** In the headset the menu says when the computer
+  has not paired it: link it up over USB once, or run `openloopd wifi pair`. `openloopd wifi`
+  shows the headsets it refused lately, and whether a firewall keeps them out. The headset and
+  the computer must be on the same network, and one that isolates its clients from each other
+  (as guest networks do) keeps them apart.
 - **Apps on the Mac hang when they start playing sound** after a permission prompt was left
   unanswered. Answer any prompt on screen, then restart the Mac's audio services (or the Mac):
   `sudo killall coreaudiod`, then `sudo launchctl kickstart system/com.apple.audiomxd`. Run

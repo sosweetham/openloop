@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use openloop_control::{
     AppSession, Audio, AudioSource, Headset, Link, Permission, Profile, Request, Response, Route,
-    Settings, Status, read_line, write_line,
+    Settings, Status, WifiStatus, read_line, write_line,
 };
 use openloop_stream::Headset as HeadsetLink;
 
@@ -32,6 +32,7 @@ use crate::permission::{self, Jobs, Mode};
 use crate::process;
 use crate::telemetry::{DumpExtras, Telemetry};
 use crate::usb::{self, UsbQuest};
+use crate::wifi::Wifi;
 
 /// Connections served at once; the app holds one or two.
 const CONNECTIONS: usize = 8;
@@ -65,6 +66,10 @@ pub struct UsbNetwork {
 
 pub trait Observe: Send + Sync {
     fn observe(&self) -> Observed;
+    /// `None` while `openloopd` runs without Wi-Fi.
+    fn wifi(&self) -> Option<Arc<Wifi>> {
+        None
+    }
 }
 
 /// The settings a run with `saved` would take, given this run's flags and environment.
@@ -287,8 +292,29 @@ impl Control {
                 };
                 written(self.telemetry.dump(from_ms, to_ms, &path, &extras))
             }
+            Request::WifiStatus => self.wifi(|wifi| Ok(wifi.warning())),
+            Request::WifiPair { key } => self.wifi(|wifi| wifi.pair(key.as_deref())),
+            Request::WifiForget { key } => self.wifi(|wifi| wifi.forget(&key)),
         };
         (response, false)
+    }
+
+    fn wifi(&self, act: impl FnOnce(&Wifi) -> Result<String, String>) -> Response {
+        let Some(wifi) = self.observe.wifi() else {
+            return Response::Wifi {
+                status: WifiStatus::default(),
+                message: "Wi-Fi is off: --no-wifi, OPENLOOP_WIFI=off or the settings' wifi turn \
+                          it off, and an instance on any USB port but 47800 runs without it"
+                    .into(),
+            };
+        };
+        match act(&wifi) {
+            Ok(message) => Response::Wifi {
+                status: wifi.status(),
+                message,
+            },
+            Err(e) => error(e),
+        }
     }
 
     fn apply(&self, settings: Settings) -> Response {
@@ -490,7 +516,7 @@ pub fn headsets(observed: &Observed, route: Option<Route>) -> Vec<Headset> {
             .iter()
             .position(|h| h.usb_network_interface.is_some()),
         Some(Route::Adb) => only(&headsets, |h| h.tunnelled).or(only(&headsets, |_| true)),
-        None => None,
+        Some(Route::Wifi) | None => None,
     };
     if let Some(at) = linked {
         headsets[at].linked = true;
@@ -536,9 +562,14 @@ pub struct Live {
     pub usb_network: Option<Arc<Mutex<Option<String>>>>,
     pub permission: Option<audio::Permission>,
     pub notes: Arc<Notes>,
+    pub wifi: Option<Arc<Wifi>>,
 }
 
 impl Observe for Live {
+    fn wifi(&self) -> Option<Arc<Wifi>> {
+        self.wifi.clone()
+    }
+
     fn observe(&self) -> Observed {
         let link = self.link();
         let interface = self.usb_network.as_ref().and_then(|current| {
@@ -614,6 +645,7 @@ impl Live {
             route: match route {
                 openloop_stream::Route::Adb => Route::Adb,
                 openloop_stream::Route::UsbNetwork => Route::UsbNetwork,
+                openloop_stream::Route::Wifi => Route::Wifi,
             },
             since_ms: self.hub.linked_ms(),
             greeted,

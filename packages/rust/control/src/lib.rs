@@ -32,12 +32,16 @@ pub const MEDIA_CACHE_VAR: &str = "OPENLOOP_MEDIA_CACHE";
 pub const MEDIA_MOUNTS_VAR: &str = "OPENLOOP_MEDIA_MOUNTS";
 /// Moves the latency file (docs/ARCHITECTURE.md § Time).
 pub const LATENCY_VAR: &str = "OPENLOOP_LATENCY";
+/// Moves the Wi-Fi key and the headsets paired over Wi-Fi (tests and side-by-side instances).
+pub const WIFI_STATE_VAR: &str = "OPENLOOP_WIFI_STATE";
 /// The telemetry cache's size cap unless the settings say otherwise.
 pub const DEFAULT_TELEMETRY_CACHE_MB: u32 = 200;
 /// The largest cap `Apply` takes: 100 GB.
 pub const MAX_TELEMETRY_CACHE_MB: u32 = 100_000;
 /// The headset's default port, on loopback through adb and on its USB network.
 pub const DEFAULT_USB_PORT: u16 = 47800;
+/// The UDP port headsets reach `openloopd` on over Wi-Fi unless the settings say otherwise.
+pub const DEFAULT_WIFI_PORT: u16 = 47801;
 /// How long a call waits for `openloopd`'s answer, but for the requests `Request::timeout`
 /// gives longer.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -76,6 +80,10 @@ pub struct Settings {
     /// The most the telemetry cache keeps on disk, in megabytes; the oldest chunks go first.
     /// 0 keeps nothing on disk, only the live window in memory. Applies at once.
     pub telemetry_cache_mb: u32,
+    /// Serve the headsets paired with this Mac over Wi-Fi.
+    pub wifi: bool,
+    /// The UDP port Wi-Fi listens on.
+    pub wifi_port: u16,
 }
 
 impl Default for Settings {
@@ -88,6 +96,8 @@ impl Default for Settings {
             usb_port: DEFAULT_USB_PORT,
             ncm_interface: None,
             telemetry_cache_mb: DEFAULT_TELEMETRY_CACHE_MB,
+            wifi: true,
+            wifi_port: DEFAULT_WIFI_PORT,
         }
     }
 }
@@ -98,6 +108,7 @@ impl Default for Settings {
 pub enum Route {
     Adb,
     UsbNetwork,
+    Wifi,
 }
 
 /// A headset the Mac can see, linked or not: an adb device, a Quest on USB, or both.
@@ -323,6 +334,35 @@ pub struct Status {
     pub apps: Vec<AppEntry>,
 }
 
+/// Wi-Fi as `openloopd` runs it (docs/ARCHITECTURE.md § Wi-Fi).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WifiStatus {
+    /// Whether this `openloopd` serves headsets over Wi-Fi.
+    pub on: bool,
+    /// This Mac's key, in hex: what headsets know it by.
+    pub key: String,
+    pub port: u16,
+    /// Where headsets on the local network reach it, as `ip:port`.
+    pub addresses: Vec<String>,
+    pub paired: Vec<WifiHeadset>,
+    /// Headsets refused in the last ten minutes, the latest first.
+    pub refused: Vec<WifiHeadset>,
+    /// Unix time in milliseconds until which the next headset to connect is paired.
+    pub pairing_until_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WifiHeadset {
+    /// Its key, in hex.
+    pub key: String,
+    /// What it called itself when it paired; empty for one only refused.
+    pub name: String,
+    /// Unix time in milliseconds when it paired, or when it was last refused.
+    pub at_ms: u64,
+}
+
 /// What a telemetry series is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -506,6 +546,19 @@ pub enum Request {
         to_ms: Option<u64>,
         path: PathBuf,
     },
+    /// Answered with `Response::Wifi`.
+    WifiStatus,
+    /// Pairs the headset whose key is `key`, or starts with it for one refused lately. With
+    /// none, pairs the one headset refused in the last ten minutes, or else whichever connects
+    /// next within two minutes. Answered with `Response::Wifi`.
+    WifiPair {
+        #[serde(default)]
+        key: Option<String>,
+    },
+    /// Unpairs the headset whose key starts with `key`. Answered with `Response::Wifi`.
+    WifiForget {
+        key: String,
+    },
 }
 
 fn default_max_points() -> u32 {
@@ -569,6 +622,11 @@ pub enum Response {
     Error {
         message: String,
     },
+    /// `message` says what a pairing or unpairing did; empty for `WifiStatus`.
+    Wifi {
+        status: WifiStatus,
+        message: String,
+    },
 }
 
 /// The control socket: `SOCKET_VAR`, else `control.sock` beside the settings.
@@ -597,6 +655,14 @@ pub fn state_dir() -> PathBuf {
         .filter(|dir| dir.is_absolute())
         .unwrap_or_else(|| home.join(".local/state"))
         .join("openloop")
+}
+
+/// The Wi-Fi key and the paired headsets: `WIFI_STATE_VAR`, else OpenLoop's state folder.
+pub fn wifi_state_dir() -> PathBuf {
+    env::var_os(WIFI_STATE_VAR)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(state_dir)
 }
 
 /// The telemetry cache: `TELEMETRY_VAR`, else macOS's ~/Library/Caches/OpenLoop/telemetry, else

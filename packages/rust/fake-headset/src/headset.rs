@@ -409,6 +409,7 @@ impl Shared {
             Message::MediaEnded { session, note } => {
                 lock(&self.recorder).media_ended(arrival, session, note);
             }
+            Message::WifiHost(host) => lock(&self.recorder).wifi_host(arrival, host),
             other @ (Message::ClientHello(_)
             | Message::LaunchApp { .. }
             | Message::StopApp { .. }
@@ -421,7 +422,8 @@ impl Shared {
             | Message::BrowseMedia { .. }
             | Message::FetchPicture { .. }
             | Message::PlayMedia { .. }
-            | Message::ControlMedia { .. }) => lock(&self.recorder).error(
+            | Message::ControlMedia { .. }
+            | Message::PairWifi { .. }) => lock(&self.recorder).error(
                 arrival,
                 format!("the Mac sent {}, which only a headset sends", name(&other)),
             ),
@@ -610,5 +612,7 @@ fn name(message: &Message) -> &'static str {
         Message::MediaClock(_) => "MediaClock",
         Message::MediaCue(_) => "MediaCue",
         Message::MediaEnded { .. } => "MediaEnded",
+        Message::PairWifi { .. } => "PairWifi",
+        Message::WifiHost(_) => "WifiHost",
     }
 }

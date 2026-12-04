@@ -12,10 +12,11 @@
 #   scripts/openloopd.sh uninstall            stop it and remove what install put in place
 # OPENLOOP_USB_PORT, when set at install, moves its headset listeners off 47800 (and adb and USB
 # networking are then left alone); OPENLOOP_NCM=off leaves the headset on adb only;
-# OPENLOOP_AUDIO (synthetic or off; tap is macOS only so far) sets where the app's sound comes
-# from. Each becomes a flag in the unit, which wins over the settings openloopd reads from
-# $XDG_STATE_HOME/openloop/settings.json (the desktop app's), so leave them unset to let the
-# app's settings apply. Restart=always is what starts openloopd again when the app restarts it.
+# OPENLOOP_WIFI=off serves no headset over Wi-Fi; OPENLOOP_AUDIO (synthetic or off; tap is macOS
+# only so far) sets where the app's sound comes from. Each becomes a flag in the unit, which wins
+# over the settings openloopd reads from $XDG_STATE_HOME/openloop/settings.json (the desktop
+# app's), so leave them unset to let the app's settings apply. Restart=always is what starts
+# openloopd again when the app restarts it.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -65,6 +66,14 @@ render_unit() {
     off) exec+=" --no-ncm" ;;
     *)
       say "OPENLOOP_NCM is on or off, not \"$OPENLOOP_NCM\""
+      return 1
+      ;;
+  esac
+  case "${OPENLOOP_WIFI:-}" in
+    "" | on) ;;
+    off) exec+=" --no-wifi" ;;
+    *)
+      say "OPENLOOP_WIFI is on or off, not \"$OPENLOOP_WIFI\""
       return 1
       ;;
   esac
@@ -148,6 +157,19 @@ deploy() {
     user_systemctl start "$unit_name"
   fi
   wait_running
+  wifi_warning
+}
+
+# What openloopd itself says keeps headsets out over Wi-Fi, such as a ufw rule missing.
+wifi_warning() {
+  local said
+  for _ in $(seq 20); do
+    said="$("$binary" wifi 2>/dev/null)" && break
+    sleep 0.1
+  done
+  case "$said" in
+    *ufw*) say "Wi-Fi: $(head -1 <<<"$said")" ;;
+  esac
 }
 
 command="${1:-}"
@@ -178,7 +200,7 @@ case "$command" in
     exit 2
     ;;
   *)
-    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
     ;;
 esac

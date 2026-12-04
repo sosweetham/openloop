@@ -1,6 +1,6 @@
 //! OpenLoop's headset client for Meta Quest. See `docs/ARCHITECTURE.md` § Quest client. Only
-//! `route`, `library`, `menu`, `pointer`, `stats` and `ui` build off Android, so their tests run
-//! on the Mac.
+//! `route`, `library`, `macs`, `menu`, `pointer`, `stats` and `ui` build off Android, so their
+//! tests run on the host.
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
 #[cfg(target_os = "android")]
@@ -16,7 +16,10 @@ mod egl;
 #[cfg(target_os = "android")]
 mod headset;
 mod library;
+mod macs;
 mod menu;
+#[cfg(target_os = "android")]
+mod multicast;
 #[cfg(target_os = "android")]
 mod net;
 #[cfg(target_os = "android")]
@@ -57,7 +60,7 @@ fn android_main(app: AndroidApp) {
 
 #[cfg(target_os = "android")]
 fn run(app: &AndroidApp) -> Result<(), Box<dyn Error>> {
-    let mut headset = headset::Headset::new(app.activity_as_ptr())?;
+    let mut headset = headset::Headset::new(app.activity_as_ptr(), app.internal_data_path())?;
     let mut destroyed = false;
     while !destroyed {
         let timeout = if headset.is_running() {

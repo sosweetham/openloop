@@ -16,6 +16,8 @@
     <!-- USB networking to the Mac: ConnectivityManager.requestNetwork with TRANSPORT_USB. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <!-- Wi-Fi to the Mac: a multicast lock, so the Mac's mDNS advertisement is heard. -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR" />
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM" />
 

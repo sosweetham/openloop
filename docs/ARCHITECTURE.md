@@ -1,7 +1,7 @@
 # OpenLoop — Architecture
 
 OpenLoop is an OpenXR runtime for macOS whose display and tracking hardware is a Meta
-Quest 3 reached over USB-C, and later Wi-Fi (R5). Apps link the Khronos loader as usual; the
+Quest 3 reached over USB-C or Wi-Fi ([Wi-Fi](#wi-fi); tuned for apps' streams in R5). Apps link the Khronos loader as usual; the
 loader finds OpenLoop through its runtime manifest.
 
 This page is the design that R2 completes; [`ROADMAP.md`](ROADMAP.md) § R2 stages the move and
@@ -24,7 +24,7 @@ This page is the design that R2 completes; [`ROADMAP.md`](ROADMAP.md) § R2 stag
    headset link · USB networking or adb tunnel · clock sync · tracking · frame pacing
    Metal compositor → VideoToolbox HEVC · Core Audio process tap
    media service: the wearer's folders, pictures, movies and songs
-   transports: USB | Wi-Fi (UDP)
+   transports: USB (TCP) | Wi-Fi (QUIC between iroh nodes)
    │
    ▼  video, audio, haptics           ▲ poses, input, display timing
  Quest client (native Android app, OpenXR on the headset)
@@ -519,8 +519,8 @@ playback has its own.
   pauses, resumes, seeks, skips and stops, and `MediaEnded` ends the session, with a note when it
   did not just end. A link going down stops whatever plays.
 
-The fake headset drives the service in `apps/openloopd/tests/media.rs`. The Quest client has no
-pages for it yet.
+The fake headset drives the service in `apps/openloopd/tests/media.rs` and, over Wi-Fi,
+`tests/wifi.rs`. The Quest client has no pages for it yet.
 
 ## Transports
 
@@ -538,8 +538,9 @@ One session protocol with prioritized channels runs over either link:
 - **USB:** USB networking (CDC-NCM, which Horizon OS gives an app that calls
   `ConnectivityManager.requestNetwork` with `TRANSPORT_USB`), with an `adb reverse` tunnel as
   the fallback. Lossless, so no FEC; higher bitrate.
-- **Wi-Fi:** UDP with FEC and selective retransmit, adaptive bitrate, Bonjour
-  discovery.
+- **Wi-Fi:** today one reliable QUIC stream between iroh nodes on the local network, found
+  over mDNS and open only to paired headsets ([Wi-Fi](#wi-fi)). R5 adds video and audio as
+  unreliable datagrams on the same connection, with FEC and adaptive bitrate.
 
 Today USB is one TCP stream to port 47800 (`openloop_protocol::USB_PORT`), over USB networking
 or through `adb reverse` to `127.0.0.1:47800`. Messages go whole, so priority works only
@@ -633,6 +634,53 @@ would then give way to), if polling `getAllNetworks` misses the network; finding
 a one-shot mDNS query to `ff02::fb`, which the Mac's own mDNSResponder answers, if ping sockets
 are blocked; and last an `openloopd` responder or Bonjour advertisement, which as a launchd
 agent needs `NSLocalNetworkUsageDescription` and the user's Local Network consent.
+
+## Wi-Fi
+
+Over Wi-Fi the headset and `openloopd` are two [iroh](https://iroh.computer) nodes: QUIC on the
+local network, each end known by an ed25519 key, with no relay, no discovery server and nothing
+beyond the LAN (iroh's `presets::Minimal`). A link is one bidirectional QUIC stream carrying the
+same framed protocol as USB, so everything that runs over USB runs over Wi-Fi; `openloopd`
+serves it through the same `StreamLink` behind a `Transport` whose route is Wi-Fi.
+`packages/rust/wifi` (`openloop-wifi`) gives the link threads blocking `Read` and `Write` halves
+and runs the endpoint on a two-thread tokio runtime of its own.
+
+- **Only paired headsets link up.** `openloopd` keeps the keys it has paired in `wifi.json`,
+  beside its own secret key `wifi-key` (mode 0600), in its state folder (`OPENLOOP_WIFI_STATE`
+  moves them). The handshake proves both keys and encrypts the stream; a key not on the list is
+  closed with application code 403 straight after it, before it can send a message, and the
+  headset reads `PermissionDenied`. So pairing is the access control, as the scoped bind is for
+  USB networking.
+- **Pairing.** On every link, after its `ClientHello`, the headset sends `PairWifi` with its key.
+  One that arrives over adb or USB networking is paired, the cable being the proof; on any route
+  `openloopd` answers with `WifiHost`, its key, host name and addresses, which the headset keeps in
+  its own storage (`wifi-macs`). Without a cable, `openloopd wifi pair` pairs the one headset
+  refused in the last ten minutes, or the one whose key starts with what it is given, as
+  `openloopd wifi` lists them; with no such headset it opens a two-minute window in which the next
+  to connect is paired. `openloopd wifi forget KEY` unpairs one and cuts its link with the same
+  403.
+- **Discovery.** `openloopd` listens on UDP 47801 (`openloop_wifi::PORT`, or any free port if
+  that is taken, which it logs). It advertises over mDNS as `<key>._openloop._udp.local` with its
+  host name. Only the instance on USB port 47800 advertises or listens beyond loopback, so a test
+  instance can be reached from this computer alone. The headset holds a Wi-Fi multicast lock,
+  without which Android drops mDNS. It dials the Macs it knows that are advertising, then the
+  others it knows at their kept addresses, then the advertising ones it does not know: their
+  refusal lists it there for `openloopd wifi pair`. A dial gives up after 2 s, and a Mac that
+  failed is not dialled again for 5 s.
+- **The route.** The headset prefers USB. It dials Wi-Fi only when neither USB networking nor adb
+  connects, and moves a Wi-Fi link onto USB networking as it does an adb one. `debug.openloop.link`
+  `wifi` forces Wi-Fi. Refused, the headset says it is not paired and how to pair it.
+- **Settings.** Wi-Fi is on by default for the instance on port 47800 and off for any other unless
+  `--wifi-port` is given. `wifi` and `wifi_port` are kept in the settings, and `--no-wifi`,
+  `OPENLOOP_WIFI=off` and `--wifi-port` override them.
+- **Firewalls.** The port must be let in. With ufw on Linux that is `sudo ufw allow 47801/udp`;
+  `openloopd` logs it, and `openloopd wifi` shows it, when ufw's rules keep the port out. On macOS
+  the listener and mDNS fall under Local Network Privacy, which a launchd agent is not exempt from
+  (TN3179); that has yet to be checked on a Mac.
+- **Not yet.** Like USB it is one reliable stream, so a lost packet holds up what follows it until
+  it is resent. That suits the media service and the library, not an app's stream at USB's
+  latency, which is R5's datagrams. Neither end has yet run on a headset: the Mac's side is
+  tested against the fake headset bridged onto QUIC (`apps/openloopd/tests/wifi.rs`).
 
 ## Headsets
 
@@ -819,8 +867,10 @@ R2 is at stage S2: `openloopd` owns the headset and plays the app's sound in it.
 - `openloopd` serves the [App library](#app-library) to the control API, `openloopd apps` and the
   headset. It has run against test instances and the fake headset only: no app has yet been
   started from the headset, nor brought to the front of a real session.
-- `openloopd` serves the wearer's [Media](#media). It has run against test instances and the fake
-  headset only; the Quest client has no pages for it yet.
+- `openloopd` serves the wearer's [Media](#media) and serves headsets over [Wi-Fi](#wi-fi). Both have
+  run against test instances and the fake headset only; the installed `openloopd` has also been
+  found over mDNS by a probe on the local network, and refused it as unpaired. The Quest client
+  links over Wi-Fi and pairs, but has no media pages yet.
 - `xrWaitFrame` still paces a local grid (S4) and no thread is real-time (S5). A `openloopd` that
   exits takes its sessions with it: the runtime queues `XR_SESSION_STATE_LOSS_PENDING` and the
   session's frame calls return `XR_SESSION_LOSS_PENDING` until the app destroys it. An app that
@@ -854,6 +904,7 @@ openloop/
 │   ├── ipc/            openloop-ipc           — runtime ↔ openloopd contract
 │   ├── audiotap/       openloop-audiotap      — Core Audio process-tap capture for openloopd
 │   ├── control/        openloop-control       — openloopd ↔ desktop app control API
+│   ├── wifi/           openloop-wifi          — Wi-Fi links: iroh nodes, pairing, mDNS
 │   ├── playout/        openloop-playout       — the headset's audio playout, host-testable
 │   ├── fake-headset/   openloop-fake-headset  — scripted headset client for tests
 │   └── e2e/            openloop-e2e           — the end-to-end check behind scripts/e2e.sh

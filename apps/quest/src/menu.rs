@@ -137,6 +137,8 @@ pub struct Status {
     /// Whether the headset's compositor sharpens the stream; `None` where it cannot.
     pub sharpening: Option<bool>,
     pub route: Option<Route>,
+    /// A Mac on the Wi-Fi refused this headset, which it has not paired.
+    pub unpaired: bool,
 }
 
 impl Status {
@@ -471,6 +473,11 @@ impl Menu {
         let route = status.route.map_or(String::new(), |r| format!(" · {r}"));
         let status_line = match status {
             Status {
+                connected: false,
+                unpaired: true,
+                ..
+            } => "Waiting for the Mac · not paired for Wi-Fi".to_owned(),
+            Status {
                 connected: false, ..
             } => "Waiting for the Mac".to_owned(),
             Status {
@@ -751,6 +758,11 @@ fn draw_library(
     if library.apps.is_empty() {
         let (title, detail) = if status.connected {
             ("No apps in the library", "Add apps in OpenLoop on the Mac")
+        } else if status.unpaired {
+            (
+                "Pair this headset with the Mac",
+                "Link it up over USB once, or run openloopd wifi pair on the Mac",
+            )
         } else {
             (
                 "Waiting for the Mac",
@@ -879,6 +891,7 @@ mod tests {
             passthrough: false,
             sharpening: Some(true),
             route: connected.then_some(Route::UsbNetwork),
+            unpaired: false,
         }
     }
 

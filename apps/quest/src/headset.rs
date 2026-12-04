@@ -227,7 +227,11 @@ impl Headset {
     /// `activity` is the Activity's JNI object. `ndk_context` holds the Application instead,
     /// and Meta's runtime only binds a session to an activity's window, and ends the shell's
     /// launch transition, when it is given the Activity.
-    pub fn new(activity: *mut std::ffi::c_void) -> Result<Self, Box<dyn Error>> {
+    /// `data` is the app's own storage.
+    pub fn new(
+        activity: *mut std::ffi::c_void,
+        data: Option<std::path::PathBuf>,
+    ) -> Result<Self, Box<dyn Error>> {
         let context = ndk_context::android_context();
         // SAFETY: android-activity publishes the process JavaVM and keeps a global reference to
         // the Activity alive while the app runs.
@@ -403,6 +407,7 @@ impl Headset {
                 passthrough: false,
                 sharpening: filters.offered.then_some(filters.sharpen),
                 route: None,
+                unpaired: false,
             },
             passthrough: None,
             view_space,
@@ -420,6 +425,7 @@ impl Headset {
                 foreground.clone(),
                 stats.clone(),
                 audio_totals,
+                data,
             ),
             foreground,
             _audio: audio,
@@ -483,7 +489,9 @@ impl Headset {
                     log::info!("streaming link up over {route}");
                     self.status.connected = true;
                     self.status.route = Some(route);
+                    self.status.unpaired = false;
                 }
+                Event::Unpaired => self.status.unpaired = true,
                 Event::Disconnected => {
                     log::info!("streaming link down");
                     self.status.connected = false;

@@ -15,7 +15,10 @@ these; regenerate them whenever `Cargo.lock` or `apps/openloop-app/pnpm-lock.yam
 changes, and ship this file with any binary release.
 
 openloopd for Linux (2026-12-04) links only crates its macOS build already does, so section 2 marks
-them "Linux" and gains no row.
+them "Linux" and gains no row. The Wi-Fi link (2026-12-04) adds iroh and the crates it brings to
+openloopd and the Quest app. Their rows were made with `cargo tree -e normal,no-proc-macro` for each
+binary's target, with the copyright line read from each crate's licence file, or its authors where
+that has none.
 
 ## 1. In this repository
 
@@ -55,31 +58,123 @@ For each MIT-licensed crate, the copyright line below is "the above copyright no
 
 | Crate | Version | In | Offered | Used under | Copyright / authors |
 |---|---|---|---|---|---|
+| acto | 0.8.2 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | the authors: Roland Kuhn ¹ |
 | adler2 | 2.0.1 | macOS+Linux | 0BSD OR MIT OR Apache-2.0 | MIT | Copyright (C) Jonas Schievink |
+| aead | 0.5.2 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2019 The RustCrypto Project Developers |
+| aes | 0.8.4 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2018 Artyom Pavlov |
+| aes-gcm | 0.10.3 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) 2019 The RustCrypto Project Developers |
 | aho-corasick | 1.1.5 | Quest | Unlicense OR MIT | MIT | Copyright (c) 2015 Andrew Gallant |
 | allocator-api2 | 0.2.21 | Quest | MIT OR Apache-2.0 | MIT | the authors: Zakarum ¹ |
 | android_log-sys | 0.3.2 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016 The android_log_sys Developers |
 | android_logger | 0.15.1 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016 The android_logger Developers |
 | android-activity | 0.6.1 | Quest | MIT OR Apache-2.0 | MIT | the android-activity authors ¹ |
 | android-properties | 0.2.2 | Quest | MIT | MIT | Copyright (c) 2020 Mikhail Lappo |
+| arc-swap | 1.9.5 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2017 arc-swap developers |
+| arrayvec | 0.7.9 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) Ulrik Sverdrup "bluss" 2015-2023 |
+| atomic-waker | 1.1.2 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) 2016 Alex Crichton |
+| backon | 1.7.0 | macOS+Linux+Quest | Apache-2.0 | Apache-2.0 | Copyright 2021 Datafuse Labs |
+| base16ct | 1.0.0 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) 2014 Steve "Sc00bz" Thomas (steve at tobtu dot com) |
+| base64 | 0.22.1 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2015 Alice Maz |
+| base64 | 0.23.1 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2025 Alice Maz, Marshall Pierce |
+| base64ct | 1.8.3 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) 2014 Steve "Sc00bz" Thomas (steve at tobtu dot com) |
 | bitflags | 2.13.2 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
+| blake3 | 1.8.9 | macOS+Linux+Quest | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | Apache-2.0 | Copyright 2019 Jack O'Connor and Samuel Neves |
+| block-buffer | 0.12.1 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2018-2025 The RustCrypto Project Developers |
 | block2 | 0.6.2 | macOS | MIT | MIT | the authors: Mads Marquart ¹ |
-| bytes | 1.12.1 | Quest | MIT | MIT | Copyright (c) 2018 Carl Lerche |
+| bytes | 1.12.1 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2018 Carl Lerche |
+| cesu8 | 1.1.0 | Quest | Apache-2.0/MIT | MIT | the authors: Eric Kidd ¹ |
 | cfg-if | 1.0.5 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 Alex Crichton |
+| chacha20 | 0.10.2 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2019-2026 The RustCrypto Project Developers |
+| cipher | 0.4.4 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016-2020 RustCrypto Developers |
+| cmov | 0.5.4 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) 2022-2026 The RustCrypto Project Developers |
+| cobs | 0.3.0 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2015 The cobs.rs Developers |
 | combine | 4.6.9 | Quest | MIT | MIT | Copyright (c) 2015 Markus Westerlind |
+| const-oid | 0.10.3 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) 2020-2026 The RustCrypto Project Developers |
+| constant_time_eq | 0.6.2 | macOS+Linux+Quest | CC0-1.0 OR MIT-0 OR Apache-2.0 | Apache-2.0 | the authors: Cesar Eduardo Barros ¹ |
+| cordyceps | 0.3.5 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2022 Eliza Weisman |
+| core-foundation | 0.10.1 | macOS | MIT OR Apache-2.0 | MIT | Copyright (c) 2012-2013 Mozilla Foundation |
+| core-foundation-sys | 0.8.7 | macOS | MIT OR Apache-2.0 | MIT | Copyright (c) 2012-2013 Mozilla Foundation |
 | core_maths | 0.1.1 | Quest | MIT | MIT | Copyright (c) 2024 Robert Bastian |
+| cpufeatures | 0.2.17 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2020-2025 The RustCrypto Project Developers |
+| cpufeatures | 0.3.1 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2020-2026 The RustCrypto Project Developers |
 | crc32fast | 1.5.5 | macOS+Linux | MIT OR Apache-2.0 | MIT | Copyright (c) 2018 Sam Rijs, Alex Crichton and contributors |
+| critical-section | 1.2.0 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2022 The critical-section authors |
+| crypto-common | 0.1.7 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2021 RustCrypto Developers |
+| crypto-common | 0.2.2 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2021-2026 RustCrypto Developers |
+| ctr | 0.9.2 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2018-2022 RustCrypto Developers |
+| ctutils | 0.4.8 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) 2025-2026 The RustCrypto Project Developers |
+| curve25519-dalek | 5.1.0 | macOS+Linux+Quest | BSD-3-Clause | BSD-3-Clause | Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved. |
+| data-encoding | 2.11.1 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2015-2020 Julien Cretin |
+| data-encoding-macro | 0.1.21 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2015-2020 Julien Cretin |
+| der | 0.8.3 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) 2020-2026 The RustCrypto Project Developers |
+| deranged | 0.5.9 | macOS | MIT OR Apache-2.0 | MIT | Copyright (c) 2024 Jacob Pratt et al. |
+| derive_more | 2.1.1 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2016 Jelte Fennema |
+| diatomic-waker | 0.2.3 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2024 Asynchronics and contributors |
+| digest | 0.11.3 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2017-2025 RustCrypto Developers |
 | dispatch2 | 0.3.1 | macOS | Zlib OR Apache-2.0 OR MIT | MIT | the authors: Mads Marquart; Mary ¹ |
+| dlopen2 | 0.8.2 | Quest | MIT | MIT | the authors: Szymon Wieloch; Ahmed Masud; OpenByte ¹ |
+| ed25519 | 3.0.0 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) 2018-2026 RustCrypto Developers |
+| ed25519-dalek | 3.0.0 | macOS+Linux+Quest | BSD-3-Clause | BSD-3-Clause | Copyright (c) 2017-2019 isis agora lovecruft. All rights reserved. |
 | env_filter | 0.1.4 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) Individual contributors |
-| equivalent | 1.0.3 | Quest | Apache-2.0 OR MIT | MIT | the equivalent authors ¹ |
+| equivalent | 1.0.3 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | the equivalent authors ¹ |
+| errno | 0.3.15 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 Chris Wong |
+| fastrand | 2.5.0 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | the authors: Stjepan Glavina ¹ |
 | fdeflate | 0.3.7 | macOS+Linux | MIT OR Apache-2.0 | MIT | the authors: The image-rs Developers ¹ |
+| fixedbitset | 0.5.9 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2015-2017 |
 | flate2 | 1.1.11 | macOS+Linux | MIT OR Apache-2.0 | MIT | Copyright (c) 2014-2026 Alex Crichton |
+| fnv | 1.0.7 | macOS+Linux+Quest | Apache-2.0 / MIT | MIT | Copyright (c) 2017 Contributors |
 | foldhash | 0.1.5 | Quest | Zlib | Zlib | Copyright (c) 2024 Orson Peters |
+| foldhash | 0.2.0 | macOS+Linux+Quest | Zlib | Zlib | Copyright (c) 2024 Orson Peters |
 | fontdue | 0.9.5 | Quest | MIT OR Apache-2.0 OR Zlib | MIT | Copyright (c) 2019 Joe C (mooman219) |
+| form_urlencoded | 1.2.3 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2013-2016 The rust-url developers |
+| futures-buffered | 0.2.14 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2022 Conrad Ludgate |
+| futures-channel | 0.3.34 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016 Alex Crichton |
+| futures-core | 0.3.34 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016 Alex Crichton |
+| futures-io | 0.3.34 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016 Alex Crichton |
+| futures-lite | 2.7.0 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) 2016 Alex Crichton |
+| futures-sink | 0.3.34 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016 Alex Crichton |
+| futures-task | 0.3.34 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016 Alex Crichton |
+| futures-util | 0.3.34 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016 Alex Crichton |
+| generic-array | 0.14.7 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2015 Bartłomiej Kamiński |
+| getrandom | 0.2.17 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2018-2024 The rust-random Project Developers |
+| getrandom | 0.4.3 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2018-2026 The rust-random Project Developers |
+| ghash | 0.5.1 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) 2019 RustCrypto Developers |
 | glam | 0.34.3 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright 2020 Cameron Hart |
 | glow | 0.18.0 | Quest | MIT OR Apache-2.0 OR Zlib | MIT | the authors: Joshua Groves; Dzmitry Malyshau ¹ |
+| h2 | 0.4.21 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2017 h2 authors |
 | hashbrown | 0.15.5 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016 Amanieu d'Antras |
-| itoa | 1.0.19 | macOS+Linux | MIT OR Apache-2.0 | MIT | the authors: David Tolnay ¹ |
+| hashbrown | 0.17.1 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016 Amanieu d'Antras |
+| hickory-proto | 0.26.4 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2015 The Hickory DNS Developers |
+| http | 1.5.0 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2017 http-rs authors |
+| http-body | 1.1.0 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2019-2026 Sean McArthur & Hyper Contributors |
+| http-body-util | 0.1.5 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2019-2026 Sean McArthur & Hyper Contributors |
+| httparse | 1.10.1 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2015-2025 Sean McArthur |
+| httpdate | 1.0.3 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016 Pyfisch |
+| hybrid-array | 0.4.15 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2022-2026 The RustCrypto Project Developers |
+| hyper | 1.12.0 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2014-2026 Sean McArthur |
+| hyper-rustls | 0.27.10 | macOS+Linux+Quest | Apache-2.0 OR ISC OR MIT | MIT | Copyright (c) 2016 Joseph Birr-Pixton |
+| hyper-util | 0.1.21 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2023-2025 Sean McArthur |
+| icu_collections | 2.4.0 | macOS+Linux+Quest | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
+| icu_locale_core | 2.4.0 | macOS+Linux+Quest | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
+| icu_normalizer | 2.4.0 | macOS+Linux+Quest | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
+| icu_normalizer_data | 2.4.0 | macOS+Linux+Quest | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
+| icu_properties | 2.4.0 | macOS+Linux+Quest | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
+| icu_properties_data | 2.4.0 | macOS+Linux+Quest | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
+| icu_provider | 2.4.0 | macOS+Linux+Quest | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
+| identity-hash | 0.1.0 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright 2018 Parity Technologies (UK) Ltd. |
+| idna | 1.1.0 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2013-2025 The rust-url developers |
+| idna_adapter | 1.2.2 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) The rust-url developers |
+| indexmap | 2.14.2 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) 2016--2017 |
+| inout | 0.1.4 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2022 The RustCrypto Project Developers |
+| ipnet | 2.12.2 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright 2017 Juniper Networks, Inc. |
+| iroh | 1.6.0 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2020 Tailscale Inc & AUTHORS. |
+| iroh-base | 1.6.0 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | the authors: n0 team ¹ |
+| iroh-dns | 1.6.0 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | the authors: n0 team ¹ |
+| iroh-mdns-address-lookup | 0.6.1 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | the authors: n0 team ¹ |
+| iroh-metrics | 1.0.3 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright 2026 N0, INC. |
+| iroh-relay | 1.6.0 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2020 Tailscale Inc & AUTHORS. |
+| itoa | 1.0.19 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | the authors: David Tolnay ¹ |
+| jni | 0.21.1 | Quest | MIT/Apache-2.0 | MIT | Copyright (c) 2016 Prevoty, Inc. and jni-rs contributors |
 | jni | 0.22.4 | Quest | MIT OR Apache-2.0 | MIT | the authors: jni team ¹ |
 | jni-sys | 0.3.1 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2015 The rust-jni-sys Developers |
 | jni-sys | 0.4.1 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2015 The rust-jni-sys Developers |
@@ -88,14 +183,35 @@ For each MIT-licensed crate, the copyright line below is "the above copyright no
 | libloading | 0.8.9 | Quest | ISC | ISC | Copyright © 2015, Simonas Kazlauskas |
 | libloading | 0.9.1 | Quest | ISC | ISC | Copyright © 2015, Simonas Kazlauskas |
 | libm | 0.2.16 | Quest | MIT | MIT | Copyright (c) 2018 Jorge Aparicio; Copyright © 2005-2020 Rich Felker, et al.; musl and FreeBSD msun authors (see libm notice below) |
-| log | 0.4.35 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
+| litemap | 0.8.3 | macOS+Linux+Quest | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
+| lock_api | 0.4.14 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016 The Rust Project Developers |
+| log | 0.4.35 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
+| lru | 0.18.5 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2016 Jerome Froelich |
+| lru | 0.19.2 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2016 Jerome Froelich |
+| lru-slab | 0.1.3 | macOS+Linux+Quest | MIT OR Apache-2.0 OR Zlib | MIT | Copyright (c) 2024 The lru-slab Developers |
+| mac-addr | 0.3.0 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2025 shellrow |
 | memchr | 2.8.3 | macOS+Linux+Quest | Unlicense OR MIT | MIT | Copyright (c) 2015 Andrew Gallant |
 | miniz_oxide | 0.8.9 | macOS+Linux | MIT OR Zlib OR Apache-2.0 | MIT | Copyright 2013-2014 RAD Game Tools and Valve Software |
 | miniz_oxide | 0.9.1 | macOS+Linux | MIT OR Zlib OR Apache-2.0 | MIT | Copyright 2013-2014 RAD Game Tools and Valve Software |
+| mio | 1.2.5 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2014 Carl Lerche and other MIO contributors |
+| n0-dns-resolver | 0.1.2 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright 2025 N0, INC. |
+| n0-error | 1.0.3 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright 2026 N0, INC. |
+| n0-future | 0.3.2 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright 2023 N0, INC. |
+| n0-watcher | 1.0.1 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright 2026 N0, INC. |
 | ndk | 0.9.0 | Quest | MIT OR Apache-2.0 | MIT | the authors: The Rust Mobile contributors ¹ |
 | ndk-context | 0.1.1 | Quest | MIT OR Apache-2.0 | MIT | the authors: The Rust Windowing contributors ¹ |
 | ndk-sys | 0.6.0+11769913 | Quest | MIT OR Apache-2.0 | MIT | the authors: The Rust Windowing contributors ¹ |
-| num_enum | 0.7.6 | Quest | BSD-3-Clause OR MIT OR Apache-2.0 | MIT | Copyright (c) 2018, Daniel Wagner-Hall |
+| netdev | 0.48.1 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2021-2026 shellrow |
+| netlink-packet-core | 0.9.0 | Linux+Quest | MIT | MIT | the authors: Corentin Henry ¹ |
+| netlink-packet-route | 0.33.0 | Linux+Quest | MIT | MIT | the authors: Corentin Henry ¹ |
+| netlink-proto | 0.13.0 | Linux+Quest | MIT | MIT | the authors: Corentin Henry ¹ |
+| netlink-sys | 0.9.0 | Linux+Quest | MIT | MIT | the authors: Corentin Henry ¹ |
+| netwatch | 0.20.3 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | the authors: n0 team ¹ |
+| noq | 1.6.0 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2018-2025 The quinn Developers |
+| noq-proto | 1.6.0 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2018-2025 The quinn Developers |
+| noq-udp | 1.6.0 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2018-2025 The quinn Developers |
+| num-conv | 0.2.2 | macOS | MIT OR Apache-2.0 | MIT | Copyright (c) Jacob Pratt |
+| num_enum | 0.7.6 | macOS+Linux+Quest | BSD-3-Clause OR MIT OR Apache-2.0 | MIT | Copyright (c) 2018, Daniel Wagner-Hall |
 | objc2 | 0.6.5 | macOS | MIT | MIT | the authors: Mads Marquart ¹ |
 | objc2-core-audio | 0.3.2 | macOS | Zlib OR Apache-2.0 OR MIT | MIT | the objc2-core-audio authors ¹ |
 | objc2-core-audio-types | 0.3.2 | macOS | Zlib OR Apache-2.0 OR MIT | MIT | the objc2-core-audio-types authors ¹ |
@@ -107,23 +223,112 @@ For each MIT-licensed crate, the copyright line below is "the above copyright no
 | objc2-foundation | 0.3.2 | macOS | MIT | MIT | the objc2-foundation authors ¹ |
 | objc2-io-surface | 0.3.2 | macOS | Zlib OR Apache-2.0 OR MIT | MIT | the objc2-io-surface authors ¹ |
 | objc2-metal | 0.3.2 | macOS | Zlib OR Apache-2.0 OR MIT | MIT | the objc2-metal authors ¹ |
+| objc2-system-configuration | 0.3.2 | macOS | Zlib OR Apache-2.0 OR MIT | MIT | the objc2-system-configuration authors ¹ |
 | objc2-video-toolbox | 0.3.2 | macOS | Zlib OR Apache-2.0 OR MIT | MIT | the objc2-video-toolbox authors ¹ |
+| once_cell | 1.21.4 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | the authors: Aleksey Kladov ¹ |
+| opaque-debug | 0.3.1 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2018-2024 The RustCrypto Project Developers |
+| openssl-probe | 0.2.2 | Linux | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 Alex Crichton |
 | openxr | 0.22.0 | Quest | MIT OR Apache-2.0 | MIT | the authors: Benjamin Saunders ¹ |
 | openxr-sys | 0.14.0 | Quest | MIT OR Apache-2.0 | MIT | the authors: Benjamin Saunders ¹ |
+| papaya | 0.2.5 | macOS+Linux+Quest | MIT | MIT | the authors: Ibraheem Ahmed ¹ |
+| parking | 2.2.1 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright 2014-2020 The Rust Project Developers |
+| parking_lot | 0.12.5 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016 The Rust Project Developers |
+| parking_lot_core | 0.9.12 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016 The Rust Project Developers |
+| pem-rfc7468 | 1.0.0 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) 2021-2025 The RustCrypto Project Developers |
+| percent-encoding | 2.3.2 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2013-2025 The rust-url developers |
+| pin-project | 1.2.0 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | the pin-project authors ¹ |
+| pin-project-lite | 0.2.17 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | the pin-project-lite authors ¹ |
+| pkcs8 | 0.11.0 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) 2020-2026 The RustCrypto Project Developers |
+| plist | 1.10.4 | macOS | MIT | MIT | Copyright (c) 2015 Edward Barnard |
 | png | 0.18.1 | macOS+Linux | MIT OR Apache-2.0 | MIT | Copyright (c) 2015 nwin |
+| polyval | 0.6.2 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) 2019-2023 RustCrypto Developers |
+| portable-atomic | 1.15.0 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | the portable-atomic authors ¹ |
+| postcard | 1.2.0 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2019 Anthony James Munns |
+| potential_utf | 0.1.6 | macOS+Linux+Quest | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
+| powerfmt | 0.2.1 | macOS | MIT OR Apache-2.0 | MIT | Copyright (c) 2023 Jacob Pratt et al. |
+| quick-xml | 0.42.0 | macOS | MIT | MIT | Copyright (c) 2016 Johann Tuffe |
+| rand | 0.10.4 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright 2018 Developers of the Rand project |
+| rand_core | 0.10.1 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2018-2026 The Rand Project Developers |
+| rand_pcg | 0.10.3 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014-2017 Melissa O'Neill and PCG Project contributors |
 | raw-window-handle | 0.6.2 | Quest | MIT OR Apache-2.0 OR Zlib | MIT | Copyright (c) 2019-2020 Osspial |
 | regex | 1.13.1 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
 | regex-automata | 0.4.18 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
 | regex-syntax | 0.8.11 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 The Rust Project Developers |
-| serde | 1.0.229 | macOS+Linux | MIT OR Apache-2.0 | MIT | the authors: Erick Tryzelaar; David Tolnay ¹ |
-| serde_core | 1.0.229 | macOS+Linux | MIT OR Apache-2.0 | MIT | the authors: Erick Tryzelaar; David Tolnay ¹ |
+| reqwest | 0.13.5 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016-2026 Sean McArthur |
+| ring | 0.17.14 | macOS+Linux+Quest | Apache-2.0 AND ISC | Apache-2.0 AND ISC | Copyright 2015-2025 Brian Smith. |
+| rustc-hash | 2.1.3 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | the authors: The Rust Project Developers ¹ |
+| rustls | 0.23.48 | macOS+Linux+Quest | Apache-2.0 OR ISC OR MIT | MIT | Copyright (c) 2016 Joseph Birr-Pixton |
+| rustls-native-certs | 0.8.5 | Linux | Apache-2.0 OR ISC OR MIT | MIT | Copyright (c) 2016 Joseph Birr-Pixton |
+| rustls-pki-types | 1.16.0 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2023 Dirkjan Ochtman |
+| rustls-platform-verifier | 0.7.1 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2022 1Password |
+| rustls-platform-verifier-android | 0.2.0 | Quest | MIT OR Apache-2.0 | MIT | the rustls-platform-verifier-android authors ¹ |
+| rustls-webpki | 0.103.17 | macOS+Linux+Quest | ISC | ISC | Copyright 2015 Brian Smith. |
+| ryu | 1.0.23 | macOS+Linux+Quest | Apache-2.0 OR BSL-1.0 | Apache-2.0 | the authors: David Tolnay ¹ |
+| scopeguard | 1.2.0 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016-2019 Ulrik Sverdrup "bluss" and scopeguard developers |
+| security-framework | 3.7.0 | macOS | MIT OR Apache-2.0 | MIT | Copyright (c) 2015 Steven Fackler |
+| security-framework-sys | 2.17.0 | macOS | MIT OR Apache-2.0 | MIT | Copyright (c) 2015 Steven Fackler |
+| seize | 0.5.1 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2022 Ibraheem Ahmed |
+| serde | 1.0.229 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | the authors: Erick Tryzelaar; David Tolnay ¹ |
+| serde_bytes | 0.11.19 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | the authors: David Tolnay ¹ |
+| serde_core | 1.0.229 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | the authors: Erick Tryzelaar; David Tolnay ¹ |
 | serde_json | 1.0.154 | macOS+Linux | MIT OR Apache-2.0 | MIT | the serde_json authors ¹ |
+| serdect | 0.4.3 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) 2022-2025 The RustCrypto Project Developers |
+| sha1_smol | 1.0.1 | macOS+Linux+Quest | BSD-3-Clause | BSD-3-Clause | Copyright (c) 2018, the respective contributors, as shown by the AUTHORS file. |
+| sha2 | 0.11.1 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2016-2026 The RustCrypto Project Developers |
+| signal-hook-registry | 1.4.8 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2017 tokio-jsonrpc developers |
+| signature | 3.0.0 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) 2018-2026 RustCrypto Developers |
 | simd-adler32 | 0.3.10 | macOS+Linux | MIT | MIT | Copyright (c) 2021 Marvin Countryman |
 | simd_cesu8 | 1.2.0 | Quest | Apache-2.0 OR MIT | MIT | the authors: Sean C. Roach ¹ |
-| simdutf8 | 0.1.5 | Quest | MIT OR Apache-2.0 | MIT | the authors: Hans Kratz ¹ |
+| simdutf8 | 0.1.5 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | the authors: Hans Kratz ¹ |
+| simple-dns | 0.13.1 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2021 Ilson Roberto Balliego Junior |
+| slab | 0.4.12 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2019 Carl Lerche |
+| slotmap | 1.1.1 | macOS+Linux+Quest | Zlib | Zlib | Copyright (c) 2021 Orson Peters |
+| smallvec | 1.16.5 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2018 The Servo Project Developers |
+| smol_str | 0.1.24 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | the authors: Aleksey Kladov ¹ |
+| socket2 | 0.6.5 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 Alex Crichton |
+| spin | 0.10.1 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2014 Mathijs van de Nes |
+| spki | 0.8.1 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) 2021-2026 The RustCrypto Project Developers |
+| stable_deref_trait | 1.2.1 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2017 Robert Grosse |
+| strum | 0.28.0 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2019 Peter Glotfelty |
+| subtle | 2.6.1 | macOS+Linux+Quest | BSD-3-Clause | BSD-3-Clause | Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence. All rights reserved. |
+| swarm-discovery | 0.6.6 | macOS+Linux+Quest | Apache-2.0 | Apache-2.0 | the authors: Roland Kuhn ¹ |
+| sync_wrapper | 1.0.2 | macOS+Linux+Quest | Apache-2.0 | Apache-2.0 | the authors: Actyx AG ¹ |
+| system-configuration | 0.8.0 | macOS | MIT OR Apache-2.0 | MIT | Copyright (c) 2024 Mullvad VPN AB |
+| system-configuration-sys | 0.6.0 | macOS | MIT OR Apache-2.0 | MIT | Copyright (c) 2024 Mullvad VPN AB |
 | thiserror | 1.0.69 | Quest | MIT OR Apache-2.0 | MIT | the authors: David Tolnay ¹ |
-| thiserror | 2.0.21 | Quest | MIT OR Apache-2.0 | MIT | the authors: David Tolnay ¹ |
+| thiserror | 2.0.21 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | the authors: David Tolnay ¹ |
+| time | 0.3.55 | macOS | MIT OR Apache-2.0 | MIT | Copyright (c) Jacob Pratt et al. |
+| time-core | 0.1.9 | macOS | MIT OR Apache-2.0 | MIT | Copyright (c) Jacob Pratt et al. |
+| tinystr | 0.8.5 | macOS+Linux+Quest | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
+| tinyvec | 1.13.3 | macOS+Linux+Quest | Zlib OR Apache-2.0 OR MIT | MIT | Copyright (c) 2019 Daniel "Lokathor" Gee. |
+| tokio | 1.54.1 | macOS+Linux+Quest | MIT | MIT | Copyright (c) Tokio Contributors |
+| tokio-rustls | 0.26.6 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2017 quininer kel |
+| tokio-stream | 0.1.19 | macOS+Linux+Quest | MIT | MIT | Copyright (c) Tokio Contributors |
+| tokio-util | 0.7.20 | macOS+Linux+Quest | MIT | MIT | Copyright (c) Tokio Contributors |
+| tokio-websockets | 0.13.3 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2021 Jens Reidel |
+| tower | 0.5.3 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2019 Tower Contributors |
+| tower-http | 0.6.11 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2019-2021 Tower Contributors |
+| tower-layer | 0.3.3 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2019 Tower Contributors |
+| tower-service | 0.3.3 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2019 Tower Contributors |
+| tracing | 0.1.44 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2019 Tokio Contributors |
+| tracing-core | 0.1.36 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2019 Tokio Contributors |
+| try-lock | 0.2.5 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2018-2023 Sean McArthur |
 | ttf-parser | 0.25.1 | Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2018 Yevhenii Reizner |
+| typenum | 1.20.1 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2014 Paho Lurie-Gregg |
+| universal-hash | 0.5.1 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2019-2020 RustCrypto Developers |
+| untrusted | 0.9.0 | macOS+Linux+Quest | ISC | ISC | the authors: Brian Smith ¹ |
+| url | 2.5.9 | macOS+Linux+Quest | MIT OR Apache-2.0 | MIT | Copyright (c) 2013-2025 The rust-url developers |
+| utf8_iter | 1.1.0 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | the authors: Henri Sivonen ¹ |
+| utf_types | 1.0.0 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | the authors: Henri Sivonen ¹ |
+| want | 0.3.2 | macOS+Linux+Quest | MIT | MIT | Copyright (c) 2018-2019 Sean McArthur |
+| webpki-roots | 1.0.12 | macOS+Linux+Quest | CDLA-Permissive-2.0 | CDLA-Permissive-2.0 | the webpki-roots authors ¹ |
+| writeable | 0.6.4 | macOS+Linux+Quest | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
+| yoke | 0.8.4 | macOS+Linux+Quest | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
+| zerocopy | 0.8.66 | Linux+Quest | BSD-2-Clause OR Apache-2.0 OR MIT | MIT | Copyright 2023 The Fuchsia Authors |
+| zerofrom | 0.1.8 | macOS+Linux+Quest | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
+| zeroize | 1.9.2 | macOS+Linux+Quest | Apache-2.0 OR MIT | MIT | Copyright (c) 2018-2026 The RustCrypto Project Developers |
+| zerotrie | 0.2.5 | macOS+Linux+Quest | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
+| zerovec | 0.11.9 | macOS+Linux+Quest | Unicode-3.0 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
 | zmij | 1.0.23 | macOS+Linux | MIT | MIT | the authors: David Tolnay ¹ |
 
 ¹ The crate's licence file has no copyright line, so the authors come from its `Cargo.toml`.
@@ -133,6 +338,14 @@ For each MIT-licensed crate, the copyright line below is "the above copyright no
 - `openxr-sys` is generated from the OpenXR registry, Copyright (c) 2017-2026 The Khronos
   Group Inc., Apache-2.0 OR MIT (used under MIT).
 - `zmij` is a port of Victor Zverovich's C++ implementation of Żmij.
+- `ring` is under ISC for its own code and some of BoringSSL's (its `LICENSE-other-bits`,
+  whose copyright line is above), and Apache-2.0 for the rest it takes from BoringSSL
+  (`LICENSE-BoringSSL`); its code from `once_cell` is under MIT OR Apache-2.0 (used under MIT).
+- `webpki-roots` is Mozilla's list of trusted root certificates, data under the Community Data
+  License Agreement – Permissive 2.0 (section 4.12). `iroh-relay` and `n0-dns-resolver`
+  depend on it.
+- The `icu_*`, `litemap`, `potential_utf`, `tinystr`, `writeable`, `yoke`, `zerofrom`,
+  `zerotrie` and `zerovec` crates are under the Unicode License v3 (section 4.11).
 
 Every Rust binary also contains the Rust standard library: Copyright (c) The Rust Project
 Developers, MIT OR Apache-2.0, used under MIT.
@@ -295,7 +508,7 @@ footnote ¹ are as in the table above.
 - `option-ext` is under the Mozilla Public License 2.0, the only file-level copyleft licence in
   any OpenLoop binary (section 4.10). Tauri links it through `dirs`. It is used unmodified.
 - The `icu_*`, `litemap`, `potential_utf`, `tinystr`, `writeable`, `yoke`, `zerofrom`,
-  `zerotrie` and `zerovec` crates are under the Unicode License v3 (section 4.6).
+  `zerotrie` and `zerovec` crates are under the Unicode License v3 (section 4.11).
 
 The app's window also runs JavaScript bundled from these npm packages
 (`apps/openloop-app/pnpm-lock.yaml`); the other packages there are build tools and do not ship:
@@ -384,7 +597,7 @@ whose exception waives the notice requirements for object code.
 
 The full text is in `LICENSE-APACHE` at the root of this repository.
 
-### 4.3 ISC (libloading 0.8.9 and 0.9.1, @lucide/svelte, d3-array, d3-color, d3-format, d3-interpolate, d3-scale)
+### 4.3 ISC (libloading 0.8.9 and 0.9.1, @lucide/svelte, d3-array, d3-color, d3-format, d3-interpolate, d3-scale, ring, rustls-webpki, untrusted)
 
     Copyright © 2015, Simonas Kazlauskas
 
@@ -399,7 +612,7 @@ The full text is in `LICENSE-APACHE` at the root of this repository.
     IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
     CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-### 4.4 Zlib (foldhash)
+### 4.4 Zlib (foldhash, slotmap)
 
     Copyright (c) 2024 Orson Peters
 
@@ -499,7 +712,10 @@ Some routines come from the CORE-MATH project and are under MIT, file by file.
 jsoncpp is used under the MIT licence (section 4.1). Its authors disclaim copyright where
 that is recognised, and the software is then in the public domain.
 
-### 4.9 BSD-3-Clause (alloc-no-stdlib, alloc-stdlib, brotli)
+### 4.9 BSD-3-Clause (alloc-no-stdlib, alloc-stdlib, brotli, curve25519-dalek, ed25519-dalek, sha1_smol, subtle)
+
+For `curve25519-dalek`, `ed25519-dalek`, `sha1_smol` and `subtle`, the copyright line is
+theirs in section 2, in place of Dropbox's below.
 
     Copyright (c) 2016 Dropbox, Inc.
     All rights reserved.
@@ -533,6 +749,119 @@ that is recognised, and the software is then in the public domain.
 `option-ext` 0.2.0 is under the Mozilla Public License 2.0, whose text is at
 https://mozilla.org/MPL/2.0/. Its source code is available from crates.io
 (https://crates.io/crates/option-ext/0.2.0) and is used unmodified.
+
+### 4.11 Unicode License v3 (icu_collections, icu_locale_core, icu_normalizer, icu_normalizer_data, icu_properties, icu_properties_data, icu_provider, litemap, potential_utf, tinystr, writeable, yoke, zerofrom, zerotrie, zerovec)
+
+    UNICODE LICENSE V3
+
+    COPYRIGHT AND PERMISSION NOTICE
+
+    Copyright © 2020-2024 Unicode, Inc.
+
+    NOTICE TO USER: Carefully read the following legal agreement. BY
+    DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+    SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+    TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+    DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of data files and any associated documentation (the "Data Files") or
+    software and any associated documentation (the "Software") to deal in the
+    Data Files or Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, and/or sell
+    copies of the Data Files or Software, and to permit persons to whom the
+    Data Files or Software are furnished to do so, provided that either (a)
+    this copyright and permission notice appear with all copies of the Data
+    Files or Software, or (b) this copyright and permission notice appear in
+    associated Documentation.
+
+    THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+    KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+    MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+    THIRD PARTY RIGHTS.
+
+    IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+    BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+    OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+    WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+    ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+    FILES OR SOFTWARE.
+
+    Except as contained in this notice, the name of a copyright holder shall
+    not be used in advertising or otherwise to promote the sale, use or other
+    dealings in these Data Files or Software without prior written
+    authorization of the copyright holder.
+
+    SPDX-License-Identifier: Unicode-3.0
+
+    —
+
+    Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
+    ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
+
+### 4.12 Community Data License Agreement – Permissive 2.0 (webpki-roots)
+
+    # Community Data License Agreement - Permissive - Version 2.0
+
+    This is the Community Data License Agreement - Permissive, Version
+    2.0 (the "agreement"). Data Provider(s) and Data Recipient(s) agree
+    as follows:
+
+    ## 1. Provision of the Data
+
+    1.1. A Data Recipient may use, modify, and share the Data made
+    available by Data Provider(s) under this agreement if that Data
+    Recipient follows the terms of this agreement.
+
+    1.2. This agreement does not impose any restriction on a Data
+    Recipient's use, modification, or sharing of any portions of the
+    Data that are in the public domain or that may be used, modified,
+    or shared under any other legal exception or limitation.
+
+    ## 2. Conditions for Sharing Data
+
+    2.1. A Data Recipient may share Data, with or without modifications, so
+    long as the Data Recipient makes available the text of this agreement
+    with the shared Data.
+
+    ## 3. No Restrictions on Results
+
+    3.1. This agreement does not impose any restriction or obligations
+    with respect to the use, modification, or sharing of Results.
+
+    ## 4. No Warranty; Limitation of Liability
+
+    4.1. All Data Recipients receive the Data subject to the following
+    terms:
+
+    THE DATA IS PROVIDED ON AN "AS IS" BASIS, WITHOUT REPRESENTATIONS,
+    WARRANTIES OR CONDITIONS OF ANY KIND, EITHER EXPRESS OR IMPLIED
+    INCLUDING, WITHOUT LIMITATION, ANY WARRANTIES OR CONDITIONS OF TITLE,
+    NON-INFRINGEMENT, MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
+
+    NO DATA PROVIDER SHALL HAVE ANY LIABILITY FOR ANY DIRECT, INDIRECT,
+    INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING
+    WITHOUT LIMITATION LOST PROFITS), HOWEVER CAUSED AND ON ANY THEORY OF
+    LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+    NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE DATA OR RESULTS,
+    EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGES.
+
+    ## 5. Definitions
+
+    5.1. "Data" means the material received by a Data Recipient under
+    this agreement.
+
+    5.2. "Data Provider" means any person who is the source of Data
+    provided under this agreement and in reliance on a Data Recipient's
+    agreement to its terms.
+
+    5.3. "Data Recipient" means any person who receives Data directly
+    or indirectly from a Data Provider and agrees to the terms of this
+    agreement.
+
+    5.4. "Results" means any outcome obtained by computational analysis
+    of Data, including for example machine learning models and models'
+    insights.
 
 ## 5. Trademarks
 

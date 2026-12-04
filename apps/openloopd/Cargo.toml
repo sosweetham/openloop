@@ -16,6 +16,7 @@ openloop-control = { path = "../../packages/rust/control" }
 openloop-ipc = { path = "../../packages/rust/ipc" }
 openloop-protocol = { path = "../../packages/rust/protocol" }
 openloop-stream = { path = "../../packages/rust/stream" }
+openloop-wifi = { path = "../../packages/rust/wifi" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-metal = "0.3"

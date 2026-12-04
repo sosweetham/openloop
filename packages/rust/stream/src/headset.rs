@@ -180,6 +180,9 @@ pub trait Observer: Send + Sync {
     /// The wearer's `BrowseMedia`, `FetchPicture`, `PlayMedia` or `ControlMedia`, told on the
     /// link thread without the state locked (docs/ARCHITECTURE.md § Media). It must not block.
     fn media(&self, _request: Message) {}
+    /// The headset's `PairWifi` with its key, and the route it came over, told as `media` is
+    /// (docs/ARCHITECTURE.md § Wi-Fi).
+    fn pair_wifi(&self, _key: [u8; 32], _route: Route) {}
 }
 
 /// Owns the transport and the current headset link; shared between its owner and its threads.
@@ -346,7 +349,7 @@ impl Headset {
             .expect("spawning the ping thread");
 
         while let Ok(message) = link.recv() {
-            self.handle(&link, message);
+            self.handle(&link, route, message);
         }
         // A writer blocked on a peer that stopped reading returns once the socket is shut.
         link.shutdown();
@@ -366,7 +369,13 @@ impl Headset {
         }
     }
 
-    fn handle(&self, link: &Arc<dyn Link>, message: Message) {
+    fn handle(&self, link: &Arc<dyn Link>, route: Route, message: Message) {
+        if let Message::PairWifi { key } = message {
+            if let Some(observer) = &self.observer {
+                observer.pair_wifi(key, route);
+            }
+            return;
+        }
         if matches!(
             message,
             Message::BrowseMedia { .. }
@@ -458,7 +467,9 @@ impl Headset {
             | Message::MediaFrame(_)
             | Message::MediaClock(_)
             | Message::MediaCue(_)
-            | Message::MediaEnded { .. } => return,
+            | Message::MediaEnded { .. }
+            | Message::PairWifi { .. }
+            | Message::WifiHost(_) => return,
         };
         self.notify(&state, change);
     }

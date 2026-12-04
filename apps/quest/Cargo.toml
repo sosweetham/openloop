@@ -27,6 +27,7 @@ ndk-context = "0.1"
 ndk-sys = { version = "0.6", features = ["audio"] }
 openxr = { version = "0.22", features = ["loaded"] }
 openloop-playout = { path = "../../packages/rust/playout" }
+openloop-wifi = { path = "../../packages/rust/wifi" }
 
 [lints]
 workspace = true

@@ -2,7 +2,7 @@
 // packages/rust/control/src/lib.rs, which is the source of truth.
 
 export type AudioSource = "tap" | "synthetic" | "off";
-export type Route = "adb" | "usb_network";
+export type Route = "adb" | "usb_network" | "wifi";
 
 export interface Settings {
   audio: AudioSource;
@@ -13,6 +13,9 @@ export interface Settings {
   ncm_interface: string | null;
   /** The telemetry cache's cap on disk in MB; 0 keeps only the live window in memory. */
   telemetry_cache_mb: number;
+  /** Serve paired headsets over Wi-Fi, on UDP `wifi_port`. */
+  wifi: boolean;
+  wifi_port: number;
 }
 
 export interface Headset {

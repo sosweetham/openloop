@@ -4,6 +4,7 @@
   import type { Settings } from "./types";
 
   const DEFAULT_PORT = 47800;
+  const DEFAULT_WIFI_PORT = 47801;
 
   let {
     settings,
@@ -12,15 +13,15 @@
 
   let portError = $state("");
 
-  function setPort(input: HTMLInputElement) {
+  function setPort(input: HTMLInputElement, key: "usb_port" | "wifi_port", fallback: number) {
     const text = input.value.trim();
-    const port = text === "" ? DEFAULT_PORT : Number(text);
+    const port = text === "" ? fallback : Number(text);
     if (!Number.isInteger(port) || port < 0 || port > 65535) {
       portError = "A port is a whole number from 0 to 65535.";
       return;
     }
     portError = "";
-    if (port !== settings.usb_port) onapply({ usb_port: port });
+    if (port !== settings[key]) onapply({ [key]: port });
   }
 
   function setInterface(input: HTMLInputElement) {
@@ -44,8 +45,14 @@
       checked={settings.usb_network}
       onchange={(usb_network) => onapply({ usb_network })}
     />
-    {#if !settings.adb && !settings.usb_network}
-      <p class="note warning" role="note">With both off, no headset can reach this Mac.</p>
+    <Toggle
+      label="Wi-Fi"
+      hint="Serve paired headsets on the local network, encrypted. A headset is paired as it links up over USB, or with openloopd wifi pair."
+      checked={settings.wifi}
+      onchange={(wifi) => onapply({ wifi })}
+    />
+    {#if !settings.adb && !settings.usb_network && !settings.wifi}
+      <p class="note warning" role="note">With all three off, no headset can reach this Mac.</p>
     {/if}
     <details>
       <summary>Advanced</summary>
@@ -62,7 +69,23 @@
           value={settings.usb_port}
           aria-describedby="usb-port-hint"
           aria-invalid={portError !== ""}
-          onchange={(e) => setPort(e.currentTarget)}
+          onchange={(e) => setPort(e.currentTarget, "usb_port", DEFAULT_PORT)}
+        />
+      </div>
+      <div class="row">
+        <label for="wifi-port">
+          Wi-Fi port
+          <span class="hint" id="wifi-port-hint">UDP, {DEFAULT_WIFI_PORT} unless it is taken; a firewall must let it in.</span>
+        </label>
+        <input
+          id="wifi-port"
+          type="number"
+          min="0"
+          max="65535"
+          value={settings.wifi_port}
+          aria-describedby="wifi-port-hint"
+          aria-invalid={portError !== ""}
+          onchange={(e) => setPort(e.currentTarget, "wifi_port", DEFAULT_WIFI_PORT)}
         />
       </div>
       {#if portError}<p class="note error" role="alert">{portError}</p>{/if}
@@ -82,7 +105,8 @@
       </div>
       <p class="note warning" id="ncm-warning">
         Only ever the headset's own USB network. Never Wi-Fi, Ethernet or any other shared network:
-        the headset protocol has no authentication, so anyone on that network could connect.
+        a USB link has no authentication, so anyone on that network could connect. Wi-Fi has its
+        own switch above, which serves only paired headsets.
       </p>
     </details>
   </div>

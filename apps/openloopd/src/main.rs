@@ -40,6 +40,8 @@ mod stage;
 mod telemetry;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod usb;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod wifi;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() -> std::process::ExitCode {
@@ -76,11 +78,14 @@ mod agent {
     use crate::permission::{self, Jobs};
     use crate::stage::Stage;
     use crate::telemetry::{self, Telemetry};
+    use crate::wifi::Wifi;
 
     const USAGE: &str = "\
 usage: openloopd [--service NAME] [--usb-port PORT] [--no-adb] [--no-ncm]
-               [--ncm-interface NAME] [--reports DIR] [--audio tap|synthetic|off]
-               [--play-on-mac] [--audio-state DIR] [--app-logs DIR]
+               [--ncm-interface NAME] [--no-wifi] [--wifi-port PORT] [--reports DIR]
+               [--audio tap|synthetic|off] [--play-on-mac] [--audio-state DIR]
+               [--app-logs DIR]
+       openloopd wifi [pair [KEY] | forget KEY]
        openloopd audio-permission|audio-check --out DIR [--audio-state DIR]
        openloopd apps list
        openloopd apps register --id ID --name NAME [--icon PATH] [--no-openloop-runtime]
@@ -116,6 +121,12 @@ it on the control socket (OPENLOOP_CONTROL_SOCKET, else control.sock beside the 
                      (lo0) or a Quest the check misses. The headset protocol has no
                      authentication, so anything on NAME's link can then take the headset's
                      place: never name a shared network such as Wi-Fi
+  --no-wifi          do not serve headsets over Wi-Fi (also OPENLOOP_WIFI=off); on any USB port
+                     but 47800 it is off anyway, unless --wifi-port is given
+  --wifi-port PORT   the UDP port paired headsets reach it on over Wi-Fi (default the saved
+                     wifi_port, 47801 unless changed; any free one if it is taken); 0 picks a
+                     free one. Only the instance on USB port 47800 advertises itself over mDNS
+                     and listens beyond loopback
   --reports DIR      where session reports go (default LOGS/sessions)
   --audio SOURCE     the app's sound in the headset (default OPENLOOP_AUDIO, else the saved
                      audio, tap unless changed): tap captures the app in front with Core Audio
@@ -124,6 +135,12 @@ it on the control socket (OPENLOOP_CONTROL_SOCKET, else control.sock beside the 
   --play-on-mac      with tap, the app is heard on the Mac as well as in the headset
   --audio-state DIR  where the permission's grant and block files live (default STATE)
   --app-logs DIR     where each library app's output goes, as ID.log (default LOGS/apps)
+
+wifi shows this computer's Wi-Fi key and the headsets paired with it, and those refused lately
+(OPENLOOP_WIFI_STATE, else STATE, keeps the key and the list). A headset is paired as it links up
+over USB, or with pair: by the start of its key, as wifi lists it, or with no KEY the one headset
+refused in the last ten minutes, or else the next to connect within two minutes. forget unpairs
+one and cuts its link.
 
 audio-permission asks once for macOS's System Audio Recording permission by tapping a silent
 afplay; audio-check captures a known tone and measures it. Both run only as a one-shot launchd
@@ -143,6 +160,8 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
     const AUDIO_VAR: &str = "OPENLOOP_AUDIO";
     /// `off` turns USB networking off, as `--no-ncm` does.
     const NCM_VAR: &str = "OPENLOOP_NCM";
+    /// `off` turns Wi-Fi off, as `--no-wifi` does.
+    const WIFI_VAR: &str = "OPENLOOP_WIFI";
 
     /// What `parse` reads from the environment.
     struct Environment {
@@ -150,6 +169,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
         /// `None` when unset.
         port: Result<Option<u16>, String>,
         ncm: Option<String>,
+        wifi: Option<String>,
     }
 
     impl Environment {
@@ -162,6 +182,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                     None => Ok(None),
                 },
                 ncm: var(NCM_VAR),
+                wifi: var(WIFI_VAR),
             }
         }
     }
@@ -172,6 +193,8 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
         adb: bool,
         ncm: bool,
         ncm_interface: Option<String>,
+        wifi: bool,
+        wifi_port: u16,
         reports: PathBuf,
         audio: audio::Source,
         play_on_mac: bool,
@@ -191,6 +214,8 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                 usb_port: self.port,
                 ncm_interface: self.ncm_interface.clone(),
                 telemetry_cache_mb: self.telemetry_cache_mb,
+                wifi: self.wifi,
+                wifi_port: self.wifi_port,
             }
         }
     }
@@ -221,12 +246,21 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
             Some("off") => false,
             Some(other) => return Err(format!("{NCM_VAR} is on or off, not {other:?}")),
         };
+        let wifi = match env.wifi.as_deref() {
+            None => saved.wifi,
+            Some("on") => true,
+            Some("off") => false,
+            Some(other) => return Err(format!("{WIFI_VAR} is on or off, not {other:?}")),
+        };
+        let mut wifi_port_given = false;
         let mut options = Options {
             service: openloop_ipc::SERVICE_NAME.to_owned(),
             port: env.port.clone()?.unwrap_or(saved.usb_port),
             adb: saved.adb,
             ncm,
             ncm_interface: saved.ncm_interface.clone(),
+            wifi,
+            wifi_port: saved.wifi_port,
             reports: logs_dir().join("sessions"),
             audio,
             play_on_mac: saved.play_on_mac,
@@ -247,6 +281,14 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                 "--no-adb" => options.adb = false,
                 "--no-ncm" => options.ncm = false,
                 "--ncm-interface" => options.ncm_interface = Some(value()?),
+                "--no-wifi" => options.wifi = false,
+                "--wifi-port" => {
+                    let text = value()?;
+                    options.wifi_port = text
+                        .parse()
+                        .map_err(|_| format!("--wifi-port needs a port, not {text:?}"))?;
+                    wifi_port_given = true;
+                }
                 "--reports" => options.reports = PathBuf::from(value()?),
                 "--audio" => options.audio = audio_source(&value()?)?,
                 "--play-on-mac" => options.play_on_mac = true,
@@ -258,6 +300,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
         }
         options.adb &= options.port == USB_PORT;
         options.ncm &= options.port == USB_PORT || options.ncm_interface.is_some();
+        options.wifi &= options.port == USB_PORT || wifi_port_given;
         Ok(options)
     }
 
@@ -277,6 +320,10 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
         if args.peek().map(String::as_str) == Some("apps") {
             args.next();
             return crate::cli::run(args, USAGE);
+        }
+        if args.peek().map(String::as_str) == Some("wifi") {
+            args.next();
+            return crate::cli::wifi(args, USAGE);
         }
         if let Some(mode) = args.peek().and_then(|a| permission::Mode::parse(a)) {
             args.next();
@@ -303,7 +350,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
             }
         };
         log!(
-            "openloopd {} (pid {}) serving {}, audio {}{}, USB networking {}",
+            "openloopd {} (pid {}) serving {}, audio {}{}, USB networking {}, Wi-Fi {}",
             env!("CARGO_PKG_VERSION"),
             std::process::id(),
             options.service,
@@ -313,7 +360,8 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
             } else {
                 ""
             },
-            if options.ncm { "on" } else { "off" }
+            if options.ncm { "on" } else { "off" },
+            if options.wifi { "on" } else { "off" }
         );
         if options.ncm
             && let Some(name) = &options.ncm_interface
@@ -383,6 +431,22 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
             || std::env::var_os(openloop_control::LATENCY_VAR).is_some_and(|v| !v.is_empty()))
         .then(openloop_control::latency_path);
         telemetry.start(hub.clone(), headset.clone(), latency);
+        // Before the USB listeners, so a headset that links up over USB can be paired at once.
+        let wifi = if options.wifi {
+            match Wifi::start(&headset, options.wifi_port, options.port == USB_PORT) {
+                Ok(wifi) => {
+                    hub.watch_wifi(wifi.clone());
+                    wifi.serve();
+                    Some(wifi)
+                }
+                Err(e) => {
+                    log!("no Wi-Fi: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let seen = options.adb.then(|| Arc::new(Seen::default()));
         listen(headset.clone(), options.port, seen.clone(), ncm);
         #[cfg(target_os = "macos")]
@@ -410,6 +474,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
             usb_network,
             permission: Some(permission),
             notes,
+            wifi,
         };
         let _control = serve_control(
             &options,
@@ -565,6 +630,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                 audio: None,
                 port: Ok(Some(port)),
                 ncm: ncm.map(str::to_owned),
+                wifi: None,
             }
         }
 
@@ -573,6 +639,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                 audio: None,
                 port: Ok(None),
                 ncm: None,
+                wifi: None,
             }
         }
 
@@ -598,6 +665,8 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                 usb_port: 47801,
                 ncm_interface: Some("en7".into()),
                 telemetry_cache_mb: 50,
+                wifi: false,
+                wifi_port: 47900,
             };
             let from_file = saved_then(&saved, &[], unset()).unwrap();
             assert_eq!(from_file.settings(), saved);
@@ -620,6 +689,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                 audio: Some("synthetic".into()),
                 port: Ok(Some(USB_PORT)),
                 ncm: Some("on".into()),
+                wifi: None,
             };
             let from_env = saved_then(&saved, &[], env).unwrap();
             assert_eq!(from_env.audio, audio::Source::Synthetic);
@@ -631,6 +701,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                 audio: Some("synthetic".into()),
                 port: Ok(Some(USB_PORT)),
                 ncm: None,
+                wifi: None,
             };
             let from_flags = saved_then(
                 &Settings::default(),
@@ -648,6 +719,33 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
             assert_eq!(from_flags.audio, audio::Source::Tap);
             assert_eq!(from_flags.port, 0);
             assert!(from_flags.play_on_mac && !from_flags.adb && !from_flags.ncm);
+        }
+
+        #[test]
+        fn wifi_is_on_only_for_the_real_port_or_a_wifi_port_given() {
+            let real = parsed(&[], env(USB_PORT, None)).unwrap();
+            assert!(real.wifi);
+            assert_eq!(real.wifi_port, openloop_wifi::PORT);
+            assert_eq!(openloop_control::DEFAULT_WIFI_PORT, openloop_wifi::PORT);
+            assert!(!parsed(&["--no-wifi"], env(USB_PORT, None)).unwrap().wifi);
+            let off = Environment {
+                wifi: Some("off".into()),
+                ..env(USB_PORT, None)
+            };
+            assert!(!parsed(&[], off).unwrap().wifi);
+            let unclear = Environment {
+                wifi: Some("maybe".into()),
+                ..env(USB_PORT, None)
+            };
+            assert!(parsed(&[], unclear).is_err());
+
+            assert!(
+                !parsed(&[], env(0, None)).unwrap().wifi,
+                "a test instance runs without Wi-Fi"
+            );
+            let test = parsed(&["--wifi-port", "0"], env(0, None)).unwrap();
+            assert!(test.wifi && test.wifi_port == 0);
+            assert!(parsed(&["--wifi-port", "x"], env(0, None)).is_err());
         }
 
         #[test]
