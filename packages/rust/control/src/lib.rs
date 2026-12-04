@@ -16,8 +16,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 /// Raised on any change a peer of the other version could misread; both sides refuse a
-/// difference.
-pub const PROTOCOL: u32 = 1;
+/// difference. 2: Wi-Fi (`Route::Wifi`, `Settings::wifi`, the `Wifi*` requests).
+pub const PROTOCOL: u32 = 2;
 /// Moves the socket (tests and side-by-side instances).
 pub const SOCKET_VAR: &str = "OPENLOOP_CONTROL_SOCKET";
 /// Moves the settings file.
@@ -622,7 +622,9 @@ pub enum Response {
     Error {
         message: String,
     },
-    /// `message` says what a pairing or unpairing did; empty for `WifiStatus`.
+    /// `message` says what a pairing or unpairing did; for `WifiStatus`, why headsets may not
+    /// reach this computer (a firewall, a taken port, loopback only) or that Wi-Fi is off, else
+    /// empty.
     Wifi {
         status: WifiStatus,
         message: String,
@@ -784,8 +786,37 @@ pub fn call_at_with_timeout(
     stream.set_write_timeout(Some(CALL_TIMEOUT))?;
     let mut writer = stream.try_clone()?;
     write_line(&mut writer, request)?;
-    read_line(&mut BufReader::new(stream))?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "openloopd closed the socket"))
+    let mut line = String::new();
+    if BufReader::new(stream).read_line(&mut line)? == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "openloopd closed the socket",
+        ));
+    }
+    response(&line)
+}
+
+/// `line` as a `Response`. A status this build cannot read, from a `openloopd` of another
+/// protocol whose `Status` has changed shape, fails as the protocol mismatch it is rather than
+/// as the field it trips on.
+fn response(line: &str) -> io::Result<Response> {
+    serde_json::from_str(line).map_err(|e| {
+        let theirs = serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .filter(|value| value["response"] == "status")
+            .and_then(|value| value["protocol"].as_u64())
+            .filter(|&protocol| protocol != u64::from(PROTOCOL));
+        match theirs {
+            Some(protocol) => io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "openloopd speaks control protocol {protocol}, this app {PROTOCOL}: update \
+                     the one that is older"
+                ),
+            ),
+            None => io::Error::new(io::ErrorKind::InvalidData, e),
+        }
+    })
 }
 
 #[cfg(not(unix))]
@@ -803,6 +834,22 @@ pub fn call_at_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_status_of_another_protocol_fails_as_a_mismatch() {
+        let line = format!(
+            r#"{{"response":"status","protocol":{},"headsets":[{{"route":"carrier_pigeon"}}]}}"#,
+            PROTOCOL + 1
+        );
+        let error = response(&line).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("control protocol"), "{error}");
+
+        // Of this protocol, a status that does not parse is plain bad data.
+        let line = format!(r#"{{"response":"status","protocol":{PROTOCOL}}}"#);
+        let error = response(&line).unwrap_err();
+        assert!(!error.to_string().contains("control protocol"), "{error}");
+    }
 
     #[test]
     fn requests_and_responses_round_trip_as_tagged_json() {

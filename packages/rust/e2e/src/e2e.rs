@@ -23,6 +23,8 @@ const REPORT_GRACE: Duration = Duration::from_secs(15);
 const QUIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// openloopd's log line when an app's session begins; the session id and app follow.
 const BEGAN: &str = "began; its video goes to the headset";
+/// How long openloopd may take to write a session's report once its app has gone.
+const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the crashed app's successor waits after the crash before it starts.
 const RESTART_GAP: Duration = Duration::from_secs(1);
 /// openloopd must have ended the crashed app's stream this soon after the kill.
@@ -228,14 +230,23 @@ fn through_openloopd(
     let ran_throughout = second.exited().is_none();
     second.close_stdin();
     let second_status = second.wait_timeout(QUIT_TIMEOUT)?;
-    // openloopd ends the second stream when hello_xr ends its session.
-    thread::sleep(Duration::from_millis(500));
+    // openloopd ends the second stream, and writes its report, once hello_xr ends its session:
+    // after hello_xr has exited, so wait for the report rather than the process.
+    let sessions = dir.file("sessions");
+    let count_reports = || {
+        std::fs::read_dir(&sessions)
+            .map(|entries| entries.filter_map(Result::ok).count())
+            .unwrap_or(0)
+    };
+    let deadline = Instant::now() + REPORT_TIMEOUT;
+    let mut reports = count_reports();
+    while reports < 2 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+        reports = count_reports();
+    }
 
     let cleaned_up = harness::lines_with(&agent.log, &[&format!("(pid {first_pid}) disconnected")]);
     let panics = harness::lines_with(&agent.log, &["panicked at"]);
-    let reports = std::fs::read_dir(dir.file("sessions"))
-        .map(|entries| entries.filter_map(Result::ok).count())
-        .unwrap_or(0);
     let mut checks = vec![
         Check::new(
             first_alive,

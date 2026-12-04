@@ -18,5 +18,10 @@ fn main() -> std::process::ExitCode {
     e2e::main()
 }
 
+/// The check drives `openloopd` through launchd and NSXPC, so elsewhere it fails rather than
+/// passing having tested nothing.
 #[cfg(not(target_os = "macos"))]
-fn main() {}
+fn main() -> std::process::ExitCode {
+    eprintln!("openloop-e2e: the end-to-end check runs on macOS only");
+    std::process::ExitCode::FAILURE
+}

@@ -35,7 +35,7 @@ pub use snapshot::{Publisher, ReadError, Snapshots, Versioned};
 pub const IPC_VERSION: u32 = 1;
 
 /// `openloopd`'s Mach service, registered by its launchd plist; on Linux, the name of its socket
-/// in [`socket_dir`].
+/// in `socket_dir()`.
 pub const SERVICE_NAME: &str = "dev.openloop.openloopd";
 
 /// Points the runtime at another `openloopd`'s service, such as a test agent's. On Linux a value
@@ -79,8 +79,13 @@ pub fn service_name() -> String {
 pub fn socket_dir() -> std::path::PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
         Some(dir) => std::path::PathBuf::from(dir).join("openloop"),
-        // SAFETY: no preconditions.
-        None => std::env::temp_dir().join(format!("openloop-{}", unsafe { libc::geteuid() })),
+        // `/tmp` itself, not `temp_dir()`: `TMPDIR` can differ between the daemon's environment
+        // and an app's, and the two must agree on the path.
+        None => {
+            // SAFETY: no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            std::path::PathBuf::from(format!("/tmp/openloop-{uid}"))
+        }
     }
 }
 

@@ -176,7 +176,14 @@ impl Socket {
         })
     }
 
-    fn send(&self, packet: &[u8], fd: Option<&OwnedFd>) -> io::Result<()> {
+    /// Sends one packet, waiting for room in the peer's queue until `deadline` (`TimedOut`
+    /// after it), or for as long as it takes without one.
+    fn send(
+        &self,
+        packet: &[u8],
+        fd: Option<&OwnedFd>,
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
         let mut iov = libc::iovec {
             iov_base: packet.as_ptr().cast_mut().cast(),
             iov_len: packet.len(),
@@ -202,15 +209,27 @@ impl Socket {
                     .write_unaligned(fd.as_raw_fd());
             }
         }
+        let flags = match deadline {
+            Some(_) => libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+            None => libc::MSG_NOSIGNAL,
+        };
         loop {
             // SAFETY: `message` points at live buffers. MSG_NOSIGNAL turns a gone peer into
             // EPIPE, not SIGPIPE.
-            if unsafe { libc::sendmsg(self.raw(), &message, libc::MSG_NOSIGNAL) } >= 0 {
+            if unsafe { libc::sendmsg(self.raw(), &message, flags) } >= 0 {
                 return Ok(());
             }
             let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
+            match (error.kind(), deadline) {
+                (io::ErrorKind::Interrupted, _) => {}
+                // The peer's queue is full: a peer that stopped reading, with timed-out requests
+                // piled up in it.
+                (io::ErrorKind::WouldBlock, Some(deadline)) => {
+                    if !self.ready_by(libc::POLLOUT, deadline)? {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                }
+                _ => return Err(error),
             }
         }
     }
@@ -273,11 +292,16 @@ impl Socket {
 
     /// Whether a packet, or the peer's end, arrived before `deadline`.
     fn readable_by(&self, deadline: Instant) -> io::Result<bool> {
+        self.ready_by(libc::POLLIN, deadline)
+    }
+
+    /// Whether any of `events`, or the peer's end, happened before `deadline`.
+    fn ready_by(&self, events: libc::c_short, deadline: Instant) -> io::Result<bool> {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let mut poll = libc::pollfd {
                 fd: self.raw(),
-                events: libc::POLLIN,
+                events,
                 revents: 0,
             };
             // Rounded up, so a wait never ends just short of the deadline.
@@ -361,6 +385,9 @@ pub struct Listener {
     socket: Arc<Socket>,
     connections: Arc<Mutex<Vec<Weak<Socket>>>>,
     accept: Option<JoinHandle<()>>,
+    /// The lock on `path`, released only after `drop` has removed the socket, so no successor
+    /// can have put its own there yet.
+    _claim: std::fs::File,
 }
 
 impl Listener {
@@ -369,13 +396,28 @@ impl Listener {
         Listener::bind(&crate::socket_path(name), service)
     }
 
-    /// Listens on `path`. A socket something answers on belongs to another `openloopd` and is
-    /// left alone (`AddrInUse`); one nothing answers on is stale, and replaced. The socket is
-    /// bound under a temporary name and renamed into place once it listens, so a runtime never
-    /// meets a half-made one.
+    /// Listens on `path`. The path is claimed first, by a lock on `<path>.lock` held as long as
+    /// the listener lives: a claim another `openloopd` holds, or a socket something answers on,
+    /// is left alone (`AddrInUse`). A socket nothing answers on is stale, and replaced; anything
+    /// else at `path` is refused (`AlreadyExists`). The socket is bound under a temporary name
+    /// and renamed into place once it listens, so a runtime never meets a half-made one.
     pub fn bind(path: &Path, service: Arc<dyn Service>) -> io::Result<Listener> {
+        use std::os::unix::fs::FileTypeExt;
+
         let dir = path.parent().unwrap_or(Path::new("/"));
         private_dir(dir)?;
+        let claim = claim(path)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if !meta.file_type().is_socket() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} is there and is not a socket", path.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         if Socket::connect(path).is_ok() {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
@@ -412,6 +454,7 @@ impl Listener {
             socket,
             connections,
             accept: Some(accept),
+            _claim: claim,
         })
     }
 
@@ -434,6 +477,35 @@ impl Drop for Listener {
         }
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// Takes `<path>.lock` for one listener, or fails with `AddrInUse` while another holds it. The
+/// kernel lets go when its process does, however that ends. The file itself stays: removing it
+/// would let two binds lock two different files.
+fn claim(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&name)?;
+    // SAFETY: a valid descriptor.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = io::Error::last_os_error();
+        return Err(match error.kind() {
+            io::ErrorKind::WouldBlock => io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("another openloopd holds {}", path.display()),
+            ),
+            _ => error,
+        });
+    }
+    Ok(file)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -504,7 +576,7 @@ fn serve(connection: &Socket, peer: Peer, service: &dyn Service) {
         };
         let (reply, fd) = answer(service, &peer, &mut greeted, request);
         let reply = Writer::default().u32(serial).bytes(&reply.0).0;
-        if connection.send(&reply, fd.as_ref()).is_err() {
+        if connection.send(&reply, fd.as_ref(), None).is_err() {
             break;
         }
     }
@@ -879,7 +951,11 @@ fn exchange(
     serial: u32,
     deadline: Instant,
 ) -> Result<(Vec<u8>, Option<OwnedFd>), CallError> {
-    socket.send(packet, None).map_err(lost)?;
+    match socket.send(packet, None, Some(deadline)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err(CallError::TimedOut),
+        Err(e) => return Err(lost(e)),
+    }
     let mut buffer = vec![0; MAX_PACKET];
     loop {
         if !socket.readable_by(deadline).map_err(lost)? {
@@ -1212,6 +1288,61 @@ mod tests {
         assert!(stale.exists());
         let replaced = Listener::bind(&stale, Arc::new(TestService::default()));
         assert!(replaced.is_ok(), "{:?}", replaced.err());
+    }
+
+    #[test]
+    fn a_path_that_is_not_a_socket_is_left_alone() {
+        let dir = Dir::new();
+        let path = dir.join("file.sock");
+        std::fs::write(&path, b"not a socket").unwrap();
+        let refused = Listener::bind(&path, Arc::new(TestService::default()));
+        assert_eq!(
+            refused.err().map(|e| e.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"not a socket");
+    }
+
+    #[test]
+    fn concurrent_binds_leave_one_listener() {
+        let dir = Dir::new();
+        let path = dir.join("race.sock");
+        let bound: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                thread::spawn(move || Listener::bind(&path, Arc::new(TestService::default())))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|bind| bind.join().unwrap())
+            .collect();
+        let (listening, refused): (Vec<_>, Vec<_>) = bound.into_iter().partition(Result::is_ok);
+        assert_eq!(listening.len(), 1);
+        assert!(
+            refused
+                .iter()
+                .all(|e| e.as_ref().err().map(|e| e.kind()) == Some(io::ErrorKind::AddrInUse))
+        );
+    }
+
+    #[test]
+    fn a_service_that_stops_reading_times_the_send_out() {
+        let dir = Dir::new();
+        let path = dir.join("full.sock");
+        // Listens but never accepts, so nothing ever reads the requests queued for it.
+        let socket = Socket::new().unwrap();
+        socket.bind(&path).unwrap();
+        // SAFETY: a bound socket.
+        assert_eq!(unsafe { libc::listen(socket.raw(), 1) }, 0);
+        let client = Client::connect(path.to_str().unwrap(), options(Duration::from_millis(2)));
+        // More requests than the kernel queues for one reader (`net.unix.max_dgram_qlen`), so
+        // the later ones find no room; each call still waits its timeout at most.
+        for _ in 0..2000 {
+            let started = Instant::now();
+            let call = client.headset();
+            assert!(matches!(call, Err(CallError::TimedOut)), "{call:?}");
+            assert!(started.elapsed() < Duration::from_secs(1));
+        }
     }
 
     #[test]
