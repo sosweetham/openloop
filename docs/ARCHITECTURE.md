@@ -548,7 +548,14 @@ playback has its own.
   half a frame of its time; of several due at once only the newest is shown. Pictures that come
   before their segment's first clock are the run-up from the keyframe, and are let go as they
   come so that the decoder never runs out of buffers. A new segment flushes the decoder, and the
-  parameter sets go in front of the next keyframe. Subtitles are a second layer on the screen's
+  parameter sets go in front of the next keyframe. The screen's swapchain is the picture's size
+  (at most 2560 texels on a side; a larger picture is drawn into it with four taps a pixel, so
+  that no texel is skipped) with a full chain of mipmaps made after each picture, so a picture
+  with more texels than the screen has pixels on the display is filtered rather than shimmering
+  as the head moves. When a movie ends the headset logs what became of its units (fed, dropped
+  on the way in) and pictures (decoded, shown, passed over), and `openloopd` logs each playback's
+  video and whether it goes as it is or converted, so a report of artefacts starts from where
+  they arose. Subtitles are a second layer on the screen's
   own plane or cylinder, along the bottom of the picture.
   The theatre is drawn like the visualizers, into 70% of each eye's swapchain, fading in and out
   over the same 1.2 s, while a photo or a movie shows and neither the stream, passthrough nor a
@@ -770,7 +777,9 @@ client with no Mac-side change.
 
 Pure Rust plus an `AndroidManifest.xml`: `NativeActivity` via `android-activity`, OpenXR
 through the Khronos Android loader, and `AMediaCodec` decoding into an `AImageReader` whose
-images GLES 3 samples through EGLImages, without copies. Each eye is drawn into a swapchain the
+images GLES 3 samples through EGLImages, without copies. An image goes back to its reader with
+a release fence on the GPU work already submitted (`AImage_deleteAsync`), so the decoder never
+writes a picture into a buffer that draws still sample. Each eye is drawn into a swapchain the
 size of the stream's eye, texel for texel (see [Video quality](#video-quality)). OpenLoop's menu is
 a cylinder layer (a quad where the runtime lacks cylinders). The controller that last pulled its
 trigger points at it: a beam runs from that controller's aim pose to where the ray meets the

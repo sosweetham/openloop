@@ -25,7 +25,7 @@ use openloop_stream::time::now_ns;
 use super::mkv::{self, Block, Item, Track, TrackKind};
 use super::nal;
 use super::places::{self, Allowed, Places, kind_of};
-use super::probe::{self, Probe};
+use super::probe::{self, Probe, VideoStream};
 use super::srt::{self, Cue};
 use super::tools::{self, Encoder, Tools};
 use crate::log;
@@ -331,6 +331,27 @@ impl Plan {
         }
     }
 
+    /// What becomes of `video` on its way to the headset, for the log: a report of artefacts
+    /// starts from whether the headset decoded the file's own pictures or ours.
+    fn describe(&self, video: &VideoStream) -> String {
+        let source = format!(
+            "{} {} {} {}x{}{}",
+            video.codec,
+            video.profile,
+            video.pix_fmt,
+            video.width,
+            video.height,
+            if video.interlaced { " interlaced" } else { "" }
+        );
+        let how = match &self.video {
+            Some((_, Video::Copy)) => "sent as it is".to_owned(),
+            Some((_, Video::Hardware(encoder))) => format!("converted to H.264 with {encoder:?}"),
+            Some((_, Video::Software)) => "converted to H.264 with libx264".to_owned(),
+            None => "not sent".to_owned(),
+        };
+        format!("{source}, {how}")
+    }
+
     /// The plan to try after `ffmpeg` failed before writing anything: without subtitles, then
     /// encoding on the CPU; `None` when nothing is left to drop.
     fn fallback(&self) -> Option<Plan> {
@@ -567,6 +588,9 @@ impl Playback<'_> {
             } else {
                 "nothing in it can be played".into()
             });
+        }
+        if let Some(video) = &probe.video {
+            log!("media: playing {}: {}", path.text(), plan.describe(video));
         }
         let sidecar = if plan.video.is_some() && plan.subtitle.is_none() {
             srt::beside(&self.ctx.places, path)
@@ -1300,7 +1324,6 @@ impl<'a> Pacer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::probe::VideoStream;
 
     fn movie(codec: &str, profile: &str, pix: &str, width: u32) -> Probe {
         Probe {
@@ -1318,6 +1341,22 @@ mod tests {
             subtitle: Some(2),
             ..Probe::default()
         }
+    }
+
+    #[test]
+    fn the_log_says_whether_the_headset_decodes_the_files_own_pictures() {
+        let copied = movie("h264", "High", "yuv420p", 1280);
+        let plan = Plan::new(&copied, true, Some((48_000, 2)), None);
+        assert_eq!(
+            plan.describe(copied.video.as_ref().unwrap()),
+            "h264 High yuv420p 1280x720, sent as it is"
+        );
+        let converted = movie("mpeg4", "Simple", "yuv420p", 1920);
+        let plan = Plan::new(&converted, true, None, Some(&Encoder::VideoToolbox));
+        assert_eq!(
+            plan.describe(converted.video.as_ref().unwrap()),
+            "mpeg4 Simple yuv420p 1920x1080, converted to H.264 with VideoToolbox"
+        );
     }
 
     fn args(command: &Command) -> Vec<String> {

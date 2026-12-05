@@ -163,6 +163,21 @@ struct Pacer {
     want_key: bool,
     /// The next unit fed goes with the parameter sets.
     with_config: bool,
+    tally: Tally,
+}
+
+/// What became of a movie's units and pictures, logged when it ends: a report of artefacts
+/// starts from whether units were lost before the decoder or pictures after it.
+#[derive(Debug, Default)]
+struct Tally {
+    fed: u64,
+    keyframes: u64,
+    /// Units dropped on the way in, and those after them up to a keyframe.
+    dropped: u64,
+    decoded: u64,
+    shown: u64,
+    /// Decoded but let go unseen: run-up from a keyframe, or late.
+    passed: u64,
 }
 
 impl Pacer {
@@ -174,6 +189,7 @@ impl Pacer {
             segment: None,
             want_key: true,
             with_config: true,
+            tally: Tally::default(),
         }
     }
 
@@ -184,7 +200,10 @@ impl Pacer {
             match rx.recv_timeout(POLL) {
                 Ok(input) => self.take(input, codec, &mut ready),
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => {
+                    log::info!("movie ended: {:?}", self.tally);
+                    return;
+                }
             }
             while let Ok(input) = rx.try_recv() {
                 self.take(input, codec, &mut ready);
@@ -194,9 +213,13 @@ impl Pacer {
                 match codec.dequeue_output_buffer(Duration::ZERO) {
                     Ok(DequeuedOutputBufferInfoResult::Buffer(buffer)) => {
                         let pts = buffer.info().presentation_time_us();
+                        self.tally.decoded += 1;
                         ready.push_back((buffer, pts));
                     }
                     Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => break,
+                    Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {
+                        log::info!("movie output format: {}", codec.output_format());
+                    }
                     Ok(_) => {}
                     Err(e) => {
                         log::warn!("movie output: {e:?}");
@@ -209,10 +232,12 @@ impl Pacer {
             let clock = self.clock.filter(|c| Some(c.segment) == self.segment);
             let due_by = ClientTime(now_ns() + lead.load(Ordering::Relaxed));
             let Pace { skip, show } = pace(&times, clock.as_ref(), due_by);
+            self.tally.passed += skip as u64;
             for (buffer, _) in ready.drain(..skip) {
                 let _ = codec.release_output_buffer(buffer, false);
             }
             if show && let Some((buffer, _)) = ready.pop_front() {
+                self.tally.shown += 1;
                 let _ = codec.release_output_buffer(buffer, true);
             }
         }
@@ -251,11 +276,13 @@ impl Pacer {
                 "{} movie units wait for the decoder; skipping to the next keyframe",
                 self.waiting.len()
             );
+            self.tally.dropped += self.waiting.len() as u64;
             self.waiting.clear();
             self.want_key = true;
         }
         if self.want_key {
             if !unit.keyframe {
+                self.tally.dropped += 1;
                 return;
             }
             self.want_key = false;
@@ -312,6 +339,8 @@ impl Pacer {
                 return;
             }
             self.with_config = false;
+            self.tally.fed += 1;
+            self.tally.keyframes += u64::from(unit.keyframe);
             self.waiting.pop_front();
         }
     }
@@ -320,8 +349,10 @@ impl Pacer {
     /// goes with the parameter sets.
     fn skip_to_key(&mut self) {
         self.waiting.pop_front();
+        self.tally.dropped += 1;
         while self.waiting.front().is_some_and(|unit| !unit.keyframe) {
             self.waiting.pop_front();
+            self.tally.dropped += 1;
         }
         self.want_key = self.waiting.is_empty();
         self.with_config = true;
