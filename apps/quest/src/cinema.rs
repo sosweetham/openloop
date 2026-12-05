@@ -12,6 +12,7 @@ use glow::HasContext;
 use openloop_protocol::{ClientTime, MediaClock, MediaStarted, Pose};
 use openxr as xr;
 
+use crate::gpu::Pass;
 use crate::hall::{self, Lift};
 use crate::media::{Media, Unit};
 use crate::movie::Movie;
@@ -28,6 +29,9 @@ const GL_RGBA16F: u32 = 0x881A;
 const GLOW_TEXELS: i32 = 3;
 /// The glow follows the picture over about this long, so that a cut does not flash the hall.
 const GLOW_FOLLOW_S: f32 = 0.25;
+/// The house lights go down over about this long once there is a picture to light the hall, and
+/// come up again over as long while there is none.
+const HOUSE_FOLLOW_S: f32 = 0.6;
 
 // Each texel of the glow is the mean of a grid over its third of the picture, in linear light.
 // `{sampler}` and `{fetch}` take a movie's external texture or a photo's sRGB one.
@@ -182,6 +186,10 @@ struct Glow {
     movie_rect: Option<glow::UniformLocation>,
     photo: glow::Program,
     last: Option<Instant>,
+    /// 0..1: how far the house lights are up.
+    house: f32,
+    /// The last frame [`Glow::follow`] was told of.
+    frame_at: Option<Instant>,
 }
 
 impl Glow {
@@ -218,6 +226,8 @@ impl Glow {
                 movie,
                 photo,
                 last: None,
+                house: 1.0,
+                frame_at: None,
             };
             let whole = gl.get_uniform_location(photo, "u_rect");
             gl.use_program(Some(photo));
@@ -240,9 +250,16 @@ impl Glow {
     }
 
     /// Blends a look at `picture` in, by as much as the time since the last look calls for. The
-    /// first look after none takes the picture's colour outright, never a stale one's.
-    fn follow(&mut self, gl: &glow::Context, picture: Option<Look>) {
+    /// first look after none takes the picture's colour outright, never a stale one's. The house
+    /// lights go down while there is a picture and come up while there is none.
+    fn follow(&mut self, renderer: &Renderer, picture: Option<Look>) {
         let now = Instant::now();
+        let dt = self
+            .frame_at
+            .replace(now)
+            .map_or(0.0, |at| now.duration_since(at).as_secs_f32());
+        let house = if picture.is_some() { 0.0 } else { 1.0 };
+        self.house += (house - self.house) * (1.0 - (-dt / HOUSE_FOLLOW_S).exp());
         let last = self.last.take();
         let Some(look) = picture else {
             return;
@@ -251,8 +268,9 @@ impl Glow {
         let share = last.map_or(1.0, |at| {
             1.0 - (-now.duration_since(at).as_secs_f32() / GLOW_FOLLOW_S).exp()
         });
+        let gl = &renderer.gl;
         // SAFETY: the textures in `look` are live; the context is current.
-        unsafe {
+        renderer.timed(Pass::Glow, || unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.framebuffer));
             gl.viewport(0, 0, GLOW_TEXELS, 1);
             gl.active_texture(glow::TEXTURE0);
@@ -278,7 +296,7 @@ impl Glow {
             }
             gl.use_program(None);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        }
+        });
     }
 }
 
@@ -532,6 +550,12 @@ impl Cinema {
         self.glow.texture
     }
 
+    /// 0..1: how far the theatre's house lights are up, as they are while there is no picture to
+    /// light it. While a movie is paused its picture stays, and so does its light.
+    pub fn house(&self) -> f32 {
+        self.glow.house
+    }
+
     /// Brings the screen up to date with `media` for a frame seen at `now`, placing it before
     /// `head` when it first shows; the glow follows the picture only while `lit`, as the theatre
     /// it lights shows.
@@ -587,7 +611,7 @@ impl Cinema {
             (Showing::Movie(_), _, Some(picture)) => Some(Look::Movie(self.video.texture, picture)),
             _ => None,
         };
-        self.glow.follow(&renderer.gl, look);
+        self.glow.follow(renderer, look);
         let cue = match self.showing {
             Showing::Movie(_) => media.playback().and_then(|p| p.cue(now)).unwrap_or(""),
             _ => "",
@@ -664,9 +688,13 @@ impl Cinema {
             return Ok(());
         };
         let (texture, picture, texels) = (self.video.texture, self.picture, self.texels);
-        surface.draw(&renderer.gl, |target, width, height| match picture {
-            Some(picture) => renderer.picture(target, (width, height), texture, picture, texels),
-            None => renderer.clear(target, width, height, [0.0; 3]),
+        renderer.timed(Pass::Picture, || {
+            surface.draw(&renderer.gl, |target, width, height| match picture {
+                Some(picture) => {
+                    renderer.picture(target, (width, height), texture, picture, texels)
+                }
+                None => renderer.clear(target, width, height, [0.0; 3]),
+            })
         })
     }
 

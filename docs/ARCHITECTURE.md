@@ -557,15 +557,15 @@ playback has its own.
   video and whether it goes as it is or converted, so a report of artefacts starts from where
   they arose. Subtitles are a second layer on the screen's
   own plane or cylinder, along the bottom of the picture.
-  The theatre is drawn like the visualizers, into 70% of each eye's swapchain, fading in and out
-  over the same 1.2 s, while a photo or a movie shows and neither the stream, passthrough nor a
-  song's visualizer does: `theatre.frag` intersects each eye's rays with a cinema hall laid out
-  around the screen by `hall.rs`. The wall behind the screen is black velvet; the rows of seats
+  The theatre fades in and out over the same 1.2 s as the visualizers, while a photo or a movie
+  shows and neither the stream, passthrough nor a song's visualizer does: a cinema hall laid out
+  around the screen by `hall.rs`, which builds its meshes, drawn into swapchains of its own at the
+  runtime's recommended eye size. The wall behind the screen is black velvet; the rows of seats
   step down towards the screen and up behind the wearer, whose own seat is left out. Larger
   screens get a larger hall with more rows. While the theatre shows, the screen's layer goes under
   the projection layer the hall is drawn into, as an underlay: the hall's layer blends by its
   premultiplied alpha (`XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT`) and is clear exactly
-  where the first thing an eye's ray meets is the screen's own quad or cylinder, with the layer's
+  where the nearest thing to the eye is the screen's own quad or cylinder, with the layer's
   radius, angle and size, so a seat before the screen hides it as it would in a cinema. The
   subtitles stay over everything, and the screen stays under the hall while the hall fades out.
   Otherwise (the stream, a visualizer, passthrough, or the hall fading out after the screen) the
@@ -582,20 +582,26 @@ playback has its own.
   less, for 3 s, and stays under the ceiling and within 10° above the eyes it was placed for; while
   the menu is open it does not start a move, and it goes straight to its lift when placed, sized,
   curved or given the theatre. While the hall fades out it holds still; with no seats drawn (the
-  stream, passthrough, a visualizer) it eases back to where it was placed. The hall's planes and steps, and each seat's back, cushion, base and arms,
-  are intersected exactly: a seat's part is a rounded box, met first as the convex box with its
-  edges cut back (nine slabs), then in at most eight steps to its rounding. The distance along a
-  ray to a convex shape falls and then rises, so a ray whose distance rises, or that leaves the cut
-  box, has missed and covers its pixel by how near it came to the rounding (a ray that misses the
-  cut box is measured to the rounding too); one still closing in after the steps counts as a
-  hit. Each row's seats are cells walked in the ray's order, the first
-  cell with a hit holding the nearest; so nothing behind a seat ever shows through it. Only a near
-  miss in front of the nearest hit covers part of its pixel, so the seats' edges are smooth, and
-  patterns finer than a pixel fade out. It is lit by the picture: every frame a draw
-  into a 3 × 1 sRGB texture averages 24 taps of each third of the movie's or photo's texture and
-  blends them in with a 0.25 s time constant, and the shader lights the hall from those thirds as
-  three rectangular lights, with a little bounce, dim sconces along the side walls and step
-  lights at the aisles. Nothing is read back to the CPU. While a song plays, the Playing page shows its album art, and unless the stream
+  stream, passthrough, a visualizer) it eases back to where it was placed. The hall is
+  rasterized: its walls, ceiling, stepped floor and risers, the folded drapes by the screen, and
+  each seat's back, cushion, base and arms as rounded boxes (each face a grid that runs around
+  its rounded edges in steps of 22.5°), at most 150 000 triangles, built and uploaded only when
+  the screen is placed, sized or curved; a screen that rises keeps its hall, and its own triangles
+  rise with it. The screen's quad, or its cylinder cut into chords 0.02 rad apart, is drawn in the
+  same pass, clear and with depth, so what stands before it hides it. Each eye is drawn with a
+  depth buffer, 4 samples a pixel resolved on the tile (`GL_EXT_multisampled_render_to_texture`,
+  else 1), the depth never leaving the tile, and with the runtime's medium fixed foveation
+  (`XR_FB_foveation` on swapchains made for scaled bins, where the driver has
+  `GL_QCOM_texture_foveated`); the eyes' own swapchains carry the stream and are never foveated.
+  It is lit by the picture: every frame a draw into a 3 × 1 sRGB texture averages 24 taps of each
+  third of the movie's or photo's texture and blends them in with a 0.25 s time constant, and the
+  shader lights the hall from those thirds as three rectangular lights, with a little bounce, dim
+  sconces along the side walls and step lights at the aisles. Until a picture comes the house
+  lights are up, a warm light from above that shows the seats and brightens the sconces; they go
+  down over about 0.6 s as the picture's light comes in, and come up again when there is no
+  picture. A paused movie's picture stays, and so does its light. Nothing is read back to the
+  CPU. Where the driver has `GL_EXT_disjoint_timer_query`, the GPU's time for the theatre, the
+  glow and the movie's picture is logged every 5 s as an average display frame's. While a song plays, the Playing page shows its album art, and unless the stream
   or passthrough is up the eyes show a visualizer (Aurora, Bars or Nebula): a fragment shader
   draws the world around the wearer in each eye from its located view, in the album art's colours,
   moving with a 32-band spectrum of what the headset plays, tapped in the audio callback without
