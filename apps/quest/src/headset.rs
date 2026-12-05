@@ -19,6 +19,7 @@ use crate::cinema::{Cinema, ScreenLayer, Seats};
 use crate::decoder::Decoder;
 use crate::egl::Egl;
 use crate::hall;
+use crate::hold;
 use crate::media::{Assembler, Media, Playback, VISUALIZERS};
 use crate::menu::{self, Command, Menu, Shape, Status};
 use crate::net::{Event, Net, now_ns};
@@ -184,6 +185,10 @@ pub struct Headset {
     pending: HashMap<u64, ([View; 2], i64)>,
     /// Render views of the frame in the video texture.
     shown: Option<[View; 2]>,
+    /// When that frame arrived; the app on the Mac is stalled while no newer one does.
+    shown_at: Option<Instant>,
+    /// The stall has been logged.
+    holding: bool,
     stats: Arc<Counters>,
     /// The previous display frame's predicted display time, client clock.
     last_display_ns: Option<i64>,
@@ -485,6 +490,8 @@ impl Headset {
             decoder: None,
             pending: HashMap::new(),
             shown: None,
+            shown_at: None,
+            holding: false,
             stats,
             last_display_ns: None,
             head: None,
@@ -692,6 +699,8 @@ impl Headset {
         self.decoder = None;
         self.pending.clear();
         self.shown = None;
+        self.shown_at = None;
+        self.holding = false;
     }
 
     /// Binds the newest decoded picture, if there is a new one; the display time it was
@@ -703,6 +712,15 @@ impl Headset {
             Ok(picture) => {
                 self.picture = picture;
                 self.shown = Some(views);
+                let now = Instant::now();
+                if let Some(at) = self.shown_at.replace(now)
+                    && std::mem::take(&mut self.holding)
+                {
+                    log::info!(
+                        "video again after {:.2} s",
+                        now.duration_since(at).as_secs_f32()
+                    );
+                }
                 Some(display_ns)
             }
             Err(e) => {
@@ -749,6 +767,15 @@ impl Headset {
         if let Some(meant_ns) = self.latest_video() {
             self.stats.displayed(display_ns, meant_ns);
         }
+        // The last frame stays world-locked at the pose it was rendered for, as the compositor
+        // reprojects it, until a stall has gone on long enough to fade it out.
+        let hold = self
+            .shown_at
+            .map_or(0.0, |at| hold::faded(at.elapsed().as_secs_f32()));
+        if hold > 0.0 && !self.holding {
+            self.holding = true;
+            log::info!("no new video for {} s; fading the last frame", hold::HOLD_S);
+        }
         let views: [View; 2] = match self.shown {
             Some(views) => views,
             None => {
@@ -789,7 +816,7 @@ impl Headset {
             eye.swapchain.wait_image(xr::Duration::INFINITE)?;
             let target = eye.images[image as usize];
             let size = (eye.width, eye.height);
-            if self.shown.is_some() {
+            if self.shown.is_some() && hold < 1.0 {
                 self.renderer.eye(
                     target,
                     eye.width,
@@ -797,7 +824,10 @@ impl Headset {
                     self.video.texture,
                     self.picture,
                     index,
+                    hold,
                 );
+            } else if self.shown.is_some() {
+                self.renderer.placeholder(target, eye.width, eye.height);
             } else if let Some((hall, up)) = &theatre {
                 self.theatre.draw(
                     &self.renderer,

@@ -240,6 +240,26 @@ impl Proc {
         self.child.id()
     }
 
+    /// Stops the process for `pause` with SIGSTOP and SIGCONT, as an app's main thread that
+    /// blocks on loading looks to the runtime: no frame calls, then the next ones at once.
+    pub fn stall(&self, pause: Duration) -> Result<(), String> {
+        let signal = |signal| {
+            // SAFETY: kill(2) on our own child, which has not been waited for.
+            if unsafe { libc::kill(self.child.id() as libc::pid_t, signal) } == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "signalling {}: {}",
+                    self.name,
+                    io::Error::last_os_error()
+                ))
+            }
+        };
+        signal(libc::SIGSTOP)?;
+        thread::sleep(pause);
+        signal(libc::SIGCONT)
+    }
+
     pub fn exited(&mut self) -> Option<ExitStatus> {
         self.child.try_wait().ok().flatten()
     }

@@ -29,6 +29,7 @@ uniform vec2 u_scale;
 // fewer pixels than it has texels; 0 otherwise. One bilinear tap would then skip texels, and lines
 // would break up; four taps across the pixel take them all in.
 uniform vec2 u_spread;
+uniform vec4 u_hold;
 in vec2 v_pos;
 out vec4 color;
 vec3 to_linear(vec3 c) {
@@ -47,7 +48,7 @@ void main() {
     } else {
         c = at(uv);
     }
-    color = vec4(c, 1.0);
+    color = vec4(mix(c, u_hold.rgb, u_hold.a), 1.0);
 }
 "#;
 
@@ -105,6 +106,7 @@ pub struct Renderer {
     offset: Option<glow::UniformLocation>,
     scale: Option<glow::UniformLocation>,
     spread: Option<glow::UniformLocation>,
+    hold: Option<glow::UniformLocation>,
 }
 
 impl Renderer {
@@ -118,6 +120,7 @@ impl Renderer {
             let offset = gl.get_uniform_location(program, "u_offset");
             let scale = gl.get_uniform_location(program, "u_scale");
             let spread = gl.get_uniform_location(program, "u_spread");
+            let hold = gl.get_uniform_location(program, "u_hold");
             Ok(Self {
                 gl,
                 framebuffer,
@@ -127,6 +130,7 @@ impl Renderer {
                 offset,
                 scale,
                 spread,
+                hold,
             })
         }
     }
@@ -151,7 +155,9 @@ impl Renderer {
     }
 
     /// Draws one eye of the side-by-side video into `target`: `picture` is the decoded picture's
-    /// `[u, v, width, height]` in the video texture, both eyes together.
+    /// `[u, v, width, height]` in the video texture, both eyes together, faded by `hold` (0 to 1)
+    /// towards [`PLACEHOLDER`].
+    #[allow(clippy::too_many_arguments)]
     pub fn eye(
         &self,
         target: u32,
@@ -160,6 +166,7 @@ impl Renderer {
         video: glow::Texture,
         picture: [f32; 4],
         eye: usize,
+        hold: f32,
     ) {
         let [u, v, w, h] = picture;
         let gl = &self.gl;
@@ -174,6 +181,8 @@ impl Renderer {
             gl.uniform_2_f32(self.offset.as_ref(), u + eye as f32 * w * 0.5, v);
             gl.uniform_2_f32(self.scale.as_ref(), w * 0.5, h);
             gl.uniform_2_f32(self.spread.as_ref(), 0.0, 0.0);
+            let [r, g, b] = PLACEHOLDER;
+            gl.uniform_4_f32(self.hold.as_ref(), r, g, b, hold);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.flush();
@@ -204,6 +213,7 @@ impl Renderer {
             gl.uniform_2_f32(self.offset.as_ref(), u, v);
             gl.uniform_2_f32(self.scale.as_ref(), w, h);
             gl.uniform_2_f32(self.spread.as_ref(), spread_u, spread_v);
+            gl.uniform_4_f32(self.hold.as_ref(), 0.0, 0.0, 0.0, 0.0);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.flush();

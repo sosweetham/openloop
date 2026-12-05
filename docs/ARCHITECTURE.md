@@ -780,7 +780,11 @@ through the Khronos Android loader, and `AMediaCodec` decoding into an `AImageRe
 images GLES 3 samples through EGLImages, without copies. An image goes back to its reader with
 a release fence on the GPU work already submitted (`AImage_deleteAsync`), so the decoder never
 writes a picture into a buffer that draws still sample. Each eye is drawn into a swapchain the
-size of the stream's eye, texel for texel (see [Video quality](#video-quality)). OpenLoop's menu is
+size of the stream's eye, texel for texel (see [Video quality](#video-quality)). While no new frame arrives,
+as when the app on the Mac stalls loading, the client keeps submitting the last one with the pose
+it was rendered for, so the headset's compositor keeps it world-locked and head tracking stays
+smooth; after 1 s it fades over 0.5 s to the waiting colour, and the next frame shows at once
+(`apps/quest/src/hold.rs`). OpenLoop's menu is
 a cylinder layer (a quad where the runtime lacks cylinders). The controller that last pulled its
 trigger points at it: a beam runs from that controller's aim pose to where the ray meets the
 panel (1.5 m into the room on a miss, stopped at the panel's surface so it never runs behind the
@@ -908,13 +912,15 @@ MoltenVK are out of scope until the Metal path is complete.
   - **openloopd**: this checkout's `openloopd`, signed as `openloopd`, under a throwaway launchd label
     that is also its Mach service, with no adb and a synthetic tone for each app's sound. One
     `hello_xr` streams and is killed mid-stream; a second starts a second later on the same
-    headset link and streams for 10 s more.
+    headset link and streams for 10 s more, stopped for 1.5 s (SIGSTOP, SIGCONT) 4 s in, as an
+    app that blocks its main thread loading assets.
 
   Either fails unless a stream of the size `openloop_stream::video` sets for the headset starts,
   the video arrives at the headset's refresh rate, every stream starts with a keyframe, frame
   indices have no gaps, the fake headset finds no protocol errors and `hello_xr` quits cleanly.
-  OpenLoopd mode also fails unless `openloopd` keeps its process and the headset its one link across
-  the crash, drops the dead app's session, ends its stream with `StreamEnded` and writes a report
+  OpenLoopd mode also fails unless the stream resumes within 0.25 s of the stall's end with no
+  frame dropped and no keyframe the headset did not ask for, `openloopd` keeps its process and the
+  headset its one link across the crash, drops the dead app's session, ends its stream with `StreamEnded` and writes a report
   per session; and unless the sound arrives as the tone it was, in packets with no gap in
   sequence or frames, spaced by their frames, each due about the pipeline latency after it was
   captured, and the dead app's sound stops with `AudioStop`.
@@ -933,8 +939,11 @@ R2 is at stage S2: `openloopd` owns the headset and plays the app's sound in it.
   last: it puts each display time on the headset's clock, opens every stream with a
   `ServerHello` and a keyframe (asking the app for one through the session's keyframe-request
   counter when it must), and sends `StreamEnded` when that session ends or its app's connection
-  dies. A frame that reaches `openloopd` more than half a second after its display time, the
-  backlog of a stall, is dropped and the stream resumes at a keyframe. A runtime whose region's
+  dies. A frame that reaches `openloopd` more than half a second after both its display time and
+  its encoding, the backlog of a stall on the way to the headset, is dropped and the stream
+  resumes at a keyframe. A frame the app itself ended late, as an app does when it stalls loading
+  assets, is the newest picture and goes on at once, with the pose it was rendered for, and the
+  stream needs no keyframe. A runtime whose region's
   heartbeat is a second old holds the last pose and stops streaming.
 - `openloopd` captures the sound of the session begun last (see [Audio](#audio)). Its live Core
   Audio capture has run on the tested Mac, once the System Audio Recording permission was granted
