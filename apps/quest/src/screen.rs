@@ -347,29 +347,153 @@ pub fn mip_levels(width: u32, height: u32) -> u32 {
     u32::BITS - width.max(height).max(1).leading_zeros()
 }
 
-/// The most taps [`spread`] puts across one pixel on either axis: enough for a picture four times
-/// the screen's [`MAX_TEXELS`], past the largest one ever copied to the headset unconverted.
-pub const MAX_TAPS: u32 = 4;
+/// Pixels a degree in the middle of the Quest 3's display, where the screen is watched.
+const DISPLAY_PIXELS_PER_DEGREE: f32 = 25.0;
+/// A movie's surface has this many texels for each display pixel the screen covers, so that the
+/// compositor's bilinear sampling of it, at a phase that moves with the head, finds the picture
+/// already filtered to the display and adds no shimmer of its own (docs/ARCHITECTURE.md § Media).
+const FOOTPRINT_MARGIN: f32 = 1.25;
+
+/// The texels a movie `width` × `height` is drawn into on a screen as large as `view` holds, curved
+/// only when `curves`: as many as the display has pixels across the screen, times
+/// [`FOOTPRINT_MARGIN`], never more than [`texels`] gives the picture.
+pub fn footprint(width: u32, height: u32, view: View, curves: bool) -> (u32, u32) {
+    let own = texels(width, height);
+    let size = view.size();
+    let (across_m, down_m) = fit(
+        width.max(1) as f32 / height.max(1) as f32,
+        (size.width_m, size.width_m / ROOM_ASPECT),
+    );
+    let distance = size.distance_m;
+    let curved = curves && view.curve().bend > 0.0;
+    let across = if curved {
+        across_m / distance
+    } else {
+        2.0 * (across_m / 2.0 / distance).atan()
+    };
+    let down = 2.0 * (down_m / 2.0 / distance).atan();
+    let pixels = |radians: f32| radians.to_degrees() * DISPLAY_PIXELS_PER_DEGREE * FOOTPRINT_MARGIN;
+    let scale = (pixels(across) / own.0 as f32)
+        .max(pixels(down) / own.1 as f32)
+        .min(1.0);
+    let side = |texels: u32| ((texels as f32 * scale).round() as u32).max(1);
+    (side(own.0), side(own.1))
+}
+
+/// The most taps [`spread`] puts across one pixel on either axis: a tent a texel apart at most for
+/// a pixel up to six texels wide, as an 8K picture is on the smallest screen.
+pub const MAX_TAPS: u32 = 12;
+
+/// How a picture is sampled into each pixel of its surface: `taps` across and down, `step` apart
+/// in texture coordinates, each weighted by a tent that falls to nothing `reach` from the pixel's
+/// centre. Every coordinate is of the picture's texture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spread {
+    pub step: [f32; 2],
+    pub taps: [u32; 2],
+    pub reach: [f32; 2],
+}
 
 /// How a picture `texels` across and down, at `[u, v, width, height]` of its texture, is sampled
-/// when drawn into `target` pixels: the distance between taps in texture coordinates, and the taps
-/// across and down a pixel. A pixel covering `r` texels on an axis gets `ceil(r)` taps there, each a
-/// bilinear 2×2 footprint at most a texel from the next, so together they take in every texel
-/// under the pixel; a pixel with a texel of its own gets one tap at its centre.
-pub fn spread(picture: [f32; 4], texels: (u32, u32), target: (u32, u32)) -> ([f32; 2], [u32; 2]) {
+/// when drawn into `target` pixels. A pixel covering `r` texels on an axis, more than one, takes a
+/// tent reaching `r` either side (to the next pixels' centres), sampled by bilinear taps at most a
+/// texel apart so that every texel under it counts: a tent's spectrum falls off far faster than a
+/// box's, so fine regular detail (halftone, hatching, a lattice of lights) does not fold back into
+/// a moiré. A pixel with a texel of its own takes one tap at its centre.
+pub fn spread(picture: [f32; 4], texels: (u32, u32), target: (u32, u32)) -> Spread {
     let axis = |texels: u32, target: u32, share: f32| {
-        let target = target.max(1);
-        let taps = texels.div_ceil(target).clamp(1, MAX_TAPS);
-        let step = if taps == 1 {
-            0.0
-        } else {
-            share / target as f32 / taps as f32
-        };
-        (step, taps)
+        let r = texels.max(1) as f32 / target.max(1) as f32;
+        if r <= 1.0 {
+            return (0.0, 1, 0.0);
+        }
+        let taps = ((2.0 * r).ceil() as u32 - 1).clamp(1, MAX_TAPS);
+        let texel = share / texels.max(1) as f32;
+        let apart = 2.0 * r / (taps + 1) as f32;
+        (apart * texel, taps, r * texel)
     };
-    let (step_u, taps_u) = axis(texels.0, target.0, picture[2]);
-    let (step_v, taps_v) = axis(texels.1, target.1, picture[3]);
-    ([step_u, step_v], [taps_u, taps_v])
+    let (step_u, taps_u, reach_u) = axis(texels.0, target.0, picture[2]);
+    let (step_v, taps_v, reach_v) = axis(texels.1, target.1, picture[3]);
+    Spread {
+        step: [step_u, step_v],
+        taps: [taps_u, taps_v],
+        reach: [reach_u, reach_v],
+    }
+}
+
+/// Texels of a decoded buffer: left, top, right and bottom, the right and bottom exclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub fn width(self) -> i32 {
+        self.right - self.left
+    }
+
+    pub fn height(self) -> i32 {
+        self.bottom - self.top
+    }
+
+    fn within(self, (width, height): (i32, i32)) -> bool {
+        0 <= self.left
+            && self.left < self.right
+            && self.right <= width
+            && 0 <= self.top
+            && self.top < self.bottom
+            && self.bottom <= height
+    }
+}
+
+/// Where a movie's picture lies in a decoded buffer `buffer` texels across and down: the image's
+/// own crop when it is a part of the buffer, else the decoder's crop, else the stream's size from
+/// the top-left. A decoder pads a picture out to whole coding blocks (1608 lines coded as 1616),
+/// and an external texture spans the whole buffer, padding and all.
+pub fn visible(
+    buffer: (i32, i32),
+    image_crop: Option<Rect>,
+    decoder_crop: Option<Rect>,
+    stream: (u32, u32),
+) -> Rect {
+    let whole = Rect {
+        left: 0,
+        top: 0,
+        right: buffer.0,
+        bottom: buffer.1,
+    };
+    if let Some(crop) = image_crop.filter(|c| c.within(buffer) && *c != whole) {
+        return crop;
+    }
+    if let Some(crop) = decoder_crop.filter(|c| c.within(buffer)) {
+        return crop;
+    }
+    let side = |stream: u32, buffer: i32| {
+        i32::try_from(stream)
+            .unwrap_or(i32::MAX)
+            .clamp(1, buffer.max(1))
+    };
+    Rect {
+        right: side(stream.0, buffer.0),
+        bottom: side(stream.1, buffer.1),
+        ..whole
+    }
+}
+
+/// `rect` of a buffer `buffer` texels across and down, as `[u, v, width, height]` of its texture,
+/// and the box taps are clamped to, `[u0, v0, u1, v1]`: half a texel in from the rect's edges, so
+/// that a bilinear tap at the edge takes only the picture's own texels, never the padding.
+pub fn sampled(rect: Rect, buffer: (i32, i32)) -> ([f32; 4], [f32; 4]) {
+    let (w, h) = (buffer.0.max(1) as f32, buffer.1.max(1) as f32);
+    let (u, v) = (rect.left as f32 / w, rect.top as f32 / h);
+    let (uw, vh) = (rect.width() as f32 / w, rect.height() as f32 / h);
+    let (half_u, half_v) = (0.5 / w, 0.5 / h);
+    (
+        [u, v, uw, vh],
+        [u + half_u, v + half_v, u + uw - half_u, v + vh - half_v],
+    )
 }
 
 /// Paints `text` as subtitles onto `canvas`, which is [`CAPTION_PIXELS`] at a scale of 1: its
@@ -457,31 +581,106 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_drawn_smaller_gets_a_tap_for_each_texel_under_a_pixel() {
+    fn a_picture_drawn_smaller_takes_a_tent_of_taps_at_most_a_texel_apart() {
         let whole = [0.0, 0.0, 1.0, 1.0];
-        assert_eq!(
-            spread(whole, (1920, 1080), texels(1920, 1080)),
-            ([0.0, 0.0], [1, 1])
-        );
-        // 4K into 2560: a pixel is 1.5 texels, two taps 0.75 of a texel apart.
-        let ([u, v], taps) = spread(whole, (3840, 2160), texels(3840, 2160));
-        assert_eq!(taps, [2, 2]);
-        assert!((u * 3840.0 - 0.75).abs() < 1e-4 && (v * 2160.0 - 0.75).abs() < 1e-4);
-        // 8K into 2560: a pixel is 3 texels, three taps a texel apart reach all of them.
-        let ([u, v], taps) = spread(whole, (7680, 4320), texels(7680, 4320));
-        assert_eq!(taps, [3, 3]);
-        assert!((u * 7680.0 - 1.0).abs() < 1e-4 && (v * 4320.0 - 1.0).abs() < 1e-4);
-        // The widest picture copied unconverted, 8192 across, still has taps under a texel apart.
-        let ([u, _], taps) = spread(whole, (8192, 4320), texels(8192, 4320));
-        assert!(
-            taps[0] <= MAX_TAPS && u * 8192.0 <= 1.0 + 1e-4,
-            "{taps:?} {u}"
-        );
+        let one = spread(whole, (1920, 1080), (1920, 1080));
+        assert_eq!(one.taps, [1, 1]);
+        assert_eq!((one.step, one.reach), ([0.0; 2], [0.0; 2]));
+        // Drawn larger, a pixel still takes one tap.
+        assert_eq!(spread(whole, (1280, 720), (1769, 995)).taps, [1, 1]);
+        // 4K into 2560: a pixel is 1.5 texels; two taps a texel apart, the tent reaching 1.5.
+        let s = spread(whole, (3840, 2160), (2560, 1440));
+        assert_eq!(s.taps, [2, 2]);
+        assert!((s.step[0] * 3840.0 - 1.0).abs() < 1e-4, "{s:?}");
+        assert!((s.reach[1] * 2160.0 - 1.5).abs() < 1e-4, "{s:?}");
+        for texels in [1921, 2560, 3840, 5000, 7680, 8192] {
+            let s = spread(whole, (texels, 100), (1365, 100));
+            let r = texels as f32 / 1365.0;
+            let apart = s.step[0] * texels as f32;
+            assert!(apart <= 1.0 + 1e-4, "{texels}: taps {apart} texels apart");
+            // The outermost taps sit inside the tent, so each has some weight.
+            let outer = (s.taps[0] - 1) as f32 / 2.0 * apart;
+            assert!(outer < r, "{texels}: {outer} past {r}");
+            assert!(s.taps[0] <= MAX_TAPS);
+        }
         // Only the axis with more texels than pixels is spread.
-        assert_eq!(spread(whole, (3000, 1000), (1500, 1000)).1, [2, 1]);
+        assert_eq!(spread(whole, (3000, 1000), (1500, 1000)).taps, [3, 1]);
         // A cropped picture spreads by its share of the texture.
-        let ([u, _], _) = spread([0.0, 0.0, 0.5, 1.0], (3840, 2160), (2560, 1440));
-        assert!((u - 0.5 / 2560.0 / 2.0).abs() < 1e-9);
+        let s = spread([0.0, 0.0, 0.5, 1.0], (3840, 2160), (2560, 1440));
+        assert!((s.reach[0] - 0.5 * 1.5 / 3840.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_movie_is_drawn_at_the_display_pixels_its_screen_covers_and_no_more() {
+        let medium = View::default();
+        let (w, h) = footprint(3840, 2160, medium, true);
+        // Medium is 2.8 m at 2.6 m, 56.6 by 33.7 degrees: 1415 by 842 pixels, and a quarter
+        // more on the axis that needs more of the picture's texels.
+        assert!((1850..1900).contains(&w), "{w}");
+        assert_eq!(h, (w as f32 * 9.0 / 16.0).round() as u32);
+        // Larger screens are more pixels across, up to the picture's own.
+        let mut last = 0;
+        for size in 0..SIZES.len() {
+            let view = View { size, ..medium };
+            let (w, _) = footprint(7680, 4320, view, true);
+            assert!(w > last && w <= MAX_TEXELS, "{w}");
+            last = w;
+        }
+        assert_eq!(footprint(1280, 720, medium, true), (1280, 720));
+        assert_eq!(footprint(1920, 1080, medium.resized(9), true), (1920, 1080));
+        // A wrapped screen spans its arc's angle, a little more than the flat chord.
+        let wrap = medium.bent(9);
+        assert!(footprint(3840, 1608, wrap, true).0 > footprint(3840, 1608, wrap, false).0);
+        // A tall picture is held to the room's height.
+        let (w, h) = footprint(1080, 1920, medium, true);
+        assert!(h < 1920 && w < h, "{w}x{h}");
+    }
+
+    #[test]
+    fn the_picture_is_the_visible_part_of_the_buffer_sampled_half_a_texel_in() {
+        let rect = |left, top, right, bottom| Rect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let buffer = (3840, 1616);
+        let whole = rect(0, 0, 3840, 1616);
+        // An image's crop that is the whole buffer says nothing; the stream's size does.
+        assert_eq!(
+            visible(buffer, Some(whole), None, (3840, 1608)),
+            rect(0, 0, 3840, 1608)
+        );
+        assert_eq!(
+            visible(
+                buffer,
+                Some(whole),
+                Some(rect(0, 0, 3840, 1606)),
+                (3840, 1608)
+            ),
+            rect(0, 0, 3840, 1606)
+        );
+        assert_eq!(
+            visible(
+                buffer,
+                Some(rect(0, 2, 3840, 1610)),
+                Some(whole),
+                (3840, 1608)
+            ),
+            rect(0, 2, 3840, 1610)
+        );
+        // A crop outside the buffer is passed over; a stream larger than it is held to it.
+        assert_eq!(
+            visible(buffer, Some(rect(0, 0, 4000, 1616)), None, (4096, 2160)),
+            whole
+        );
+        let ([u, v, w, h], [u0, v0, u1, v1]) = sampled(rect(0, 0, 3840, 1608), buffer);
+        assert_eq!((u, v, w), (0.0, 0.0, 1.0));
+        assert!((h - 1608.0 / 1616.0).abs() < 1e-6);
+        assert!((u0 - 0.5 / 3840.0).abs() < 1e-7 && (v0 - 0.5 / 1616.0).abs() < 1e-7);
+        assert!((u1 - (1.0 - 0.5 / 3840.0)).abs() < 1e-6);
+        // The last tap is centred on the last visible line, well clear of the padding.
+        assert!((v1 * 1616.0 - 1607.5).abs() < 1e-3, "{}", v1 * 1616.0);
     }
 
     fn head_turned_left_and_tilted() -> Pose {
