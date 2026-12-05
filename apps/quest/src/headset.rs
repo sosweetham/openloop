@@ -89,6 +89,23 @@ impl Filters {
             .filter(|_| self.sharpen)
     }
 
+    /// The screen: a movie's surface is already drawn at the display's pixels, so nothing unless
+    /// `debug.openloop.screen_filter` asks; never automatic by default, as that comes and goes
+    /// with the GPU's load and the picture's look with it.
+    fn screen(self) -> Option<xr::sys::CompositionLayerSettingsFB> {
+        use crate::debug::ScreenFilter;
+        let ss = xr::sys::CompositionLayerSettingsFlagsFB::QUALITY_SUPER_SAMPLING;
+        match crate::debug::screen_filter() {
+            ScreenFilter::None => None,
+            ScreenFilter::SuperSampling => Self {
+                automatic: false,
+                ..self
+            }
+            .settings(ss),
+            ScreenFilter::Automatic => self.settings(ss),
+        }
+    }
+
     /// The menu has more texels per degree than the display, so it is supersampled.
     fn menu(self) -> Option<xr::sys::CompositionLayerSettingsFB> {
         self.settings(xr::sys::CompositionLayerSettingsFlagsFB::QUALITY_SUPER_SAMPLING)
@@ -1028,8 +1045,7 @@ impl Headset {
             None if !underlay => layers.push(&*video),
             None => {}
         }
-        // Photos and movies have more texels than the display has pixels for them.
-        let screen_filter = self.filters.menu();
+        let screen_filter = self.filters.screen();
         let screen = self
             .cinema
             .screen(&self.space)
@@ -1190,6 +1206,7 @@ impl Headset {
     /// theatre has gone, takes its place.
     fn theatre_wanted(&self) -> bool {
         self.status.view.theatre()
+            && crate::debug::theatre()
             && self.cinema.layout().is_some()
             && self.song().is_none()
             && self.fade == 0.0

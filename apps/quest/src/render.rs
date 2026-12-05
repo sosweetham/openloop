@@ -30,9 +30,13 @@ uniform vec2 u_offset;
 uniform vec2 u_scale;
 // When the picture is drawn into fewer pixels than it has texels, one bilinear tap would skip
 // texels and lines would break up; a pixel then takes u_taps taps across and down, u_step apart in
-// texture coordinates (at most a texel), which between them take in every texel under it.
+// texture coordinates (at most a texel), weighted by a tent falling to nothing u_reach from its
+// centre (`screen::spread`). Every tap is held inside u_clamp, half a texel in from the picture's
+// edges, so the padding a decoder adds below a picture never bleeds into its last lines.
 uniform vec2 u_step;
 uniform ivec2 u_taps;
+uniform vec2 u_reach;
+uniform vec4 u_clamp;
 uniform vec4 u_hold;
 in vec2 v_pos;
 out vec4 color;
@@ -40,18 +44,25 @@ vec3 to_linear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));
 }
 vec3 at(vec2 uv) {
-    return to_linear(texture(u_video, uv).rgb);
+    return to_linear(texture(u_video, clamp(uv, u_clamp.xy, u_clamp.zw)).rgb);
+}
+float tent(float offset, float reach) {
+    return reach > 0.0 ? max(1.0 - abs(offset) / reach, 0.0) : 1.0;
 }
 void main() {
     vec2 uv = u_offset + vec2(v_pos.x, 1.0 - v_pos.y) * u_scale;
-    vec2 first = uv - 0.5 * vec2(u_taps - 1) * u_step;
+    vec2 centre = 0.5 * vec2(u_taps - 1);
     vec3 c = vec3(0.0);
+    float total = 0.0;
     for (int j = 0; j < u_taps.y; j++) {
         for (int i = 0; i < u_taps.x; i++) {
-            c += at(first + vec2(float(i), float(j)) * u_step);
+            vec2 offset = (vec2(float(i), float(j)) - centre) * u_step;
+            float weight = tent(offset.x, u_reach.x) * tent(offset.y, u_reach.y);
+            c += weight * at(uv + offset);
+            total += weight;
         }
     }
-    c /= float(u_taps.x * u_taps.y);
+    c /= total;
     color = vec4(mix(c, u_hold.rgb, u_hold.a), 1.0);
 }
 "#;
@@ -111,6 +122,8 @@ pub struct Renderer {
     scale: Option<glow::UniformLocation>,
     step: Option<glow::UniformLocation>,
     taps: Option<glow::UniformLocation>,
+    reach: Option<glow::UniformLocation>,
+    clamp: Option<glow::UniformLocation>,
     hold: Option<glow::UniformLocation>,
     timers: Option<RefCell<Timers>>,
 }
@@ -127,6 +140,8 @@ impl Renderer {
             let scale = gl.get_uniform_location(program, "u_scale");
             let step = gl.get_uniform_location(program, "u_step");
             let taps = gl.get_uniform_location(program, "u_taps");
+            let reach = gl.get_uniform_location(program, "u_reach");
+            let clamp = gl.get_uniform_location(program, "u_clamp");
             let hold = gl.get_uniform_location(program, "u_hold");
             let timers = Timers::new(&gl).map(RefCell::new);
             Ok(Self {
@@ -139,6 +154,8 @@ impl Renderer {
                 scale,
                 step,
                 taps,
+                reach,
+                clamp,
                 hold,
                 timers,
             })
@@ -213,6 +230,8 @@ impl Renderer {
             gl.uniform_2_f32(self.scale.as_ref(), w * 0.5, h);
             gl.uniform_2_f32(self.step.as_ref(), 0.0, 0.0);
             gl.uniform_2_i32(self.taps.as_ref(), 1, 1);
+            gl.uniform_2_f32(self.reach.as_ref(), 0.0, 0.0);
+            gl.uniform_4_f32(self.clamp.as_ref(), 0.0, 0.0, 1.0, 1.0);
             let [r, g, b] = PLACEHOLDER;
             gl.uniform_4_f32(self.hold.as_ref(), r, g, b, hold);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
@@ -222,18 +241,17 @@ impl Renderer {
     }
 
     /// Draws the whole decoded picture `[u, v, width, height]` of `video`, `texels` across and
-    /// down, into `target`.
+    /// down, into `target`, sampling only inside `within`, `[u0, v0, u1, v1]`.
     pub fn picture(
         &self,
         target: u32,
         (width, height): (u32, u32),
         video: glow::Texture,
-        picture: [f32; 4],
+        (picture, within): ([f32; 4], [f32; 4]),
         texels: (u32, u32),
     ) {
         let [u, v, w, h] = picture;
-        let ([step_u, step_v], [taps_u, taps_v]) =
-            crate::screen::spread(picture, texels, (width, height));
+        let spread = crate::screen::spread(picture, texels, (width, height));
         let gl = &self.gl;
         // SAFETY: live swapchain texture and video texture; the context is current.
         unsafe {
@@ -245,8 +263,12 @@ impl Renderer {
             gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(video));
             gl.uniform_2_f32(self.offset.as_ref(), u, v);
             gl.uniform_2_f32(self.scale.as_ref(), w, h);
+            let ([step_u, step_v], [taps_u, taps_v]) = (spread.step, spread.taps);
             gl.uniform_2_f32(self.step.as_ref(), step_u, step_v);
             gl.uniform_2_i32(self.taps.as_ref(), taps_u as i32, taps_v as i32);
+            gl.uniform_2_f32(self.reach.as_ref(), spread.reach[0], spread.reach[1]);
+            let [u0, v0, u1, v1] = within;
+            gl.uniform_4_f32(self.clamp.as_ref(), u0, v0, u1, v1);
             gl.uniform_4_f32(self.hold.as_ref(), 0.0, 0.0, 0.0, 0.0);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);

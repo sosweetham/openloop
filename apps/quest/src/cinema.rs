@@ -12,6 +12,7 @@ use glow::HasContext;
 use openloop_protocol::{ClientTime, MediaClock, MediaStarted, Pose};
 use openxr as xr;
 
+use crate::debug::{self, Switches};
 use crate::gpu::Pass;
 use crate::hall::{self, Lift};
 use crate::media::{Media, Unit};
@@ -19,9 +20,9 @@ use crate::movie::Movie;
 use crate::panel::Panel;
 use crate::pictures::Picture;
 use crate::render::{Renderer, VERTEX, program};
-use crate::screen::{self, CAPTION_PIXELS, Layout, View};
+use crate::screen::{self, CAPTION_PIXELS, Layout, Rect, View};
 use crate::ui::Canvas;
-use crate::video::VideoTexture;
+use crate::video::{Bound, VideoTexture};
 
 const GL_SRGB8_ALPHA8: u32 = 0x8C43;
 const GL_RGBA16F: u32 = 0x881A;
@@ -59,10 +60,11 @@ void main() {
 }
 "#;
 
-/// The screen's swapchain, the size of what it shows, with a full chain of mipmaps. The screen
-/// often has fewer pixels on the display than the picture has texels (a 1080p movie on a small
-/// screen, a large photo), and the compositor samples a layer bilinearly at the level it
-/// is given: from level 0 alone the picture's lines shimmer and crawl as the head moves.
+/// The screen's swapchain. A photo's is the photo's size with a full chain of mipmaps: the screen
+/// often has fewer pixels on the display than a photo has texels, and from level 0 alone the
+/// compositor's bilinear sampling would shimmer as the head moves. A movie's is drawn at the
+/// display pixels the screen covers (`screen::footprint`), filtered by the app's tent, with no
+/// mipmaps: a chain at that size only blends in a blurred level (docs/ARCHITECTURE.md § Media).
 struct Surface {
     swapchain: xr::Swapchain<xr::OpenGlEs>,
     images: Vec<u32>,
@@ -79,6 +81,7 @@ impl Surface {
         session: &xr::Session<xr::OpenGlEs>,
         format: u32,
         (width, height): (u32, u32),
+        mips: bool,
     ) -> Result<Self, xr::sys::Result> {
         let create = |levels| {
             session.create_swapchain(&xr::SwapchainCreateInfo {
@@ -94,7 +97,11 @@ impl Surface {
                 mip_count: levels,
             })
         };
-        let levels = screen::mip_levels(width, height);
+        let levels = if mips {
+            screen::mip_levels(width, height)
+        } else {
+            1
+        };
         let (swapchain, levels) = match create(levels) {
             Ok(swapchain) => (swapchain, levels),
             Err(e) if levels > 1 => {
@@ -398,15 +405,26 @@ pub struct Cinema {
     /// what it would without it.
     refused: Option<Arc<Picture>>,
     movie: Option<(u32, Movie)>,
+    /// When the movie's `MediaStarted` came, and what of its start has been logged.
+    movie_start: Option<(Instant, Started)>,
     video: VideoTexture,
-    /// The movie's picture in [`Cinema::video`], `[u, v, width, height]`, once there is one.
-    picture: Option<[f32; 4]>,
+    /// The movie's picture in [`Cinema::video`], `[u, v, width, height]`, and where its taps are
+    /// held, `[u0, v0, u1, v1]`, once there is one.
+    picture: Option<([f32; 4], [f32; 4])>,
     /// The movie's picture's size, in texels.
     texels: (u32, u32),
     caption: Panel,
     caption_canvas: Canvas,
     /// The subtitle drawn into the caption's swapchain; empty for none.
     caption_text: String,
+    switches: Switches,
+}
+
+/// What of a movie's start has been logged.
+#[derive(Default)]
+struct Started {
+    received: bool,
+    bound: bool,
 }
 
 impl Cinema {
@@ -433,12 +451,14 @@ impl Cinema {
             photo: None,
             refused: None,
             movie: None,
+            movie_start: None,
             video,
             picture: None,
             texels: (0, 0),
             caption: Panel::new(session, &renderer.gl, format, CAPTION_PIXELS)?,
             caption_canvas: Canvas::new(width, height, 1.0),
             caption_text: String::new(),
+            switches: Switches::default(),
         })
     }
 
@@ -448,7 +468,8 @@ impl Cinema {
         let Some(format) = &started.video else {
             return;
         };
-        match Movie::new(format) {
+        let now = Instant::now();
+        match Movie::new(format, now) {
             Ok(movie) => {
                 log::info!(
                     "movie {}x{} {:?}",
@@ -457,15 +478,25 @@ impl Cinema {
                     format.codec
                 );
                 self.movie = Some((started.session, movie));
+                self.texels = (format.width, format.height);
+                self.movie_start = Some((now, Started::default()));
             }
             Err(e) => log::error!("movie decoder: {e}"),
         }
     }
 
-    pub fn submit(&self, unit: Unit) {
+    pub fn submit(&mut self, unit: Unit) {
         if let Some((session, movie)) = &self.movie
             && *session == unit.session
         {
+            if let Some((at, told)) = &mut self.movie_start
+                && !std::mem::replace(&mut told.received, true)
+            {
+                log::info!(
+                    "movie start: first unit received {} ms in",
+                    at.elapsed().as_millis()
+                );
+            }
             movie.submit(unit);
         }
     }
@@ -490,6 +521,7 @@ impl Cinema {
         self.video.release();
         self.picture = None;
         self.movie = None;
+        self.movie_start = None;
     }
 
     /// See [`Movie::set_lead`].
@@ -578,15 +610,29 @@ impl Cinema {
             let movie = self.movie.as_ref().map(|(s, _)| *s);
             Showing::wanted(media, movie, self.refused.as_ref())
         };
+        self.switches.poll();
         if !wanted.same(&self.showing) {
             self.show(renderer, session, &wanted, media)?;
+        } else if matches!(self.showing, Showing::Movie(_))
+            && let Some(surface) = &self.surface
+            && (surface.width, surface.height) != self.movie_size()
+        {
+            // Resized or curved: drawn again at its new footprint.
+            self.show(renderer, session, &wanted, media)?;
         }
-        // Taken even while a photo covers the movie, so that its decoder never waits on the
-        // reader, and the movie's picture is there when the photo goes.
+        // Taken even while a photo covers the movie, or the picture is frozen, so that its
+        // decoder never waits on the reader, and the movie's picture is there when the photo goes.
         let image = self.movie.as_ref().and_then(|(_, movie)| movie.latest());
-        let fresh = match image.map(|image| self.video.bind(&renderer.gl, image)) {
-            Some(Ok(picture)) => {
-                self.picture = Some(picture);
+        let image = image.filter(|_| !debug::freeze());
+        let crop = self.movie.as_ref().and_then(|(_, movie)| movie.crop());
+        let bound = image.map(|image| {
+            self.video
+                .bind_movie(&renderer.gl, image, crop, self.texels)
+        });
+        let fresh = match bound {
+            Some(Ok(bound)) => {
+                self.bound(&bound, crop);
+                self.picture = Some((bound.picture, bound.within));
                 true
             }
             Some(Err(e)) => {
@@ -608,7 +654,9 @@ impl Cinema {
         let look = match (&self.showing, self.photo, self.picture) {
             _ if !lit => None,
             (Showing::Photo(_), Some(photo), _) => Some(Look::Photo(photo)),
-            (Showing::Movie(_), _, Some(picture)) => Some(Look::Movie(self.video.texture, picture)),
+            (Showing::Movie(_), _, Some((picture, _))) => {
+                Some(Look::Movie(self.video.texture, picture))
+            }
             _ => None,
         };
         self.glow.follow(renderer, look);
@@ -661,7 +709,7 @@ impl Cinema {
                 // Kept from here, so that it goes with the next change of what shows.
                 self.photo = Some(texture);
                 let size = (picture.width as u32, picture.height as u32);
-                let mut surface = Surface::new(session, self.format, size)?;
+                let mut surface = Surface::new(session, self.format, size, true)?;
                 surface.draw(gl, |target, width, height| {
                     renderer.photo(target, width, height, texture)
                 })?;
@@ -673,13 +721,50 @@ impl Cinema {
                     return Ok(());
                 };
                 self.texels = (video.width, video.height);
-                let size = screen::texels(video.width, video.height);
-                self.surface = Some(Surface::new(session, self.format, size)?);
+                let size = self.movie_size();
+                let surface = Surface::new(session, self.format, size, debug::mips())?;
+                log::info!(
+                    "movie surface {}x{}, {} levels",
+                    surface.width,
+                    surface.height,
+                    surface.levels
+                );
+                self.surface = Some(surface);
                 self.aspect = video.width as f32 / video.height.max(1) as f32;
                 self.draw_movie(renderer)?;
             }
         }
         Ok(())
+    }
+
+    /// The movie's surface, as large as the screen covers on the display.
+    fn movie_size(&self) -> (u32, u32) {
+        let (width, height) = self.texels;
+        screen::footprint(width, height, self.view, self.curves)
+    }
+
+    /// Logs the first picture of a movie bound, and how it lies in its buffer.
+    fn bound(&mut self, bound: &Bound, crop: Option<Rect>) {
+        let Some((at, told)) = &mut self.movie_start else {
+            return;
+        };
+        if std::mem::replace(&mut told.bound, true) {
+            return;
+        }
+        let b = &bound.buffer;
+        log::info!(
+            "movie start: first picture bound {} ms in; buffer {}x{} stride {} {:?} {:?}, image \
+             crop {:?}, decoder crop {crop:?}, stream {:?}: picture {:?}",
+            at.elapsed().as_millis(),
+            b.width,
+            b.height,
+            b.stride,
+            b.format,
+            b.usage,
+            bound.image_crop,
+            self.texels,
+            bound.rect
+        );
     }
 
     /// The movie's picture onto the screen, or black until the first is due.

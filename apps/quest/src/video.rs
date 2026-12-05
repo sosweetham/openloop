@@ -4,9 +4,23 @@ use std::ffi::c_void;
 use std::os::fd::{FromRawFd, OwnedFd};
 
 use glow::HasContext;
+use ndk::hardware_buffer::HardwareBufferDesc;
 use ndk::media::image_reader::Image;
 
 use crate::egl::Egl;
+use crate::screen::{self, Rect};
+
+/// A movie's picture, bound.
+pub struct Bound {
+    /// Where it lies in the texture, `[u, v, width, height]`.
+    pub picture: [f32; 4],
+    /// Where its taps are held, `[u0, v0, u1, v1]`.
+    pub within: [f32; 4],
+    /// In the buffer's texels.
+    pub rect: Rect,
+    pub image_crop: Option<Rect>,
+    pub buffer: HardwareBufferDesc,
+}
 
 const GL_TEXTURE_EXTERNAL_OES: u32 = 0x8D65;
 const EGL_NATIVE_BUFFER_ANDROID: u32 = 0x3140;
@@ -109,6 +123,44 @@ impl VideoTexture {
     /// picture lies in the texture.
     pub fn bind(&mut self, gl: &glow::Context, image: Image) -> Result<[f32; 4], String> {
         let picture = picture(&image);
+        self.attach(gl, image)?;
+        Ok(picture)
+    }
+
+    /// Points the texture at a movie's `image`, releasing the previous one: the picture is the
+    /// part of the buffer [`screen::visible`] finds, given the decoder's `crop` and the stream's
+    /// `size`.
+    pub fn bind_movie(
+        &mut self,
+        gl: &glow::Context,
+        image: Image,
+        crop: Option<Rect>,
+        size: (u32, u32),
+    ) -> Result<Bound, String> {
+        let buffer = image
+            .hardware_buffer()
+            .map_err(|e| format!("hardware buffer: {e:?}"))?
+            .describe();
+        let extent = (buffer.width as i32, buffer.height as i32);
+        let image_crop = image.crop_rect().ok().map(|c| Rect {
+            left: c.left,
+            top: c.top,
+            right: c.right,
+            bottom: c.bottom,
+        });
+        let rect = screen::visible(extent, image_crop, crop, size);
+        let (picture, within) = screen::sampled(rect, extent);
+        self.attach(gl, image)?;
+        Ok(Bound {
+            picture,
+            within,
+            rect,
+            image_crop,
+            buffer,
+        })
+    }
+
+    fn attach(&mut self, gl: &glow::Context, image: Image) -> Result<(), String> {
         let buffer = image
             .hardware_buffer()
             .map_err(|e| format!("hardware buffer: {e:?}"))?;
@@ -145,7 +197,7 @@ impl VideoTexture {
         if let Some(old) = self.current.replace((image, egl_image)) {
             self.let_go(old);
         }
-        Ok(picture)
+        Ok(())
     }
 
     /// Gives `image` back to its reader once the GPU has done with it. Without a release fence

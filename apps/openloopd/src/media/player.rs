@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use openloop_protocol::{
     AudioFormat, AudioHeader, ClientTime, MAX_AUDIO_FRAMES, MAX_MEDIA_CHUNK, MediaClock,
@@ -44,6 +44,9 @@ const PREROLL_US: i64 = 400_000;
 const RUN_UP_SHARE: i64 = 4;
 const MAX_RUN_UP_US: i64 = 1_500_000;
 const RESUME_PREROLL_US: i64 = 250_000;
+/// A converted stream starts exactly at its position, with no run-up to decode, into a decoder
+/// the headset made when the movie was announced: less to wait for than a copy.
+const CONVERTED_PREROLL_US: i64 = 250_000;
 /// A running clock is repeated this often, mapped with the latest clock estimate.
 const CLOCK_EVERY_NS: i64 = 1_000_000_000;
 /// Blocks the reader holds ahead of the pacer.
@@ -429,7 +432,7 @@ impl Plan {
                 ));
                 command.args(["-vf", &filters.join(","), "-c:v", "h264_videotoolbox"]);
                 command.args(videotoolbox_rate(width));
-                command.args(["-g", "48"]);
+                command.args(["-realtime", "1", "-g", "48"]);
             }
             Some((_, Video::Software)) => {
                 let filters = self.filters(SOFTWARE_WIDTH);
@@ -745,6 +748,7 @@ struct Tracks {
     /// Parameter sets, Annex-B, and the size of the units' length prefixes.
     config: Vec<u8>,
     prefix: usize,
+    hevc: bool,
     rate: f64,
     channels: usize,
 }
@@ -780,6 +784,13 @@ struct Pacer<'a> {
     sound_sent_until: Option<i64>,
     last_clock_ns: i64,
     scratch: Vec<u8>,
+    /// When `ffmpeg` was started, and how long after it the tracks and the first picture came,
+    /// for the log of the segment's start.
+    spawned: Instant,
+    tracks_after: Option<Duration>,
+    picture_after: Option<Duration>,
+    /// Pictures the file marks as keyframes that a decoder cannot start at.
+    not_random_access: u32,
 }
 
 impl<'a> Pacer<'a> {
@@ -816,6 +827,10 @@ impl<'a> Pacer<'a> {
             sound_sent_until: None,
             last_clock_ns: 0,
             scratch: Vec::new(),
+            spawned: Instant::now(),
+            tracks_after: None,
+            picture_after: None,
+            not_random_access: 0,
         }
     }
 
@@ -964,7 +979,24 @@ impl<'a> Pacer<'a> {
         let run_up = self
             .first_video_us
             .map_or(0, |first| (self.start_us - first).max(0));
-        let preroll = PREROLL_US + (run_up / RUN_UP_SHARE).min(MAX_RUN_UP_US);
+        let preroll = match self.plan.video {
+            Some((_, Video::Copy)) | None => {
+                PREROLL_US + (run_up / RUN_UP_SHARE).min(MAX_RUN_UP_US)
+            }
+            Some(_) => CONVERTED_PREROLL_US,
+        };
+        let ms = |d: Option<Duration>| d.map_or(-1, |d| d.as_millis() as i64);
+        log!(
+            "media: segment {} from {:.3} s: tracks {} ms, first picture {} ms, clock {} ms after \
+             ffmpeg started, shown {} ms on; {} keyframes passed over as no random access",
+            self.segment,
+            self.start_us as f64 / 1e6,
+            ms(self.tracks_after),
+            ms(self.picture_after),
+            self.spawned.elapsed().as_millis(),
+            preroll / 1000,
+            self.not_random_access
+        );
         self.clock = Clock::Running {
             position_us: self.start_us,
             anchor_ns: now + preroll * 1000,
@@ -995,6 +1027,7 @@ impl<'a> Pacer<'a> {
             let (config, prefix) = parsed.unwrap_or((Vec::new(), 4));
             found.video = Some(video.number);
             found.prefix = prefix;
+            found.hevc = codec == VideoCodec::Hevc;
             found.config = config.clone();
             format = Some(MediaVideoFormat {
                 codec,
@@ -1029,6 +1062,7 @@ impl<'a> Pacer<'a> {
             *announced = Some(started);
         }
         self.tracks = Some(found);
+        self.tracks_after.get_or_insert(self.spawned.elapsed());
         Ok(())
     }
 
@@ -1041,19 +1075,22 @@ impl<'a> Pacer<'a> {
         if Some(block.track) == tracks.video {
             for frame in &block.frames {
                 nal::to_annex_b(frame, tracks.prefix, &mut self.scratch);
+                let keyframe = nal::random_access(&self.scratch, tracks.hevc);
+                self.not_random_access += u32::from(block.keyframe && !keyframe);
                 let mut data = Vec::with_capacity(tracks.config.len() + self.scratch.len());
-                if block.keyframe {
+                if keyframe {
                     // Parameter sets in band, so a decoder can start at any keyframe.
                     data.extend_from_slice(&tracks.config);
                 }
                 data.extend_from_slice(&self.scratch);
                 self.video.push_back(VideoUnit {
                     media_us,
-                    keyframe: block.keyframe,
+                    keyframe,
                     data,
                 });
             }
             self.first_video_us.get_or_insert(media_us);
+            self.picture_after.get_or_insert(self.spawned.elapsed());
             self.end_us = self.end_us.max(media_us + FRAME_US);
         } else if Some(block.track) == tracks.audio {
             let (rate, channels) = (tracks.rate, tracks.channels);

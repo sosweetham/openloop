@@ -547,16 +547,40 @@ playback has its own.
   released half a display frame before the render thread's measured lead, so it is seen within
   half a frame of its time; of several due at once only the newest is shown. Pictures that come
   before their segment's first clock are the run-up from the keyframe, and are let go as they
-  come so that the decoder never runs out of buffers. A new segment flushes the decoder, and the
-  parameter sets go in front of the next keyframe. The screen's swapchain is the picture's size
-  (at most 2560 texels on a side; a larger picture is drawn into it with four taps a pixel, so
-  that no texel is skipped) with a full chain of mipmaps made after each picture, so a picture
-  with more texels than the screen has pixels on the display is filtered rather than shimmering
-  as the head moves. When a movie ends the headset logs what became of its units (fed, dropped
-  on the way in) and pictures (decoded, shown, passed over), and `openloopd` logs each playback's
-  video and whether it goes as it is or converted, so a report of artefacts starts from where
-  they arose. Subtitles are a second layer on the screen's
-  own plane or cylinder, along the bottom of the picture.
+  come so that the decoder never runs out of buffers. At most two decoded pictures are held for
+  their time, and the decoder is given only as many units as it needs to give pictures out (six
+  in it at first, one more each 40 ms it gives nothing, up to 32), never all the half second the
+  Mac sends ahead: a decoder fed that far decodes ahead into every buffer it has and starves
+  itself. `operating-rate` is the most, so a seek's run-up decodes fast; `low-latency` is never
+  set, as a Qualcomm decoder then gives pictures in decoding order. A new segment flushes the
+  decoder; the parameter sets go to it as codec config before the next keyframe, which goes with
+  `BUFFER_FLAG_KEY_FRAME`. A keyframe is a unit a decoder can start at, as `openloopd` judges it
+  from the NAL units, not the container's flag: an H.264 IDR, or an I picture with a recovery
+  point SEI (an open GOP); an HEVC BLA, IDR or CRA. Pictures before the keyframe decoding
+  started at are its leading pictures, which may refer to what came before it, and are never
+  shown; after an HEVC CRA its RASL units are dropped until the next IRAP. The picture is the
+  visible part of the decoded buffer: the image's crop, else the decoder's output format's
+  `crop`, else the stream's size, as `AHardwareBuffer_describe` gives the texture's extent; its
+  taps are held half a texel inside it so the padding below a 1608-line picture coded as 1616
+  never bleeds in. A movie's swapchain is drawn at the display pixels its screen covers (25 a
+  degree in the middle of the display, and a quarter more; never more than the picture's own,
+  at most 2560 on a side), each pixel a tent of bilinear taps at most a texel apart reaching to
+  the next pixels' centres, and has no mipmaps and no compositor filtering: the compositor
+  samples it near one to one, and a chain at that size only blends in a blurred level. A
+  sampling simulation of a halftone film frame and a zone plate under head motion put that
+  ahead of the picture's own size with mipmaps (less shimmer, closer to an ideal filter).
+  `AUTO_LAYER_FILTER` is never on the screen, since it comes and goes with the GPU's load. A
+  photo's swapchain is the photo's size with a full chain of mipmaps. The headset logs what
+  became of a movie's units (fed, dropped on the way in, RASL dropped) and pictures (decoded,
+  shown, passed over, leading) every 5 s while it plays and when it ends, and the time since
+  `MediaStarted` of its first unit received and fed, its first output format, decoded picture
+  and picture bound, with the buffer's description and the crop it found; `openloopd` logs each
+  playback's video and whether it goes as it is or converted, and for each segment how long
+  after `ffmpeg` started its tracks, first picture and clock came, so a report of artefacts or
+  a slow start starts from where it arose. A converted segment starts exactly at its position,
+  so its clock gives the headset 250 ms, not a copy's 400 ms and run-up; VideoToolbox encodes
+  with `-realtime 1`. Subtitles are a second layer on the screen's own plane or cylinder, along
+  the bottom of the picture.
   The theatre fades in and out over the same 1.2 s as the visualizers, while a photo or a movie
   shows and neither the stream, passthrough nor a song's visualizer does: a cinema hall laid out
   around the screen by `hall.rs`, which builds its meshes, drawn into swapchains of its own at the
@@ -609,6 +633,13 @@ playback has its own.
   up. The fake headset drives the service in `apps/openloopd/tests/media.rs` and, over Wi-Fi,
   `apps/openloopd/tests/wifi.rs`; the client's state, pacing, layout and pages are tested on the
   host, and none of it has yet run on a headset.
+- **Debug switches** on the headset, system properties read about once a second and logged as
+  they change (`adb shell setprop debug.openloop.<name> <value>`; unset is the default):
+  `freeze=1` stops the movie's picture where it is while its decoder runs on, which tells a
+  fault in the pictures from one in showing them; `theatre=0` turns the theatre off whatever
+  the wearer chose; `mips=1` gives the next movie's swapchain a mip chain; `screen_filter=ss`
+  or `auto` asks the compositor to supersample the screen, always or as its load allows
+  (default `none`).
 
 ## Transports
 

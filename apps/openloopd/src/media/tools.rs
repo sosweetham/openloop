@@ -143,6 +143,8 @@ impl Encoder {
         };
         if *self == Encoder::VideoToolbox {
             args.extend(videotoolbox_rate(width).map(str::to_owned));
+            // Encoded as it is watched: no holding pictures back to look ahead.
+            args.extend(["-realtime", "1"].map(str::to_owned));
         }
         args
     }
