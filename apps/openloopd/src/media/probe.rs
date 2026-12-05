@@ -57,9 +57,17 @@ pub struct VideoStream {
     pub width: u32,
     pub height: u32,
     pub interlaced: bool,
+    /// Its transfer characteristic, as `ffprobe` names it; empty when the file does not say.
+    pub transfer: String,
 }
 
 impl VideoStream {
+    /// High dynamic range (PQ or HLG): the headset would show its code values as SDR, washed out
+    /// and dim, so it is tone-mapped where that can be done.
+    pub fn hdr(&self) -> bool {
+        matches!(self.transfer.as_str(), "smpte2084" | "arib-std-b67")
+    }
+
     /// The headset decodes it as it is: progressive 8-bit H.264 up to 4K, or progressive 8- or
     /// 10-bit 4:2:0 HEVC up to 8K. Anything else is converted to H.264 first.
     pub fn decodable(&self) -> bool {
@@ -144,6 +152,7 @@ pub fn parse(json: &str) -> Result<Probe, String> {
                 s["field_order"].as_str(),
                 None | Some("progressive") | Some("unknown")
             ),
+            transfer: text(&s["color_transfer"]),
         })
     });
     let audio: Vec<&Value> = of_type("audio").collect();
@@ -191,6 +200,7 @@ mod tests {
         "streams": [
             {"index": 0, "codec_name": "hevc", "codec_type": "video", "profile": "Main 10",
              "pix_fmt": "yuv420p10le", "width": 3840, "height": 1608, "field_order": "progressive",
+             "color_transfer": "smpte2084",
              "disposition": {"default": 1, "attached_pic": 0}},
             {"index": 1, "codec_name": "eac3", "codec_type": "audio", "channels": 6,
              "disposition": {"default": 0}, "tags": {"language": "jpn"}},
@@ -216,6 +226,7 @@ mod tests {
         let video = probe.video.as_ref().unwrap();
         assert_eq!((video.index, video.width, video.height), (0, 3840, 1608));
         assert!(video.decodable());
+        assert!(video.hdr(), "{}", video.transfer);
         assert_eq!(probe.audio, Some(2));
         assert_eq!(probe.subtitle, Some(4), "the picture subtitles are skipped");
         assert_eq!(probe.cover, Some(5));

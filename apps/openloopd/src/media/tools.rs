@@ -96,7 +96,7 @@ impl Tools {
                     "-frames:v",
                     "2",
                 ])
-                .args(encoder.encode_args(""))
+                .args(encoder.encode_args("", 256))
                 .args(["-f", "null", "-"])
                 .stdin(Stdio::null());
             run(command, None, 0, Duration::from_secs(10)).is_ok()
@@ -117,8 +117,9 @@ impl Encoder {
         }
     }
 
-    /// The filters and encoder: `filters` (may be empty) run on the CPU first.
-    pub fn encode_args(&self, filters: &str) -> Vec<String> {
+    /// The filters and encoder for a picture `width` across: `filters` (may be empty) run on the
+    /// CPU first.
+    pub fn encode_args(&self, filters: &str, width: u32) -> Vec<String> {
         let join = |last: &str| {
             if filters.is_empty() {
                 last.to_owned()
@@ -126,18 +127,35 @@ impl Encoder {
                 format!("{filters},{last}")
             }
         };
-        let args: &[&str] = match self {
-            Encoder::Vaapi(_) => &["-vf", &join("format=nv12,hwupload"), "-c:v", "h264_vaapi"],
-            Encoder::VideoToolbox => &[
-                "-vf",
-                &join("format=nv12"),
-                "-c:v",
-                "h264_videotoolbox",
-                "-b:v",
-                "20M",
+        let mut args: Vec<String> = match self {
+            Encoder::Vaapi(_) => vec![
+                "-vf".into(),
+                join("format=nv12,hwupload"),
+                "-c:v".into(),
+                "h264_vaapi".into(),
+            ],
+            Encoder::VideoToolbox => vec![
+                "-vf".into(),
+                join("format=nv12"),
+                "-c:v".into(),
+                "h264_videotoolbox".into(),
             ],
         };
-        args.iter().map(|&a| a.to_owned()).collect()
+        if *self == Encoder::VideoToolbox {
+            args.extend(videotoolbox_rate(width).map(str::to_owned));
+        }
+        args
+    }
+}
+
+/// The rate VideoToolbox encodes a movie `width` across at. Left to itself it holds an average
+/// with no ceiling and smears detail in busy scenes; a 4K picture has four times the pixels of
+/// HD, so it gets twice the rate, and a peak and buffer let a hard scene take more for a moment.
+pub fn videotoolbox_rate(width: u32) -> [&'static str; 6] {
+    if width > 1920 {
+        ["-b:v", "40M", "-maxrate", "60M", "-bufsize", "80M"]
+    } else {
+        ["-b:v", "20M", "-maxrate", "30M", "-bufsize", "40M"]
     }
 }
 

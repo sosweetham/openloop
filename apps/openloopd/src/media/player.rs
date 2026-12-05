@@ -27,7 +27,7 @@ use super::nal;
 use super::places::{self, Allowed, Places, kind_of};
 use super::probe::{self, Probe, VideoStream};
 use super::srt::{self, Cue};
-use super::tools::{self, Encoder, Tools};
+use super::tools::{self, Encoder, Tools, videotoolbox_rate};
 use crate::log;
 
 /// Sound goes this far ahead of when it is heard: room for the link, and little enough that a
@@ -295,6 +295,11 @@ struct Plan {
 enum Video {
     Copy,
     Hardware(Encoder),
+    /// HDR decoded, tone-mapped to SDR BT.709 and encoded, all by VideoToolbox; if that fails,
+    /// copied when the headset decodes it (shown washed out, as before), else [`Video::Software`].
+    ToneMapped {
+        copyable: bool,
+    },
     Software,
 }
 
@@ -313,6 +318,9 @@ impl Plan {
         let video = probe.video.as_ref().map(|v| {
             let copy = v.decodable() && (hevc || v.codec != "hevc");
             let how = match (copy, encoder) {
+                (copyable, Some(Encoder::VideoToolbox)) if v.hdr() => {
+                    Video::ToneMapped { copyable }
+                }
                 (true, _) => Video::Copy,
                 (false, Some(encoder)) => Video::Hardware(encoder.clone()),
                 (false, None) => Video::Software,
@@ -335,17 +343,21 @@ impl Plan {
     /// starts from whether the headset decoded the file's own pictures or ours.
     fn describe(&self, video: &VideoStream) -> String {
         let source = format!(
-            "{} {} {} {}x{}{}",
+            "{} {} {} {}x{}{}{}",
             video.codec,
             video.profile,
             video.pix_fmt,
             video.width,
             video.height,
-            if video.interlaced { " interlaced" } else { "" }
+            if video.interlaced { " interlaced" } else { "" },
+            if video.hdr() { " HDR" } else { "" }
         );
         let how = match &self.video {
             Some((_, Video::Copy)) => "sent as it is".to_owned(),
             Some((_, Video::Hardware(encoder))) => format!("converted to H.264 with {encoder:?}"),
+            Some((_, Video::ToneMapped { .. })) => {
+                "tone-mapped to SDR H.264 with VideoToolbox".to_owned()
+            }
             Some((_, Video::Software)) => "converted to H.264 with libx264".to_owned(),
             None => "not sent".to_owned(),
         };
@@ -359,17 +371,24 @@ impl Plan {
         if next.subtitle.take().is_some() {
             return Some(next);
         }
-        if let Some((_, how @ Video::Hardware(_))) = &mut next.video {
-            *how = Video::Software;
-            return Some(next);
+        match &mut next.video {
+            Some((_, how @ Video::Hardware(_))) => *how = Video::Software,
+            Some((_, how @ Video::ToneMapped { copyable: true })) => *how = Video::Copy,
+            Some((_, how @ Video::ToneMapped { copyable: false })) => *how = Video::Software,
+            _ => return None,
         }
-        None
+        Some(next)
     }
 
     fn command(&self, tools: &Tools, position_us: i64) -> Command {
         let mut command = tools.ffmpeg();
-        if let Some((_, Video::Hardware(encoder))) = &self.video {
-            encoder.device_args(&mut command);
+        match &self.video {
+            Some((_, Video::Hardware(encoder))) => encoder.device_args(&mut command),
+            Some((_, Video::ToneMapped { .. })) => {
+                command.args(["-hwaccel", "videotoolbox"]);
+                command.args(["-hwaccel_output_format", "videotoolbox_vld"]);
+            }
+            _ => {}
         }
         if position_us > 0 {
             command.args(["-ss", &seconds(position_us)]);
@@ -389,7 +408,27 @@ impl Plan {
                 command.args(["-c:v", "copy"]);
             }
             Some((_, Video::Hardware(encoder))) => {
-                command.args(encoder.encode_args(&self.filters(HARDWARE_WIDTH)));
+                let width = self.width.min(HARDWARE_WIDTH);
+                command.args(encoder.encode_args(&self.filters(HARDWARE_WIDTH), width));
+                command.args(["-g", "48"]);
+            }
+            Some((_, Video::ToneMapped { .. })) => {
+                // The frames stay on the GPU: deinterlaced and converted there, then encoded.
+                let width = self.width.min(HARDWARE_WIDTH);
+                let mut filters = Vec::new();
+                if self.interlaced {
+                    filters.push("yadif_videotoolbox=mode=send_frame".to_owned());
+                }
+                let size = if self.width > width {
+                    format!("w={width}:h=-2:")
+                } else {
+                    String::new()
+                };
+                filters.push(format!(
+                    "scale_vt={size}color_matrix=bt709:color_primaries=bt709:color_transfer=bt709"
+                ));
+                command.args(["-vf", &filters.join(","), "-c:v", "h264_videotoolbox"]);
+                command.args(videotoolbox_rate(width));
                 command.args(["-g", "48"]);
             }
             Some((_, Video::Software)) => {
@@ -1336,6 +1375,7 @@ mod tests {
                 width,
                 height: width * 9 / 16,
                 interlaced: false,
+                transfer: String::new(),
             }),
             audio: Some(1),
             subtitle: Some(2),
@@ -1424,6 +1464,94 @@ mod tests {
             "{cpu_args}"
         );
         assert_eq!(cpu.fallback(), None);
+    }
+
+    #[test]
+    fn a_gpu_conversion_is_given_a_rate_for_its_size() {
+        let mac = Tools {
+            encoder: Some(Encoder::VideoToolbox),
+            ..tools()
+        };
+        let hd = Plan::new(
+            &movie("mpeg4", "Simple", "yuv420p", 1920),
+            true,
+            None,
+            mac.encoder.as_ref(),
+        );
+        let hd = args(&hd.command(&mac, 0)).join(" ");
+        assert!(
+            hd.contains(
+                "-vf format=nv12 -c:v h264_videotoolbox -b:v 20M -maxrate 30M -bufsize 40M"
+            ),
+            "{hd}"
+        );
+        let big = Plan::new(
+            &movie("hevc", "Rext", "yuv444p", 7680),
+            true,
+            None,
+            mac.encoder.as_ref(),
+        );
+        let big = args(&big.command(&mac, 0)).join(" ");
+        assert!(
+            big.contains(
+                "-vf scale=3840:-2,format=nv12 -c:v h264_videotoolbox -b:v 40M -maxrate 60M"
+            ),
+            "{big}"
+        );
+    }
+
+    #[test]
+    fn hdr_is_tone_mapped_by_videotoolbox_and_falls_back_to_a_copy() {
+        let mut probe = movie("hevc", "Main 10", "yuv420p10le", 3840);
+        if let Some(video) = probe.video.as_mut() {
+            video.transfer = "smpte2084".into();
+        }
+        let mac = Tools {
+            encoder: Some(Encoder::VideoToolbox),
+            ..tools()
+        };
+        let plan = Plan::new(&probe, true, None, mac.encoder.as_ref());
+        assert_eq!(plan.video, Some((0, Video::ToneMapped { copyable: true })));
+        assert_eq!(
+            plan.describe(probe.video.as_ref().unwrap()),
+            "hevc Main 10 yuv420p10le 3840x2160 HDR, tone-mapped to SDR H.264 with VideoToolbox"
+        );
+        let args = args(&plan.command(&mac, 0)).join(" ");
+        assert!(
+            args.contains("-hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld -copyts"),
+            "{args}"
+        );
+        assert!(
+            args.contains(
+                "-vf scale_vt=color_matrix=bt709:color_primaries=bt709:color_transfer=bt709 \
+                 -c:v h264_videotoolbox -b:v 40M"
+            ),
+            "{args}"
+        );
+        let without_subtitles = plan.fallback().unwrap();
+        assert_eq!(
+            without_subtitles.fallback().unwrap().video,
+            Some((0, Video::Copy))
+        );
+        // Where VA-API encodes, nothing tone-maps: the headset is sent the file's own pictures.
+        let linux = Plan::new(&probe, true, None, tools().encoder.as_ref());
+        assert_eq!(linux.video, Some((0, Video::Copy)));
+        // An HDR picture too wide to copy is scaled on the GPU, and falls back to the CPU.
+        let mut wide = movie("hevc", "Main 10", "yuv420p10le", 7680);
+        wide.video.as_mut().unwrap().transfer = "arib-std-b67".into();
+        let plan = Plan::new(&wide, false, None, mac.encoder.as_ref());
+        assert_eq!(plan.video, Some((0, Video::ToneMapped { copyable: false })));
+        let wide_args = args_of(&plan.command(&mac, 0));
+        assert!(
+            wide_args.contains("scale_vt=w=3840:h=-2:color_matrix=bt709"),
+            "{wide_args}"
+        );
+        let cpu = plan.fallback().unwrap().fallback().unwrap();
+        assert_eq!(cpu.video, Some((0, Video::Software)));
+    }
+
+    fn args_of(command: &Command) -> String {
+        args(command).join(" ")
     }
 
     #[test]
