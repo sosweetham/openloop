@@ -560,21 +560,28 @@ playback has its own.
   premultiplied alpha (`XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT`) and is clear exactly
   where the first thing an eye's ray meets is the screen's own quad or cylinder, with the layer's
   radius, angle and size, so a seat before the screen hides it as it would in a cinema. The
-  subtitles stay over everything. Otherwise (the stream, a visualizer, passthrough, or the hall
-  fading out after the screen) the projection layer is opaque and first, as before. The rows step
+  subtitles stay over everything, and the screen stays under the hall while the hall fades out.
+  Otherwise (the stream, a visualizer, passthrough, or the hall fading out after the screen) the
+  projection layer is opaque and first, as before. The rows step
   down steeply enough that, from the eyes the screen was placed for, every line to the bottom of
   the picture, across its whole width, clears every seat back by 0.12 m: a curved screen's ends
   come nearer the eyes and sit lower in view. As the wearer slouches, sits lower or leans, the
   screen rises (with its subtitles, its light and its spill on the wall) just enough for every line
   from either eye to the bottom of the picture to pass 5 cm over the seats, checked against the
-  rows' back tops each frame. It moves only once the ask has held for 0.6 s, eases there over
-  0.8 s, goes 4 cm higher than asked, comes down only once the ask has stayed 14 cm under its lift for 3 s,
-  and stays under the ceiling and within 10° above the eyes it was placed for; while the menu is
-  open it does not start a move, and it goes straight to its lift when placed, sized, curved or
-  given the theatre. The hall's planes and steps, and each seat's back, cushion, base and arms,
+  rows' back tops each frame. The eyes are taken as if the head were level, turned about a neck
+  pivot 8 cm below and 9 cm behind them, so a nod or a glance down does not count as sinking. It
+  moves only once the ask has held for 0.6 s, eases there over 0.8 s, goes 4 cm higher than asked,
+  comes down only once the ask has stayed under its lift by 14 cm, or half the lift when that is
+  less, for 3 s, and stays under the ceiling and within 10° above the eyes it was placed for; while
+  the menu is open it does not start a move, and it goes straight to its lift when placed, sized,
+  curved or given the theatre. While the hall fades out it holds still; with no seats drawn (the
+  stream, passthrough, a visualizer) it eases back to where it was placed. The hall's planes and steps, and each seat's back, cushion, base and arms,
   are intersected exactly: a seat's part is a rounded box, met first as the convex box with its
-  edges cut back (nine slabs), then in at most four steps to its rounding, where a ray that has
-  not arrived counts as a hit. Each row's seats are cells walked in the ray's order, the first
+  edges cut back (nine slabs), then in at most eight steps to its rounding. The distance along a
+  ray to a convex shape falls and then rises, so a ray whose distance rises, or that leaves the cut
+  box, has missed and covers its pixel by how near it came to the rounding (a ray that misses the
+  cut box is measured to the rounding too); one still closing in after the steps counts as a
+  hit. Each row's seats are cells walked in the ray's order, the first
   cell with a hit holding the nearest; so nothing behind a seat ever shows through it. Only a near
   miss in front of the nearest hit covers part of its pixel, so the seats' edges are smooth, and
   patterns finer than a pixel fade out. It is lit by the picture: every frame a draw

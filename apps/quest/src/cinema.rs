@@ -306,6 +306,20 @@ impl<'a> ScreenLayer<'a> {
     }
 }
 
+/// What the theatre's seats are doing this frame, for the screen to keep clear of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seats {
+    /// The theatre shows, or is coming in: the screen rises clear of its seats. Coming in from
+    /// nothing, while the hall is still faint, the screen goes straight there.
+    Up,
+    /// The theatre is fading out: the screen stays where it stands, over the seats still drawn,
+    /// until they have gone.
+    Going,
+    /// No seats are drawn, as with the stream, passthrough or a song's visualizer: the screen
+    /// eases back to where it was placed.
+    Gone,
+}
+
 pub struct Cinema {
     format: u32,
     surface: Option<Surface>,
@@ -319,6 +333,8 @@ pub struct Cinema {
     lift: Lift,
     /// The screen was placed, sized or curved: it goes straight to the lift it needs.
     relift: bool,
+    /// As [`Cinema::follow_eyes`] was last told.
+    seats: Seats,
     /// The runtime has cylinder layers (XR_KHR_composition_layer_cylinder).
     curves: bool,
     glow: Glow,
@@ -354,6 +370,7 @@ impl Cinema {
             view: View::default(),
             lift: Lift::default(),
             relift: true,
+            seats: Seats::Gone,
             curves,
             glow: Glow::new(&renderer.gl)?,
             photo: None,
@@ -443,23 +460,30 @@ impl Cinema {
         Some(placed.lifted(self.lift.now()))
     }
 
-    /// Raises the screen, `dt` seconds on, as far as the theatre's seats ask from `eyes`, both
-    /// in the tracking space, or lowers it when they ask less; see [`Lift`]. Without the theatre
-    /// there are no seats to clear. While `hold` it only finishes a move it began.
-    pub fn follow_eyes(&mut self, eyes: &[Vec3; 2], dt: f32, hold: bool) {
+    /// Raises the screen, `dt` seconds on, as far as the theatre's `seats` ask from `eyes`, both
+    /// in the tracking space and level ([`hall::level_eyes`]), or lowers it when they ask less;
+    /// see [`Lift`]. While `hold` it only finishes a move it began.
+    pub fn follow_eyes(&mut self, eyes: &[Vec3; 2], dt: f32, hold: bool, seats: Seats) {
+        let came = seats == Seats::Up && self.seats == Seats::Gone;
+        self.seats = seats;
         let Some(screen) = self.layout() else {
             return;
         };
-        let asked = if self.view.theatre() {
-            hall::lift(&screen, eyes)
-        } else {
-            0.0
-        };
         let most = hall::most_lift(&screen);
-        if std::mem::take(&mut self.relift) {
-            self.lift.snap(asked, most);
-        } else {
-            self.lift.follow(asked, most, dt, hold);
+        match seats {
+            Seats::Up => {
+                let asked = hall::lift(&screen, eyes);
+                if std::mem::take(&mut self.relift) || came {
+                    self.lift.snap(asked, most);
+                } else {
+                    self.lift.follow(asked, most, dt, hold);
+                }
+            }
+            Seats::Going => self.lift.follow(0.0, most, dt, true),
+            Seats::Gone => {
+                self.relift = false;
+                self.lift.ease_to(0.0, most, dt);
+            }
         }
     }
 
@@ -514,6 +538,7 @@ impl Cinema {
             self.anchor = None;
         } else if self.anchor.is_none() {
             self.anchor = head.map(screen::anchor);
+            self.lift = Lift::default();
             self.relift = true;
         }
         let look = match (&self.showing, self.photo, self.picture) {

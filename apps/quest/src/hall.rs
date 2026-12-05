@@ -4,7 +4,7 @@
 //! now. The hall's frame is the screen's: the wearer's eyes at x = z = 0, the screen ahead down
 //! -z, the tracking space's floor at y = 0. Free of Android, so its tests run on the host.
 
-use glam::Vec3;
+use glam::{Quat, Vec3};
 
 use crate::screen::Layout;
 
@@ -171,6 +171,24 @@ pub fn lift(screen: &Layout, eyes: &[Vec3]) -> f32 {
     needed.min(most_lift(&placed))
 }
 
+/// Between the eyes, from the pivot the head nods and tilts about at the top of the neck, in the
+/// head's frame.
+const NECK_TO_EYES_M: Vec3 = Vec3::new(0.0, 0.08, -0.09);
+
+/// Where `eyes`, in the tracking space, would be with the head level, `orientation` being the
+/// head's: the head turned about the neck only. A nod or a glance down carries the eyes down and
+/// forward with it but leaves the wearer sitting as they were, so [`lift`] asks from these.
+pub fn level_eyes(eyes: &[Vec3; 2], orientation: Quat) -> [Vec3; 2] {
+    let forward = orientation * Vec3::NEG_Z;
+    if forward.x.hypot(forward.z) < 1e-3 {
+        return *eyes;
+    }
+    let turn = Quat::from_rotation_y(f32::atan2(-forward.x, -forward.z));
+    let neck = (eyes[0] + eyes[1]) / 2.0 - orientation * NECK_TO_EYES_M;
+    let half = Vec3::X * eyes[0].distance(eyes[1]) / 2.0;
+    [-half, half].map(|across| neck + turn * (NECK_TO_EYES_M + across))
+}
+
 /// The most `screen` rises: its top stays under the ceiling, and its middle within a comfortable
 /// look up from the eyes it was placed for.
 pub fn most_lift(screen: &Layout) -> f32 {
@@ -275,7 +293,8 @@ impl Lift {
     pub const FALL_AFTER_S: f32 = 3.0;
     /// The screen goes this much higher than asked, so that the next small slump leaves it.
     pub const HEADROOM_M: f32 = 0.04;
-    /// The ask must fall this far below the target, past the headroom, to lower the screen.
+    /// The ask must fall this far below the target, past the headroom, to lower the screen, or
+    /// half the target when that is less.
     pub const FALL_SLACK_M: f32 = 0.1;
 
     pub fn now(&self) -> f32 {
@@ -299,7 +318,10 @@ impl Lift {
     /// the menu, the screen only finishes a move it began.
     pub fn follow(&mut self, asked: f32, most: f32, dt: f32, hold: bool) {
         let up = asked > self.target_m && self.target_m < most;
-        let down = asked + Self::HEADROOM_M + Self::FALL_SLACK_M < self.target_m;
+        // Relative to a low target, so that a screen lifted a little still comes all the way
+        // down when the ask goes.
+        let slack = Self::FALL_SLACK_M.min(self.target_m / 2.0);
+        let down = Self::target_for(asked, most) < self.target_m - slack;
         self.pending = match self.pending {
             _ if hold || !(up || down) => None,
             Some(p) if p.up == up => Some(Pending {
@@ -324,12 +346,30 @@ impl Lift {
                 Self::FALL_AFTER_S
             };
             if p.for_s >= after {
-                self.from_m = self.now_m;
-                self.target_m = Self::target_for(p.held_m, most);
-                self.easing_s = 0.0;
-                self.pending = None;
+                self.head_for(Self::target_for(p.held_m, most));
             }
         }
+        self.ease(dt);
+    }
+
+    /// Eases to `asked`, at most `most`, `dt` seconds on, without waiting for the ask to hold:
+    /// the seats have gone.
+    pub fn ease_to(&mut self, asked: f32, most: f32, dt: f32) {
+        let target = Self::target_for(asked, most);
+        if target != self.target_m {
+            self.head_for(target);
+        }
+        self.ease(dt);
+    }
+
+    fn head_for(&mut self, target_m: f32) {
+        self.from_m = self.now_m;
+        self.target_m = target_m;
+        self.easing_s = 0.0;
+        self.pending = None;
+    }
+
+    fn ease(&mut self, dt: f32) {
         self.easing_s = (self.easing_s + dt).min(Self::EASE_S);
         let k = self.easing_s / Self::EASE_S;
         self.now_m = self.from_m + (self.target_m - self.from_m) * k * k * (3.0 - 2.0 * k);
@@ -386,7 +426,6 @@ pub fn row_z(row: u32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use glam::Quat;
     use openloop_protocol::Pose;
 
     use super::*;
@@ -624,6 +663,45 @@ mod tests {
         );
         lift.snap(0.0, most);
         assert_eq!(lift.now(), 0.0);
+    }
+
+    #[test]
+    fn a_lift_comes_all_the_way_down_however_small() {
+        let dt = 1.0 / 90.0;
+        let mut lift = Lift::default();
+        for _ in 0..(2.0 / dt) as u32 {
+            lift.follow(0.03, 1.0, dt, false);
+        }
+        assert!((lift.now() - 0.03 - Lift::HEADROOM_M).abs() < 1e-4);
+        for _ in 0..((Lift::FALL_AFTER_S + Lift::EASE_S + 0.1) / dt) as u32 {
+            lift.follow(0.0, 1.0, dt, false);
+        }
+        assert_eq!(lift.now(), 0.0);
+
+        lift.snap(0.3, 1.0);
+        for _ in 0..((Lift::EASE_S + 0.1) / dt) as u32 {
+            lift.ease_to(0.0, 1.0, dt);
+        }
+        assert_eq!(lift.now(), 0.0, "the seats gone, it eases down at once");
+    }
+
+    #[test]
+    fn a_nod_or_a_tilt_leaves_the_level_eyes_where_they_were() {
+        let neck = Vec3::new(0.3, 1.1, -0.2);
+        let eyes = |orientation: Quat| {
+            [-0.032, 0.032].map(|x| neck + orientation * (NECK_TO_EYES_M + Vec3::X * x))
+        };
+        let turned = Quat::from_rotation_y(0.7);
+        let level = eyes(turned);
+        for nod in [-1.2f32, -0.5, 0.4] {
+            for tilt in [-0.3f32, 0.0, 0.3] {
+                let head = turned * Quat::from_rotation_x(nod) * Quat::from_rotation_z(tilt);
+                let seen = level_eyes(&eyes(head), head);
+                for (seen, level) in seen.iter().zip(level) {
+                    assert!(seen.distance(level) < 1e-4, "{nod} {tilt}: {seen} {level}");
+                }
+            }
+        }
     }
 
     #[test]

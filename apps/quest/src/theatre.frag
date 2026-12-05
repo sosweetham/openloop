@@ -155,25 +155,31 @@ void bevel_box(vec3 o, vec3 d, vec3 h, float r, float lean, float shade, float y
         float t = max(enter, 0.0);
         if (enter <= leave && leave > 0.0 && t < hit_t) {
             // The rounded box lies inside the cut one, within a few millimetres of it: a few
-            // steps from where the ray enters the cut box reach it. A ray still short of it
-            // after them grazes it, and counts as a hit; one that leaves the cut box missed it.
+            // steps from where the ray enters the cut box reach it. The distance along a line
+            // to a convex shape falls to its least and rises after, so a ray whose distance
+            // rises, or that leaves the cut box, missed and covers its pixel by how near it
+            // came; one still closing in after the steps grazes it, and counts as a hit.
             float nearest = FAR;
             float at = t;
-            for (int i = 0; i < 4; i++) {
+            bool missed = false;
+            for (int i = 0; i < 8; i++) {
                 float g = round_box(o + d * t, h, r);
-                if (g < nearest) {
-                    nearest = g;
-                    at = t;
-                }
                 if (g < 0.25 * pixel * t) {
                     break;
                 }
+                if (g >= nearest) {
+                    missed = true;
+                    break;
+                }
+                nearest = g;
+                at = t;
                 t += g;
                 if (t > leave) {
+                    missed = true;
                     break;
                 }
             }
-            if (t <= leave) {
+            if (!missed) {
                 vec3 p = o + d * t;
                 hit_t = t;
                 hit_n = box_normal(p, h, r, lean);
@@ -209,9 +215,9 @@ void bevel_box(vec3 o, vec3 d, vec3 h, float r, float lean, float shade, float y
     if (gap >= foot) {
         return;
     }
-    gap = max(gap, (q.x + q.y - (h.x + h.y - b)) * S);
-    gap = max(gap, (q.x + q.z - (h.x + h.z - b)) * S);
-    gap = max(gap, (q.y + q.z - (h.y + h.z - b)) * S);
+    // Measured to the rounding, as a ray inside the cut box is, so the coverage falls off
+    // from the seat's own edge and not from the cut box's.
+    gap = round_box(p, h, r);
     float c = clamp(1.0 - gap / foot, 0.0, 1.0);
     if (c > edge_c) {
         edge_c = c;

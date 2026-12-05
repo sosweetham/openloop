@@ -6,7 +6,7 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use glow::HasContext;
 use openloop_protocol::{
     ClientTime, ControllerState, DeviceProfile, Fov, Haptics, Message, PROTOCOL_VERSION, Pose,
@@ -15,9 +15,10 @@ use openloop_protocol::{
 use openxr as xr;
 
 use crate::audio::{Audio, Granted};
-use crate::cinema::{Cinema, ScreenLayer};
+use crate::cinema::{Cinema, ScreenLayer, Seats};
 use crate::decoder::Decoder;
 use crate::egl::Egl;
+use crate::hall;
 use crate::media::{Assembler, Media, Playback, VISUALIZERS};
 use crate::menu::{self, Command, Menu, Shape, Status};
 use crate::net::{Event, Net, now_ns};
@@ -764,9 +765,13 @@ impl Headset {
             .replace(now)
             .map_or(0.0, |at| now.duration_since(at).as_secs_f32())
             .min(0.1);
-        let eyes = views.map(|view| Vec3::from_array(view.pose.position));
+        let eyes = hall::level_eyes(
+            &views.map(|view| Vec3::from_array(view.pose.position)),
+            Quat::from_array(views[0].pose.orientation),
+        );
         let menu_open = self.menu.panel().is_some();
-        self.cinema.follow_eyes(&eyes, dt, menu_open);
+        let seats = self.seats();
+        self.cinema.follow_eyes(&eyes, dt, menu_open, seats);
         let visualize = self.listen(dt);
         let theatre = self.theatre_shows(dt);
         let eased = ease(self.fade);
@@ -1001,25 +1006,45 @@ impl Headset {
         shows
     }
 
-    /// Fades the theatre in while a photo or a movie is on the screen and the wearer chose it,
-    /// and out after; the screen it surrounds, while it shows, and whether that screen is up this
-    /// frame. The stream and passthrough take its place, and a song's visualizer, which comes in
-    /// once the theatre has gone.
-    fn theatre_shows(&mut self, dt: f32) -> Option<(Layout, bool)> {
-        let now = self.cinema.layout().filter(|_| self.status.view.theatre());
-        if now.is_some() {
-            self.hall = now;
-        }
-        let wanted = now.is_some()
+    /// Whether the theatre comes in, or stays: a photo or a movie is on the screen, the wearer
+    /// chose it, and neither passthrough nor a song's visualizer, which comes in once the
+    /// theatre has gone, takes its place.
+    fn theatre_wanted(&self) -> bool {
+        self.status.view.theatre()
+            && self.cinema.layout().is_some()
             && self.song().is_none()
             && self.fade == 0.0
-            && self.passthrough.is_none();
-        let step = if wanted { dt } else { -dt } / FADE_S;
+            && self.passthrough.is_none()
+    }
+
+    /// What the theatre's seats are doing, for the screen to keep clear of them, as the frame
+    /// before left the fades.
+    fn seats(&self) -> Seats {
+        if self.shown.is_some() || self.passthrough.is_some() {
+            Seats::Gone
+        } else if self.theatre_wanted() {
+            Seats::Up
+        } else if self.theatre_fade > 0.0 {
+            Seats::Going
+        } else {
+            Seats::Gone
+        }
+    }
+
+    /// Fades the theatre in while it is wanted ([`Self::theatre_wanted`]) and out after; the
+    /// screen it surrounds, while it shows, and whether that screen is up this frame. The stream
+    /// and passthrough take its place.
+    fn theatre_shows(&mut self, dt: f32) -> Option<(Layout, bool)> {
+        let screen = self.cinema.layout();
+        if screen.is_some() {
+            self.hall = screen;
+        }
+        let step = if self.theatre_wanted() { dt } else { -dt } / FADE_S;
         self.theatre_fade = (self.theatre_fade + step).clamp(0.0, 1.0);
         let shows = self.theatre_fade > 0.0 && self.shown.is_none() && self.passthrough.is_none();
         self.hall
             .filter(|_| shows)
-            .map(|hall| (hall, now.is_some()))
+            .map(|hall| (hall, screen.is_some()))
     }
 
     /// The wearer's new choice of screen, shown at once and kept for the next run.
