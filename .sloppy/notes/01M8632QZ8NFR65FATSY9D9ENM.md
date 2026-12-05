@@ -34,7 +34,7 @@ appearance:
 
 One session's video and sound at a time: the session begun last is in front ([stage.rs](code:apps/openloopd/src/stage.rs#Stage)). `openloopd` puts each access unit's display time on the headset's clock, opens every stream with a `ServerHello` and a keyframe (asking the app for one through the session's keyframe-request counter when it must) and sends `StreamEnded` when that session ends or its app's connection dies ([stage.rs header](code:apps/openloopd/src/stage.rs#L1-L4), [docs/ARCHITECTURE.md § Today](code:docs/ARCHITECTURE.md#L746-L753)).
 
-A frame reaching `openloopd` more than half a second after its display time — the backlog of a stall — is dropped and the stream resumes at a keyframe ([STALE\_NS](code:apps/openloopd/src/stage.rs#STALE_NS)).
+A frame reaching `openloopd` more than half a second after both its display time and its encoding — the backlog of a stall on the way to the headset — is dropped and the stream resumes at a keyframe ([STALE\_NS](code:apps/openloopd/src/stage.rs#STALE_NS)). A frame the app ended late (an app stalled loading) is encoded late, is the newest picture, and goes on at once with the pose it was rendered for, so the stream needs no keyframe ([stale](code:apps/openloopd/src/stage.rs#stale)); the headset holds the last frame world-locked meanwhile and fades it after 1 s ([hold.rs](code:apps/quest/src/hold.rs)).
 
 ## Why
 

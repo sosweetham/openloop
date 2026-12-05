@@ -771,7 +771,11 @@ client with no Mac-side change.
 Pure Rust plus an `AndroidManifest.xml`: `NativeActivity` via `android-activity`, OpenXR
 through the Khronos Android loader, and `AMediaCodec` decoding into an `AImageReader` whose
 images GLES 3 samples through EGLImages, without copies. Each eye is drawn into a swapchain the
-size of the stream's eye, texel for texel (see [Video quality](#video-quality)). OpenLoop's menu is
+size of the stream's eye, texel for texel (see [Video quality](#video-quality)). While no new frame arrives,
+as when the app on the Mac stalls loading, the client keeps submitting the last one with the pose
+it was rendered for, so the headset's compositor keeps it world-locked and head tracking stays
+smooth; after 1 s it fades over 0.5 s to the waiting colour, and the next frame shows at once
+(`apps/quest/src/hold.rs`). OpenLoop's menu is
 a cylinder layer (a quad where the runtime lacks cylinders). The controller that last pulled its
 trigger points at it: a beam runs from that controller's aim pose to where the ray meets the
 panel (1.5 m into the room on a miss, stopped at the panel's surface so it never runs behind the
