@@ -18,6 +18,7 @@ use crate::audio::{Audio, Granted};
 use crate::cinema::{Cinema, ScreenLayer, Seats};
 use crate::decoder::Decoder;
 use crate::egl::Egl;
+use crate::gpu::Pass;
 use crate::hall;
 use crate::hold;
 use crate::media::{Assembler, Media, Playback, VISUALIZERS};
@@ -133,6 +134,80 @@ fn eye_swapchains(
         .collect()
 }
 
+/// The theatre's own swapchain for one eye at `size`, foveated by `foveation` where the runtime
+/// can (XR_FB_foveation): the eyes' swapchains carry the stream, which is never foveated.
+fn theatre_swapchain(
+    session: &xr::Session<xr::OpenGlEs>,
+    format: u32,
+    (width, height): (u32, u32),
+    foveation: Option<&xr::FoveationProfileFB>,
+) -> Result<Eye, xr::sys::Result> {
+    use xr::sys::Handle as _;
+    // XR_FB_foveation: on OpenGL ES the foveation is the driver's scaled bins
+    // (QCOM_texture_foveated), asked for when the swapchain is made.
+    let scaled_bins = xr::sys::SwapchainCreateInfoFoveationFB {
+        ty: xr::sys::SwapchainCreateInfoFoveationFB::TYPE,
+        next: std::ptr::null_mut(),
+        flags: xr::sys::SwapchainCreateFoveationFlagsFB::SCALED_BIN,
+    };
+    let create = |next: *const std::ffi::c_void| {
+        let info = xr::sys::SwapchainCreateInfo {
+            ty: xr::sys::SwapchainCreateInfo::TYPE,
+            next,
+            create_flags: xr::SwapchainCreateFlags::EMPTY,
+            usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT
+                | xr::SwapchainUsageFlags::SAMPLED,
+            format: i64::from(format),
+            sample_count: 1,
+            width,
+            height,
+            face_count: 1,
+            array_size: 1,
+            mip_count: 1,
+        };
+        let mut handle = xr::sys::Swapchain::NULL;
+        // SAFETY: `info` and the structure `next` points at, if any, live across the call.
+        let result = unsafe {
+            (session.instance().fp().create_swapchain)(session.as_raw(), &info, &mut handle)
+        };
+        if result.into_raw() < 0 {
+            return Err(result);
+        }
+        // SAFETY: a swapchain just made by this session, owned from here on.
+        Ok(unsafe { xr::Swapchain::from_raw(session.clone(), handle) })
+    };
+    let foveated = foveation.and_then(|profile| {
+        let swapchain = create((&raw const scaled_bins).cast())
+            .inspect_err(|e| log::warn!("theatre swapchain with foveation: {e}"))
+            .ok()?;
+        let update = session.instance().exts().fb_swapchain_update_state?;
+        let state = xr::sys::SwapchainStateFoveationFB {
+            ty: xr::sys::SwapchainStateFoveationFB::TYPE,
+            next: std::ptr::null_mut(),
+            flags: xr::sys::SwapchainStateFoveationFlagsFB::EMPTY,
+            profile: profile.as_raw(),
+        };
+        // SAFETY: a live swapchain, and a foveation state that lives across the call.
+        let result =
+            unsafe { (update.update_swapchain)(swapchain.as_raw(), (&raw const state).cast()) };
+        if result.into_raw() < 0 {
+            log::warn!("theatre swapchain foveation: {result}");
+        }
+        Some(swapchain)
+    });
+    let swapchain = match foveated {
+        Some(swapchain) => swapchain,
+        None => create(std::ptr::null())?,
+    };
+    let images = swapchain.enumerate_images()?;
+    Ok(Eye {
+        swapchain,
+        images,
+        width,
+        height,
+    })
+}
+
 struct Input {
     set: xr::ActionSet,
     hands: [xr::Path; 2],
@@ -156,6 +231,14 @@ pub struct Headset {
     format: u32,
     /// The largest eye swapchain the runtime takes.
     max_eye: (u32, u32),
+    /// The eye size the runtime recommends.
+    recommended_eye: (u32, u32),
+    /// The theatre's own swapchains, made when it first shows.
+    theatre_eyes: Option<Vec<Eye>>,
+    /// The theatre's swapchains could not be made: it draws into the eyes'.
+    theatre_eyes_refused: bool,
+    /// How the theatre's swapchains are foveated, where the runtime and driver can.
+    foveation: Option<xr::FoveationProfileFB>,
     filters: Filters,
     input: Input,
     menu: Menu,
@@ -294,6 +377,12 @@ impl Headset {
         extensions.fb_composition_layer_settings = available.fb_composition_layer_settings;
         extensions.meta_automatic_layer_filter =
             available.fb_composition_layer_settings && available.meta_automatic_layer_filter;
+        let foveation = available.fb_foveation
+            && available.fb_foveation_configuration
+            && available.fb_swapchain_update_state;
+        extensions.fb_foveation = foveation;
+        extensions.fb_foveation_configuration = foveation;
+        extensions.fb_swapchain_update_state = foveation;
         // OpenXR 1.1 makes LOCAL_FLOOR core; older runtimes get 1.0. The patch must be the
         // headers' own: Meta's runtime treats a low patch as a legacy app and switches on
         // compatibility behaviour, which disables STAGE among other things.
@@ -348,6 +437,10 @@ impl Headset {
         let config_views = instance.enumerate_view_configuration_views(system, VIEW_TYPE)?;
         let view = config_views[0];
         let max_eye = (view.max_image_rect_width, view.max_image_rect_height);
+        let recommended_eye = (
+            view.recommended_image_rect_width,
+            view.recommended_image_rect_height,
+        );
         let eyes = eye_swapchains(
             &session,
             format,
@@ -392,7 +485,25 @@ impl Headset {
         let screen_video = VideoTexture::new(&egl, &gl)?;
         let renderer = Renderer::new(gl)?;
         let visualizer = Visualizer::new(&renderer.gl)?;
-        let theatre = Theatre::new(&renderer.gl)?;
+        let theatre = Theatre::new(&renderer.gl, |name| egl.proc_address(name))?;
+        let foveation = (instance.exts().fb_foveation.is_some()
+            && renderer
+                .gl
+                .supported_extensions()
+                .contains("GL_QCOM_texture_foveated"))
+        .then(|| {
+            session.create_foveation_profile(Some(xr::FoveationLevelProfile {
+                level: xr::sys::FoveationLevelFB::MEDIUM,
+                vertical_offset: 0.0,
+                dynamic: xr::sys::FoveationDynamicFB::DISABLED,
+            }))
+        })
+        .and_then(|profile| {
+            profile
+                .inspect_err(|e| log::warn!("foveation profile: {e}"))
+                .ok()
+        });
+        log::info!("theatre foveated: {}", foveation.is_some());
         let curves = instance.exts().khr_composition_layer_cylinder.is_some();
         let mut cinema = Cinema::new(&session, &renderer, screen_video, format, curves)?;
         let screen_file = data.as_ref().map(|dir| dir.join(SCREEN_FILE));
@@ -448,6 +559,10 @@ impl Headset {
             eyes,
             format,
             max_eye,
+            recommended_eye,
+            theatre_eyes: None,
+            theatre_eyes_refused: false,
+            foveation,
             filters,
             input,
             menu: Menu::new(shape),
@@ -804,6 +919,8 @@ impl Headset {
         let eased = ease(self.fade);
         let theatre_fade = ease(self.theatre_fade);
         let glow = self.cinema.glow();
+        let house = self.cinema.house();
+        let own_eyes = theatre.is_some() && self.theatre_eyes();
         let scene = Scene {
             mode: self.scene.0,
             time: self.started.elapsed().as_secs_f32() % SCENE_TIME_S,
@@ -811,7 +928,11 @@ impl Headset {
             palette: self.scene.1,
             fade: eased,
         };
-        for (index, eye) in self.eyes.iter_mut().enumerate() {
+        let drawn = match self.theatre_eyes.as_mut() {
+            Some(eyes) if own_eyes => eyes,
+            _ => &mut self.eyes,
+        };
+        for (index, eye) in drawn.iter_mut().enumerate() {
             let image = eye.swapchain.acquire_image()?;
             eye.swapchain.wait_image(xr::Duration::INFINITE)?;
             let target = eye.images[image as usize];
@@ -829,16 +950,19 @@ impl Headset {
             } else if self.shown.is_some() {
                 self.renderer.placeholder(target, eye.width, eye.height);
             } else if let Some((hall, up)) = &theatre {
-                self.theatre.draw(
-                    &self.renderer,
-                    target,
-                    size,
-                    &views[index],
-                    hall,
-                    *up,
-                    glow,
-                    theatre_fade,
-                );
+                self.renderer.timed(Pass::Theatre, || {
+                    self.theatre.draw(
+                        &self.renderer,
+                        target,
+                        size,
+                        &views[index],
+                        hall,
+                        *up,
+                        glow,
+                        theatre_fade,
+                        house,
+                    )
+                });
             } else if visualize {
                 self.visualizer
                     .draw(&self.renderer, target, size, &views[index], &scene);
@@ -847,17 +971,19 @@ impl Headset {
             }
             eye.swapchain.release_image()?;
         }
-        let projection: Vec<_> = self
-            .eyes
+        self.renderer.frame_timers();
+        let drawn = match &self.theatre_eyes {
+            Some(eyes) if own_eyes => eyes,
+            _ => &self.eyes,
+        };
+        let projection: Vec<_> = drawn
             .iter()
             .zip(&views)
             .map(|(eye, view)| {
                 let full = (eye.width, eye.height);
                 let (width, height) = match (self.shown, &theatre) {
-                    (Some(_), _) => full,
-                    (None, Some(_)) => Theatre::extent(full),
                     (None, None) if visualize => Visualizer::extent(full),
-                    (None, None) => full,
+                    _ => full,
                 };
                 xr::CompositionLayerProjectionView::new()
                     .pose(posef(&view.pose))
@@ -1003,6 +1129,29 @@ impl Headset {
             }
             ended => ended,
         }
+    }
+
+    /// Makes the theatre's swapchains the first time it shows; whether it has them.
+    fn theatre_eyes(&mut self) -> bool {
+        if self.theatre_eyes.is_none() && !self.theatre_eyes_refused {
+            let size = Theatre::size(self.recommended_eye);
+            let made: Result<Vec<_>, _> = (0..2)
+                .map(|_| {
+                    theatre_swapchain(&self.session, self.format, size, self.foveation.as_ref())
+                })
+                .collect();
+            match made {
+                Ok(eyes) => {
+                    log::info!("theatre swapchains {}x{}", size.0, size.1);
+                    self.theatre_eyes = Some(eyes);
+                }
+                Err(e) => {
+                    log::error!("theatre swapchains: {e}; drawing into the eyes'");
+                    self.theatre_eyes_refused = true;
+                }
+            }
+        }
+        self.theatre_eyes.is_some()
     }
 
     /// The song playing, while one plays and a visualizer is chosen.

@@ -1,6 +1,9 @@
+use std::cell::RefCell;
 use std::num::NonZeroU32;
 
 use glow::HasContext;
+
+use crate::gpu::{Pass, Timers};
 
 const GL_TEXTURE_EXTERNAL_OES: u32 = 0x8D65;
 
@@ -109,6 +112,7 @@ pub struct Renderer {
     step: Option<glow::UniformLocation>,
     taps: Option<glow::UniformLocation>,
     hold: Option<glow::UniformLocation>,
+    timers: Option<RefCell<Timers>>,
 }
 
 impl Renderer {
@@ -124,6 +128,7 @@ impl Renderer {
             let step = gl.get_uniform_location(program, "u_step");
             let taps = gl.get_uniform_location(program, "u_taps");
             let hold = gl.get_uniform_location(program, "u_hold");
+            let timers = Timers::new(&gl).map(RefCell::new);
             Ok(Self {
                 gl,
                 framebuffer,
@@ -135,7 +140,29 @@ impl Renderer {
                 step,
                 taps,
                 hold,
+                timers,
             })
+        }
+    }
+
+    /// Runs `draw`, timing what it asks of the GPU as `pass` (`crate::gpu`). `draw` times
+    /// nothing itself.
+    pub fn timed<T>(&self, pass: Pass, draw: impl FnOnce() -> T) -> T {
+        let begun = self
+            .timers
+            .as_ref()
+            .is_some_and(|t| t.borrow_mut().begin(&self.gl, pass));
+        let out = draw();
+        if let Some(timers) = self.timers.as_ref().filter(|_| begun) {
+            timers.borrow_mut().end(&self.gl);
+        }
+        out
+    }
+
+    /// Once a display frame: see [`Timers::frame`].
+    pub fn frame_timers(&self) {
+        if let Some(timers) = &self.timers {
+            timers.borrow_mut().frame(&self.gl);
         }
     }
 

@@ -15,6 +15,8 @@ mod decoder;
 mod device;
 #[cfg(target_os = "android")]
 mod egl;
+#[cfg(target_os = "android")]
+mod gpu;
 mod hall;
 #[cfg(target_os = "android")]
 mod headset;

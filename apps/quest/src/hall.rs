@@ -1,10 +1,14 @@
 //! The cinema hall the theatre environment draws around the screen (docs/ARCHITECTURE.md
 //! § Media): its walls, its stepped rows of seats and its floor, laid out from the screen and the
 //! wearer's eyes, and how far the screen rises to stay clear of the seats from where the eyes are
-//! now. The hall's frame is the screen's: the wearer's eyes at x = z = 0, the screen ahead down
-//! -z, the tracking space's floor at y = 0. Free of Android, so its tests run on the host.
+//! now; and the meshes the theatre draws of it. The hall's frame is the screen's: the wearer's
+//! eyes at x = z = 0, the screen ahead down -z, the tracking space's floor at y = 0. Free of
+//! Android, so its tests run on the host.
 
-use glam::{Quat, Vec3};
+use std::f32::consts::{FRAC_PI_4, TAU};
+
+use glam::{Mat4, Quat, Vec3, Vec4};
+use openloop_protocol::Pose;
 
 use crate::screen::Layout;
 
@@ -249,8 +253,7 @@ fn lowest_sight(screen: &Layout, eye: Vec3, z: f32, reach: f32, gap: f32) -> f32
         .fold(f32::INFINITY, f32::min)
 }
 
-/// The tracking space's `point` in the hall of `screen`, as `theatre.frag` takes it from
-/// `u_place`.
+/// The tracking space's `point` in the hall of `screen`: [`Mesh::to_tracking`] the other way.
 pub fn to_hall(screen: &Layout, point: Vec3) -> Vec3 {
     let [x, _, z] = screen.anchor.position;
     let forward = screen.forward();
@@ -387,12 +390,8 @@ impl Lift {
 /// What `theatre.frag` is told of the screen and its hall.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Uniforms {
-    /// `u_place`: the hall's origin's x and z, and its forward's x and z.
-    pub place: [f32; 4],
     /// `u_screen`: width, height, the middle's height, distance.
     pub screen: [f32; 4],
-    /// `u_radius`: 0 for a flat screen.
-    pub radius: f32,
     /// `u_room`: the side walls' x, the ceiling's y, the back wall's z, the front wall's z.
     pub room: [f32; 4],
     /// `u_floor`: the wearer's row's floor, each row's rise ahead and behind, the pit's floor.
@@ -405,13 +404,9 @@ impl Uniforms {
     /// The hall laid out for `screen` as it was placed, around the screen where it stands now.
     pub fn new(screen: &Layout) -> Self {
         let hall = Hall::new(screen);
-        let [x, _, z] = screen.anchor.position;
-        let forward = screen.forward();
         let (width, height) = screen.size_m;
         Self {
-            place: [x, z, forward.x, forward.z],
             screen: [width, height, screen.middle_y, screen.distance_m],
-            radius: screen.radius_m.unwrap_or(0.0),
             room: [hall.half_width_m, hall.ceiling_y, hall.back_z, hall.front_z],
             floor: [hall.floor_y, hall.rise_m, hall.rise_behind_m, hall.pit_y],
             seats: [hall.rows_ahead as f32, hall.seats_half_width_m],
@@ -422,6 +417,554 @@ impl Uniforms {
 /// How far ahead of the wearer row `row` sits.
 pub fn row_z(row: u32) -> f32 {
     row as f32 * PITCH_M
+}
+
+/// What a triangle of the hall is, for `theatre.frag` to shade it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Material {
+    Seat,
+    /// A row's floor, the pit's, or the floor behind the last row.
+    Floor,
+    /// The face of a step between two rows' floors.
+    Riser,
+    /// The side walls.
+    Wall,
+    /// The folded drapes along the side walls by the screen.
+    Drape,
+    Ceiling,
+    BackWall,
+    /// The velvet wall behind the screen.
+    FrontWall,
+    /// Where the screen's layer shows through: the hall is clear there.
+    Screen,
+}
+
+impl Material {
+    const ALL: [Self; 9] = [
+        Self::Seat,
+        Self::Floor,
+        Self::Riser,
+        Self::Wall,
+        Self::Drape,
+        Self::Ceiling,
+        Self::BackWall,
+        Self::FrontWall,
+        Self::Screen,
+    ];
+
+    fn glsl_name(self) -> &'static str {
+        match self {
+            Self::Seat => "SEAT",
+            Self::Floor => "FLOOR",
+            Self::Riser => "RISER",
+            Self::Wall => "WALL",
+            Self::Drape => "DRAPE",
+            Self::Ceiling => "CEILING",
+            Self::BackWall => "BACK_WALL",
+            Self::FrontWall => "FRONT_WALL",
+            Self::Screen => "SCREEN",
+        }
+    }
+}
+
+/// The layout's numbers and the materials as `theatre.frag` names them, for `theatre.rs` to put
+/// in front of it.
+pub fn shader_constants() -> String {
+    let mut out = format!(
+        "const float PITCH = {PITCH_M:?};\nconst float ROWS_BEHIND = {:?};\nconst float SEAT_W = \
+         {SEAT_W_M:?};\nconst float SEAT_BACK = {SEAT_BACK_M:?};\n",
+        ROWS_BEHIND as f32
+    );
+    for material in Material::ALL {
+        out += &format!(
+            "const int {} = {};\n",
+            material.glsl_name(),
+            material as i32
+        );
+    }
+    out
+}
+
+/// One corner of the hall's triangles, in the hall's frame, as `theatre.vert` reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct Vertex {
+    pub position: [f32; 3],
+    /// Of unit length.
+    pub normal: [f32; 3],
+    /// The [`Material`], the row whose floor it stands on (for a riser, the row above it), and
+    /// how much of the light it takes.
+    pub info: [f32; 3],
+}
+
+/// A seat's parts, from the middle of its place on its row's floor: x across, y up, z from the
+/// backs' plane, the seat facing -z. `theatre.frag` takes the 0.45..1 of the light by height.
+struct Part {
+    middle: Vec3,
+    half: Vec3,
+    round: f32,
+    shade: f32,
+    /// Leans away from the one sitting, sheared back with height.
+    leans: bool,
+    /// Steps of each rounded edge's quarter turn.
+    steps: u32,
+}
+
+/// The back's middle stands this high; its frame shears back [`LEAN`] per metre from
+/// [`LEAN_FROM_M`] up.
+const BACK: Part = Part {
+    middle: Vec3::new(0.0, 0.68, 0.0),
+    half: Vec3::new(BACK_HALF_W_M, SEAT_TOP_M - 0.68, 0.055),
+    round: 0.05,
+    shade: 1.0,
+    leans: true,
+    steps: 2,
+};
+const CUSHION: Part = Part {
+    middle: Vec3::new(0.0, 0.42, -0.27),
+    half: Vec3::new(0.24, 0.07, 0.22),
+    round: 0.05,
+    shade: 1.0,
+    leans: false,
+    steps: 2,
+};
+const BASE: Part = Part {
+    middle: Vec3::new(0.0, 0.18, -0.2),
+    half: Vec3::new(0.2, 0.17, 0.13),
+    round: 0.02,
+    shade: 0.6,
+    leans: false,
+    steps: 1,
+};
+/// Between two seats, shared by both; its x is the seats' boundary.
+const ARM: Part = Part {
+    middle: Vec3::new(0.0, 0.33, -0.2),
+    half: Vec3::new(0.032, 0.31, 0.25),
+    round: 0.025,
+    shade: 0.85,
+    leans: false,
+    steps: 2,
+};
+const LEAN: f32 = 0.14;
+const LEAN_FROM_M: f32 = 0.42;
+
+/// The drapes hang from the front wall this far along the side walls.
+const DRAPE_M: f32 = 3.0;
+/// From one fold of a drape to the next, and how deep its folds go off the wall.
+const FOLD_M: f32 = 0.42;
+const FOLD_DEPTH_M: (f32, f32) = (0.03, 0.11);
+const FOLD_STEPS: u32 = 12;
+/// A curved screen's edge is cut into chords at most this angle apart.
+const SCREEN_STEP_RAD: f32 = 0.02;
+
+/// What the mesh of a screen's hall depends on: a screen that only rises keeps its hall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshKey {
+    hall: Hall,
+    size_m: (f32, f32),
+    distance_m: f32,
+    middle_y: f32,
+    radius_m: Option<f32>,
+}
+
+impl MeshKey {
+    pub fn new(screen: &Layout) -> Self {
+        let placed = screen.placed();
+        Self {
+            hall: Hall::new(&placed),
+            size_m: placed.size_m,
+            distance_m: placed.distance_m,
+            middle_y: placed.middle_y,
+            radius_m: placed.radius_m,
+        }
+    }
+}
+
+/// The hall's triangles in its own frame: seats, floor and walls, then the screen's, which
+/// stand where it was placed and rise with it.
+#[derive(Debug, Default)]
+pub struct Mesh {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    /// `indices[..hall_indices]` are the hall's; the rest are the screen's.
+    pub hall_indices: usize,
+}
+
+impl Mesh {
+    /// The hall laid out for `screen` as it was placed.
+    pub fn new(screen: &Layout) -> Self {
+        let placed = screen.placed();
+        let hall = Hall::new(&placed);
+        let mut mesh = Self::default();
+        // Nearest first, as near as a fixed order can be, so that what stands behind is hidden
+        // before it is shaded.
+        mesh.seats(&hall);
+        mesh.floor(&hall);
+        mesh.drapes(&hall);
+        mesh.room(&hall);
+        mesh.hall_indices = mesh.indices.len();
+        mesh.screen(&placed);
+        mesh
+    }
+
+    /// `x` across `-last..=last` seats from the middle.
+    pub fn seats_in_a_row(hall: &Hall) -> i32 {
+        (hall.seats_half_width_m / SEAT_W_M).floor() as i32
+    }
+
+    fn seats(&mut self, hall: &Hall) {
+        let last = Self::seats_in_a_row(hall);
+        for row in -(hall.rows_ahead as i32)..=ROWS_BEHIND as i32 {
+            let place = Vec3::new(0.0, hall.level(row), row as f32 * PITCH_M + SEAT_BACK_M);
+            for seat in -last..=last {
+                let at = place + Vec3::X * seat as f32 * SEAT_W_M;
+                // The wearer's own seat is where they are; only its arms stand.
+                if row != 0 || seat != 0 {
+                    for part in [&BACK, &CUSHION, &BASE] {
+                        self.part(part, at, row);
+                    }
+                }
+            }
+            for arm in -last - 1..=last {
+                let at = place + Vec3::X * (arm as f32 + 0.5) * SEAT_W_M;
+                self.part(&ARM, at, row);
+            }
+        }
+    }
+
+    /// `part` of the seat whose place is `at` on row `row`'s floor: a box rounded by
+    /// `part.round`, the sum of its inner box and a sphere, whose faces are each a grid. Along
+    /// each of a face's two axes the grid runs around the rounding from 45 degrees to the face,
+    /// across it, and on to 45 degrees past it, where the next face takes over.
+    fn part(&mut self, part: &Part, at: Vec3, row: i32) {
+        let inner = part.half - Vec3::splat(part.round);
+        let steps = part.steps;
+        let edge: Vec<(f32, f32)> = (0..=steps)
+            .map(|k| (-1.0, -(FRAC_PI_4 * (steps - k) as f32 / steps as f32).tan()))
+            .chain((0..=steps).map(|k| (1.0, (FRAC_PI_4 * k as f32 / steps as f32).tan())))
+            .collect();
+        let n = edge.len();
+        let info = [Material::Seat as i32 as f32, row as f32, part.shade];
+        for axis in 0..3 {
+            for side in [-1.0f32, 1.0] {
+                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                let first = self.vertices.len() as u32;
+                for &(side_v, along_v) in &edge {
+                    for &(side_u, along_u) in &edge {
+                        let mut towards = Vec3::ZERO;
+                        towards[axis] = side;
+                        towards[u] = along_u;
+                        towards[v] = along_v;
+                        let normal = towards.normalize();
+                        let mut corner = Vec3::ZERO;
+                        corner[axis] = side * inner[axis];
+                        corner[u] = side_u * inner[u];
+                        corner[v] = side_v * inner[v];
+                        let mut p = part.middle + corner + normal * part.round;
+                        let mut normal = normal;
+                        if part.leans {
+                            p.z += (p.y - LEAN_FROM_M) * LEAN;
+                            normal = Vec3::new(normal.x, normal.y - LEAN * normal.z, normal.z)
+                                .normalize();
+                        }
+                        self.vertices.push(Vertex {
+                            position: (at + p).to_array(),
+                            normal: normal.to_array(),
+                            info,
+                        });
+                    }
+                }
+                for j in 0..n - 1 {
+                    for i in 0..n - 1 {
+                        let k = |i: usize, j: usize| first + (j * n + i) as u32;
+                        self.quad([k(i, j), k(i + 1, j), k(i + 1, j + 1), k(i, j + 1)]);
+                    }
+                }
+            }
+        }
+    }
+
+    fn floor(&mut self, hall: &Hall) {
+        let pit = -(hall.rows_ahead as i32) - 1;
+        let behind = ROWS_BEHIND as i32;
+        let x = hall.half_width_m;
+        for row in pit..=behind {
+            let y = hall.level(row);
+            let front = if row == pit {
+                hall.front_z
+            } else {
+                (row as f32 - 0.5) * PITCH_M
+            };
+            let back = if row == behind {
+                hall.back_z
+            } else {
+                (row as f32 + 0.5) * PITCH_M
+            };
+            self.rectangle(
+                [
+                    Vec3::new(-x, y, front),
+                    Vec3::new(x, y, front),
+                    Vec3::new(x, y, back),
+                    Vec3::new(-x, y, back),
+                ],
+                Vec3::Y,
+                [Material::Floor as i32 as f32, row as f32, 1.0],
+            );
+            let above = hall.level(row + 1);
+            if row < behind && above > y + 1e-4 {
+                self.rectangle(
+                    [
+                        Vec3::new(-x, y, back),
+                        Vec3::new(x, y, back),
+                        Vec3::new(x, above, back),
+                        Vec3::new(-x, above, back),
+                    ],
+                    Vec3::NEG_Z,
+                    [Material::Riser as i32 as f32, (row + 1) as f32, 1.0],
+                );
+            }
+        }
+    }
+
+    /// The walls and the ceiling, each from the lowest floor, which hides what is below it.
+    fn room(&mut self, hall: &Hall) {
+        let (x, top, low) = (hall.half_width_m, hall.ceiling_y, hall.pit_y);
+        let (front, back) = (hall.front_z, hall.back_z);
+        let info = |material: Material| [material as i32 as f32, 0.0, 1.0];
+        for side in [-1.0, 1.0] {
+            self.rectangle(
+                [
+                    Vec3::new(side * x, low, front),
+                    Vec3::new(side * x, low, back),
+                    Vec3::new(side * x, top, back),
+                    Vec3::new(side * x, top, front),
+                ],
+                Vec3::X * -side,
+                info(Material::Wall),
+            );
+        }
+        self.rectangle(
+            [
+                Vec3::new(-x, top, front),
+                Vec3::new(x, top, front),
+                Vec3::new(x, top, back),
+                Vec3::new(-x, top, back),
+            ],
+            Vec3::NEG_Y,
+            info(Material::Ceiling),
+        );
+        let back_floor = hall.level(ROWS_BEHIND as i32);
+        self.rectangle(
+            [
+                Vec3::new(-x, back_floor, back),
+                Vec3::new(x, back_floor, back),
+                Vec3::new(x, top, back),
+                Vec3::new(-x, top, back),
+            ],
+            Vec3::NEG_Z,
+            info(Material::BackWall),
+        );
+        self.rectangle(
+            [
+                Vec3::new(-x, low, front),
+                Vec3::new(x, low, front),
+                Vec3::new(x, top, front),
+                Vec3::new(-x, top, front),
+            ],
+            Vec3::Z,
+            info(Material::FrontWall),
+        );
+    }
+
+    /// A drape down each side wall from the front wall, its folds standing off the wall by
+    /// `depth(z)`, and the drape's edge where it ends.
+    fn drapes(&mut self, hall: &Hall) {
+        let (low, top) = (hall.pit_y, hall.ceiling_y);
+        let (mean, swing) = (
+            (FOLD_DEPTH_M.0 + FOLD_DEPTH_M.1) / 2.0,
+            (FOLD_DEPTH_M.1 - FOLD_DEPTH_M.0) / 2.0,
+        );
+        let k = TAU / FOLD_M;
+        let depth = |s: f32| mean + swing * (s * k).sin();
+        let slope = |s: f32| swing * k * (s * k).cos();
+        let steps = (DRAPE_M / FOLD_M * FOLD_STEPS as f32).ceil() as u32;
+        let info = [Material::Drape as i32 as f32, 0.0, 1.0];
+        for side in [-1.0f32, 1.0] {
+            let wall = side * hall.half_width_m;
+            let first = self.vertices.len() as u32;
+            for i in 0..=steps {
+                let s = DRAPE_M * i as f32 / steps as f32;
+                let x = wall - side * depth(s);
+                let normal = Vec3::new(-side, 0.0, -slope(s)).normalize();
+                for y in [low, top] {
+                    self.vertices.push(Vertex {
+                        position: [x, y, hall.front_z + s],
+                        normal: normal.to_array(),
+                        info,
+                    });
+                }
+            }
+            for i in 0..steps {
+                let k = |i: u32, high: u32| first + 2 * i + high;
+                self.quad([k(i, 0), k(i + 1, 0), k(i + 1, 1), k(i, 1)]);
+            }
+            let end = hall.front_z + DRAPE_M;
+            let x = wall - side * depth(DRAPE_M);
+            self.rectangle(
+                [
+                    Vec3::new(wall, low, end),
+                    Vec3::new(x, low, end),
+                    Vec3::new(x, top, end),
+                    Vec3::new(wall, top, end),
+                ],
+                Vec3::Z,
+                info,
+            );
+        }
+    }
+
+    /// The screen as it was placed: its quad, or its cylinder cut into chords.
+    fn screen(&mut self, screen: &Layout) {
+        let (width, height) = screen.size_m;
+        let (low, high) = (
+            screen.middle_y - height / 2.0,
+            screen.middle_y + height / 2.0,
+        );
+        let info = [Material::Screen as i32 as f32, 0.0, 1.0];
+        let first = self.vertices.len() as u32;
+        let columns = match screen.radius_m {
+            Some(radius) => {
+                let angle = width / radius;
+                let steps = (angle / SCREEN_STEP_RAD).ceil().max(1.0) as u32;
+                (0..=steps)
+                    .map(|i| {
+                        let a = angle * (i as f32 / steps as f32 - 0.5);
+                        let (sin, cos) = a.sin_cos();
+                        let at =
+                            Vec3::new(radius * sin, 0.0, -screen.distance_m + radius * (1.0 - cos));
+                        (at, Vec3::new(-sin, 0.0, cos))
+                    })
+                    .collect::<Vec<_>>()
+            }
+            None => [-0.5, 0.5]
+                .map(|s| (Vec3::new(s * width, 0.0, -screen.distance_m), Vec3::Z))
+                .to_vec(),
+        };
+        for &(at, normal) in &columns {
+            for y in [low, high] {
+                self.vertices.push(Vertex {
+                    position: [at.x, y, at.z],
+                    normal: normal.to_array(),
+                    info,
+                });
+            }
+        }
+        for i in 0..columns.len() as u32 - 1 {
+            let k = |i: u32, high: u32| first + 2 * i + high;
+            self.quad([k(i, 0), k(i + 1, 0), k(i + 1, 1), k(i, 1)]);
+        }
+    }
+
+    /// A rectangle, `corners` in order around it, facing `normal`.
+    fn rectangle(&mut self, corners: [Vec3; 4], normal: Vec3, info: [f32; 3]) {
+        let first = self.vertices.len() as u32;
+        for corner in corners {
+            self.vertices.push(Vertex {
+                position: corner.to_array(),
+                normal: normal.to_array(),
+                info,
+            });
+        }
+        self.quad([first, first + 1, first + 2, first + 3]);
+    }
+
+    /// Two triangles over the quad `k`, in order around it, each wound counter-clockwise as seen
+    /// from the side its vertices' normals face, so that the back faces can be culled.
+    fn quad(&mut self, k: [u32; 4]) {
+        for [a, b, c] in [[k[0], k[1], k[2]], [k[0], k[2], k[3]]] {
+            let at = |i: u32| Vec3::from_array(self.vertices[i as usize].position);
+            let facing = |i: u32| Vec3::from_array(self.vertices[i as usize].normal);
+            let turn = (at(b) - at(a)).cross(at(c) - at(a));
+            if turn.length_squared() < 1e-14 {
+                continue;
+            }
+            if turn.dot(facing(a) + facing(b) + facing(c)) >= 0.0 {
+                self.indices.extend([a, b, c]);
+            } else {
+                self.indices.extend([a, c, b]);
+            }
+        }
+    }
+
+    /// The hall's frame to the tracking space, for `screen` where it was placed, column-major:
+    /// the hall's x is the wearer's right, its y up, its z back from the screen, its origin on the
+    /// tracking space's floor under the eyes.
+    pub fn to_tracking(screen: &Layout) -> [f32; 16] {
+        let forward = screen.forward();
+        let right = Vec3::new(-forward.z, 0.0, forward.x);
+        let [x, _, z] = screen.anchor.position;
+        [
+            right.x, 0.0, right.z, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            -forward.x, 0.0, -forward.z, 0.0, //
+            x, 0.0, z, 1.0,
+        ]
+    }
+}
+
+/// The nearest the hall is drawn to the eye: nearer than the arms of the wearer's own seat.
+const NEAR_M: f32 = 0.05;
+
+/// From the hall's frame of `screen` to the clip space of an eye at `pose` whose field of view
+/// has the tangents `[left, right, down, up]`, column-major as GL takes it, from [`NEAR_M`] out
+/// to no far plane.
+pub fn eye_clip(screen: &Layout, pose: &Pose, [left, right, down, up]: [f32; 4]) -> [f32; 16] {
+    let (width, height) = (right - left, up - down);
+    let projection = Mat4::from_cols(
+        Vec4::new(2.0 / width, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, 2.0 / height, 0.0, 0.0),
+        Vec4::new((right + left) / width, (up + down) / height, -1.0, -1.0),
+        Vec4::new(0.0, 0.0, -2.0 * NEAR_M, 0.0),
+    );
+    let eye = Mat4::from_rotation_translation(
+        Quat::from_array(pose.orientation),
+        Vec3::from_array(pose.position),
+    );
+    let hall = Mat4::from_cols_array(&Mesh::to_tracking(screen));
+    (projection * eye.inverse() * hall).to_cols_array()
+}
+
+/// What `theatre.frag` is lit by from the screen where it is now, in the hall's frame: each third
+/// of the picture as a rectangular light, its middle and the way it faces, and the area of each.
+pub fn screen_lights(screen: &Layout) -> ([[f32; 4]; 3], [[f32; 4]; 3]) {
+    let (width, height) = screen.size_m;
+    let third = width / 3.0;
+    let area = third * height;
+    let mut at = [[0.0; 4]; 3];
+    let mut facing = [[0.0; 4]; 3];
+    for i in 0..3 {
+        let k = i as f32 - 1.0;
+        let (p, n) = match screen.radius_m {
+            Some(radius) => {
+                let (sin, cos) = (k * third / radius).sin_cos();
+                (
+                    Vec3::new(
+                        radius * sin,
+                        screen.middle_y,
+                        -screen.distance_m + radius - radius * cos,
+                    ),
+                    Vec3::new(-sin, 0.0, cos),
+                )
+            }
+            None => (
+                Vec3::new(k * third, screen.middle_y, -screen.distance_m),
+                Vec3::Z,
+            ),
+        };
+        at[i] = [p.x, p.y, p.z, area];
+        facing[i] = [n.x, n.y, n.z, 0.0];
+    }
+    (at, facing)
 }
 
 #[cfg(test)]
@@ -723,6 +1266,242 @@ mod tests {
         );
         let small = Hall::new(&screen_at(1.2, 0, 0));
         assert_eq!(small.rows_ahead, 0, "a small screen is a screening room's");
+    }
+
+    fn triangles(mesh: &Mesh) -> impl Iterator<Item = [&Vertex; 3]> {
+        mesh.indices
+            .chunks_exact(3)
+            .map(|t| [0, 1, 2].map(|i| &mesh.vertices[t[i] as usize]))
+    }
+
+    fn material(v: &Vertex) -> f32 {
+        v.info[0]
+    }
+
+    #[test]
+    fn every_triangle_of_the_hall_has_area_and_faces_the_way_its_normals_do() {
+        for size in 0..SIZES.len() {
+            for curve in 0..CURVES.len() {
+                let mesh = Mesh::new(&screen_at(1.2, size, curve));
+                assert_eq!(mesh.indices.len() % 3, 0);
+                assert!(
+                    mesh.indices
+                        .iter()
+                        .all(|&i| (i as usize) < mesh.vertices.len())
+                );
+                for [a, b, c] in triangles(&mesh) {
+                    let p = [a, b, c].map(|v| Vec3::from_array(v.position));
+                    let turn = (p[1] - p[0]).cross(p[2] - p[0]);
+                    assert!(turn.length() > 1e-9, "size {size} curve {curve}: {p:?}");
+                    for v in [a, b, c] {
+                        let normal = Vec3::from_array(v.normal);
+                        assert!((normal.length() - 1.0).abs() < 1e-4);
+                        // Within a rounded edge the normals turn by a step across a triangle.
+                        assert!(turn.normalize().dot(normal) > 0.5, "{p:?} {normal}");
+                    }
+                    assert!(material(a) == material(b) && material(b) == material(c));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_hall_stands_within_its_walls_and_the_screen_where_it_was_placed() {
+        for eyes in [1.05, 1.6] {
+            for size in 0..SIZES.len() {
+                for curve in 0..CURVES.len() {
+                    let screen = screen_at(eyes, size, curve);
+                    let hall = Hall::new(&screen);
+                    let mesh = Mesh::new(&screen);
+                    let screen_material = Material::Screen as i32 as f32;
+                    let (inside, on_screen): (Vec<&Vertex>, Vec<&Vertex>) = mesh
+                        .vertices
+                        .iter()
+                        .partition(|v| material(v) != screen_material);
+                    for v in inside {
+                        let [x, y, z] = v.position;
+                        assert!(x.abs() <= hall.half_width_m + 1e-4, "{v:?}");
+                        assert!((hall.pit_y - 1e-4..=hall.ceiling_y + 1e-4).contains(&y));
+                        assert!((hall.front_z - 1e-4..=hall.back_z + 1e-4).contains(&z));
+                    }
+                    let (width, height) = screen.size_m;
+                    let mut across = (f32::INFINITY, f32::NEG_INFINITY);
+                    for v in &on_screen {
+                        let p = Vec3::from_array(v.position);
+                        assert!((p.y - screen.middle_y).abs() <= height / 2.0 + 1e-4);
+                        match screen.radius_m {
+                            Some(r) => {
+                                let centre = Vec3::new(0.0, p.y, r - screen.distance_m);
+                                assert!((p.distance(centre) - r).abs() < 1e-3, "{p}");
+                                let angle = p.x.atan2(centre.z - p.z) * r;
+                                across = (across.0.min(angle), across.1.max(angle));
+                            }
+                            None => {
+                                assert!((p.z + screen.distance_m).abs() < 1e-5);
+                                across = (across.0.min(p.x), across.1.max(p.x));
+                            }
+                        }
+                    }
+                    assert!((across.0 + width / 2.0).abs() < 1e-3, "{across:?} {width}");
+                    assert!((across.1 - width / 2.0).abs() < 1e-3);
+                    let hall_triangles = mesh.indices[..mesh.hall_indices].chunks(3);
+                    assert!(
+                        hall_triangles
+                            .flatten()
+                            .all(|&i| { material(&mesh.vertices[i as usize]) != screen_material })
+                    );
+                    assert!(
+                        mesh.indices[mesh.hall_indices..]
+                            .iter()
+                            .all(|&i| material(&mesh.vertices[i as usize]) == screen_material)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_seats_stand_in_the_rows_the_lift_keeps_clear_of() {
+        for size in 0..SIZES.len() {
+            for curve in 0..CURVES.len() {
+                let screen = screen_at(1.2, size, curve);
+                let hall = Hall::new(&screen);
+                let mesh = Mesh::new(&screen);
+                let last = Mesh::seats_in_a_row(&hall);
+                let seat_material = Material::Seat as i32 as f32;
+                let seats: Vec<_> = mesh
+                    .vertices
+                    .iter()
+                    .filter(|v| material(v) == seat_material)
+                    .collect();
+                for row in -(hall.rows_ahead as i32)..=ROWS_BEHIND as i32 {
+                    let floor = hall.level(row);
+                    let backs = row as f32 * PITCH_M + SEAT_BACK_M;
+                    for seat in -last..=last {
+                        let x = seat as f32 * SEAT_W_M;
+                        let own: Vec<_> = seats
+                            .iter()
+                            .filter(|v| v.info[1] == row as f32)
+                            .filter(|v| (v.position[0] - x).abs() < SEAT_W_M / 2.0 - 0.04)
+                            .collect();
+                        let top = own.iter().map(|v| v.position[1]).fold(f32::MIN, f32::max);
+                        let bottom = own.iter().map(|v| v.position[1]).fold(f32::MAX, f32::min);
+                        assert!(bottom >= floor - 1e-4, "on its floor");
+                        if row == 0 && seat == 0 {
+                            assert!(own.is_empty(), "the wearer's own seat is left out");
+                            continue;
+                        }
+                        assert!((top - (floor + SEAT_TOP_M)).abs() < 1e-4, "{row} {seat}");
+                        // The back's top edge, front and rear, as the lift takes it.
+                        let crest = own.iter().filter(|v| v.position[1] > top - 1e-3);
+                        for v in crest {
+                            let z = v.position[2] - backs;
+                            assert!(
+                                (BACK_TOP_Z_M[0] - 1e-3..=BACK_TOP_Z_M[1] + 1e-3).contains(&z),
+                                "{row} {seat}: {z}"
+                            );
+                        }
+                        let near = own.iter().map(|v| v.position[2]).fold(f32::MAX, f32::min);
+                        assert!(near > backs - PITCH_M / 2.0, "within its row");
+                        let reach = own.iter().map(|v| v.position[0].abs()).fold(0.0, f32::max);
+                        assert!(reach <= hall.seats_half_width_m + SEAT_W_M);
+                    }
+                }
+                let parts_per_row = (2 * last + 1) * 3 + 2 * last + 2;
+                let rows = hall.rows_ahead as i32 + 1 + ROWS_BEHIND as i32;
+                let boxes = rows * parts_per_row - 3;
+                // Each part's six faces are grids of (2 steps + 2) squared corners.
+                let corners = |part: &Part| 6 * (2 * part.steps + 2).pow(2) as i32;
+                let expected =
+                    rows * (2 * last + 1) * (corners(&BACK) + corners(&CUSHION) + corners(&BASE))
+                        - corners(&BACK)
+                        - corners(&CUSHION)
+                        - corners(&BASE)
+                        + rows * (2 * last + 2) * corners(&ARM);
+                assert_eq!(seats.len() as i32, expected, "{boxes} parts");
+            }
+        }
+    }
+
+    #[test]
+    fn the_hall_is_light_enough_to_draw_every_frame() {
+        let mut most = 0;
+        for size in 0..SIZES.len() {
+            for curve in 0..CURVES.len() {
+                let mesh = Mesh::new(&screen_at(1.2, size, curve));
+                most = most.max(mesh.indices.len() / 3);
+            }
+        }
+        assert!(most < 250_000, "{most} triangles");
+        assert!(most > 20_000, "{most} triangles: the seats are rounded");
+    }
+
+    #[test]
+    fn a_risen_screen_keeps_its_hall() {
+        let screen = screen_at(1.2, 3, 2);
+        assert_eq!(MeshKey::new(&screen), MeshKey::new(&screen.lifted(0.3)));
+        assert_ne!(MeshKey::new(&screen), MeshKey::new(&screen_at(1.2, 4, 2)));
+    }
+
+    #[test]
+    fn the_hall_frame_maps_to_the_tracking_space_as_to_hall_maps_back() {
+        let screen = screen_at(1.4, 2, 1);
+        let m = Mesh::to_tracking(&screen);
+        for p in [Vec3::new(0.3, 1.0, -2.0), Vec3::new(-1.0, 0.2, 0.5)] {
+            let world = Vec3::new(
+                m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12],
+                m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13],
+                m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14],
+            );
+            assert!(to_hall(&screen, world).distance(p) < 1e-4);
+        }
+    }
+
+    #[test]
+    fn an_eye_sees_the_hall_where_it_stands() {
+        let screen = screen_at(1.2, 3, 2);
+        let head = screen.anchor;
+        let clip = Mat4::from_cols_array(&eye_clip(&screen, &head, [-1.0, 1.0, -0.8, 1.2]));
+        let ndc = |p: Vec3| {
+            let c = clip * p.extend(1.0);
+            (c.truncate() / c.w, c.w)
+        };
+        // Straight ahead, level: the middle across, and a fifth of the way down from the middle.
+        let (ahead, w) = ndc(Vec3::new(0.0, 1.2, -3.0));
+        assert!(
+            ahead.x.abs() < 1e-4 && (ahead.y + 0.2).abs() < 1e-4,
+            "{ahead}"
+        );
+        assert!((w - 3.0).abs() < 1e-4 && (-1.0..1.0).contains(&ahead.z));
+        let (right, _) = ndc(Vec3::new(3.0, 1.2, -3.0));
+        assert!(
+            (right.x - 1.0).abs() < 1e-4,
+            "the right edge of a 45 degree half field"
+        );
+        let (near, _) = ndc(Vec3::new(0.0, 1.2, -NEAR_M));
+        assert!((near.z + 1.0).abs() < 1e-4);
+        assert!(ndc(Vec3::new(0.0, 1.2, 1.0)).1 < 0.0, "behind the eye");
+    }
+
+    #[test]
+    fn the_screens_lights_lie_on_its_surface() {
+        for curve in 0..CURVES.len() {
+            let screen = screen_at(1.2, 3, curve).lifted(0.2);
+            let (at, facing) = screen_lights(&screen);
+            let (width, height) = screen.size_m;
+            for i in 0..3 {
+                let p = Vec3::new(at[i][0], at[i][1], at[i][2]);
+                assert!((p.y - screen.middle_y).abs() < 1e-5);
+                assert!((at[i][3] - width * height / 3.0).abs() < 1e-4);
+                let n = Vec3::new(facing[i][0], facing[i][1], facing[i][2]);
+                assert!((n.length() - 1.0).abs() < 1e-5 && n.z > 0.5);
+                if let Some(r) = screen.radius_m {
+                    let centre = Vec3::new(0.0, p.y, r - screen.distance_m);
+                    assert!((p.distance(centre) - r).abs() < 1e-3);
+                }
+            }
+            assert!(at[1][0].abs() < 1e-5 && at[0][0] < 0.0 && at[2][0] > 0.0);
+        }
     }
 
     #[test]
