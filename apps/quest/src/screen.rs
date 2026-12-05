@@ -347,19 +347,29 @@ pub fn mip_levels(width: u32, height: u32) -> u32 {
     u32::BITS - width.max(height).max(1).leading_zeros()
 }
 
-/// Where a picture `texels` across and down, at `[u, v, width, height]` of its texture, is drawn
-/// into fewer pixels `target`: a quarter of a target pixel in texture coordinates, the offset of
-/// the four taps that take in every texel under a pixel; `[0, 0]` when each pixel has a texel of
-/// its own, for one tap at its centre.
-pub fn spread(picture: [f32; 4], texels: (u32, u32), target: (u32, u32)) -> [f32; 2] {
-    let (target_w, target_h) = (target.0.max(1), target.1.max(1));
-    if texels.0 <= target_w && texels.1 <= target_h {
-        return [0.0, 0.0];
-    }
-    [
-        0.25 * picture[2] / target_w as f32,
-        0.25 * picture[3] / target_h as f32,
-    ]
+/// The most taps [`spread`] puts across one pixel on either axis: enough for a picture four times
+/// the screen's [`MAX_TEXELS`], past the largest one ever copied to the headset unconverted.
+pub const MAX_TAPS: u32 = 4;
+
+/// How a picture `texels` across and down, at `[u, v, width, height]` of its texture, is sampled
+/// when drawn into `target` pixels: the distance between taps in texture coordinates, and the taps
+/// across and down a pixel. A pixel covering `r` texels on an axis gets `ceil(r)` taps there, each a
+/// bilinear 2×2 footprint at most a texel from the next, so together they take in every texel
+/// under the pixel; a pixel with a texel of its own gets one tap at its centre.
+pub fn spread(picture: [f32; 4], texels: (u32, u32), target: (u32, u32)) -> ([f32; 2], [u32; 2]) {
+    let axis = |texels: u32, target: u32, share: f32| {
+        let target = target.max(1);
+        let taps = texels.div_ceil(target).clamp(1, MAX_TAPS);
+        let step = if taps == 1 {
+            0.0
+        } else {
+            share / target as f32 / taps as f32
+        };
+        (step, taps)
+    };
+    let (step_u, taps_u) = axis(texels.0, target.0, picture[2]);
+    let (step_v, taps_v) = axis(texels.1, target.1, picture[3]);
+    ([step_u, step_v], [taps_u, taps_v])
 }
 
 /// Paints `text` as subtitles onto `canvas`, which is [`CAPTION_PIXELS`] at a scale of 1: its
@@ -447,15 +457,31 @@ mod tests {
     }
 
     #[test]
-    fn only_a_picture_drawn_smaller_is_spread_over_four_taps() {
+    fn a_picture_drawn_smaller_gets_a_tap_for_each_texel_under_a_pixel() {
         let whole = [0.0, 0.0, 1.0, 1.0];
-        assert_eq!(spread(whole, (1920, 1080), texels(1920, 1080)), [0.0, 0.0]);
-        let [u, v] = spread(whole, (3840, 2160), texels(3840, 2160));
-        // A target pixel is 1.5 texels; its quarter is 0.375 of a texel.
-        assert!((u * 3840.0 - 0.375).abs() < 1e-4 && (v * 2160.0 - 0.375).abs() < 1e-4);
+        assert_eq!(
+            spread(whole, (1920, 1080), texels(1920, 1080)),
+            ([0.0, 0.0], [1, 1])
+        );
+        // 4K into 2560: a pixel is 1.5 texels, two taps 0.75 of a texel apart.
+        let ([u, v], taps) = spread(whole, (3840, 2160), texels(3840, 2160));
+        assert_eq!(taps, [2, 2]);
+        assert!((u * 3840.0 - 0.75).abs() < 1e-4 && (v * 2160.0 - 0.75).abs() < 1e-4);
+        // 8K into 2560: a pixel is 3 texels, three taps a texel apart reach all of them.
+        let ([u, v], taps) = spread(whole, (7680, 4320), texels(7680, 4320));
+        assert_eq!(taps, [3, 3]);
+        assert!((u * 7680.0 - 1.0).abs() < 1e-4 && (v * 4320.0 - 1.0).abs() < 1e-4);
+        // The widest picture copied unconverted, 8192 across, still has taps under a texel apart.
+        let ([u, _], taps) = spread(whole, (8192, 4320), texels(8192, 4320));
+        assert!(
+            taps[0] <= MAX_TAPS && u * 8192.0 <= 1.0 + 1e-4,
+            "{taps:?} {u}"
+        );
+        // Only the axis with more texels than pixels is spread.
+        assert_eq!(spread(whole, (3000, 1000), (1500, 1000)).1, [2, 1]);
         // A cropped picture spreads by its share of the texture.
-        let [u, _] = spread([0.0, 0.0, 0.5, 1.0], (3840, 2160), (2560, 1440));
-        assert!((u - 0.25 * 0.5 / 2560.0).abs() < 1e-9);
+        let ([u, _], _) = spread([0.0, 0.0, 0.5, 1.0], (3840, 2160), (2560, 1440));
+        assert!((u - 0.5 / 2560.0 / 2.0).abs() < 1e-9);
     }
 
     fn head_turned_left_and_tilted() -> Pose {

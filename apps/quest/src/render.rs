@@ -25,10 +25,11 @@ precision highp float;
 uniform samplerExternalOES u_video;
 uniform vec2 u_offset;
 uniform vec2 u_scale;
-// A quarter of a pixel of the target, in texture coordinates, when the picture is drawn into
-// fewer pixels than it has texels; 0 otherwise. One bilinear tap would then skip texels, and lines
-// would break up; four taps across the pixel take them all in.
-uniform vec2 u_spread;
+// When the picture is drawn into fewer pixels than it has texels, one bilinear tap would skip
+// texels and lines would break up; a pixel then takes u_taps taps across and down, u_step apart in
+// texture coordinates (at most a texel), which between them take in every texel under it.
+uniform vec2 u_step;
+uniform ivec2 u_taps;
 uniform vec4 u_hold;
 in vec2 v_pos;
 out vec4 color;
@@ -40,14 +41,14 @@ vec3 at(vec2 uv) {
 }
 void main() {
     vec2 uv = u_offset + vec2(v_pos.x, 1.0 - v_pos.y) * u_scale;
-    vec3 c;
-    if (u_spread.x > 0.0) {
-        vec2 s = u_spread;
-        c = 0.25 * (at(uv + vec2(-s.x, -s.y)) + at(uv + vec2(s.x, -s.y))
-                  + at(uv + vec2(-s.x, s.y)) + at(uv + vec2(s.x, s.y)));
-    } else {
-        c = at(uv);
+    vec2 first = uv - 0.5 * vec2(u_taps - 1) * u_step;
+    vec3 c = vec3(0.0);
+    for (int j = 0; j < u_taps.y; j++) {
+        for (int i = 0; i < u_taps.x; i++) {
+            c += at(first + vec2(float(i), float(j)) * u_step);
+        }
     }
+    c /= float(u_taps.x * u_taps.y);
     color = vec4(mix(c, u_hold.rgb, u_hold.a), 1.0);
 }
 "#;
@@ -105,7 +106,8 @@ pub struct Renderer {
     vertex_array: glow::VertexArray,
     offset: Option<glow::UniformLocation>,
     scale: Option<glow::UniformLocation>,
-    spread: Option<glow::UniformLocation>,
+    step: Option<glow::UniformLocation>,
+    taps: Option<glow::UniformLocation>,
     hold: Option<glow::UniformLocation>,
 }
 
@@ -119,7 +121,8 @@ impl Renderer {
             let photo = self::program(&gl, VERTEX, PHOTO)?;
             let offset = gl.get_uniform_location(program, "u_offset");
             let scale = gl.get_uniform_location(program, "u_scale");
-            let spread = gl.get_uniform_location(program, "u_spread");
+            let step = gl.get_uniform_location(program, "u_step");
+            let taps = gl.get_uniform_location(program, "u_taps");
             let hold = gl.get_uniform_location(program, "u_hold");
             Ok(Self {
                 gl,
@@ -129,7 +132,8 @@ impl Renderer {
                 vertex_array,
                 offset,
                 scale,
-                spread,
+                step,
+                taps,
                 hold,
             })
         }
@@ -180,7 +184,8 @@ impl Renderer {
             gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(video));
             gl.uniform_2_f32(self.offset.as_ref(), u + eye as f32 * w * 0.5, v);
             gl.uniform_2_f32(self.scale.as_ref(), w * 0.5, h);
-            gl.uniform_2_f32(self.spread.as_ref(), 0.0, 0.0);
+            gl.uniform_2_f32(self.step.as_ref(), 0.0, 0.0);
+            gl.uniform_2_i32(self.taps.as_ref(), 1, 1);
             let [r, g, b] = PLACEHOLDER;
             gl.uniform_4_f32(self.hold.as_ref(), r, g, b, hold);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
@@ -200,7 +205,8 @@ impl Renderer {
         texels: (u32, u32),
     ) {
         let [u, v, w, h] = picture;
-        let [spread_u, spread_v] = crate::screen::spread(picture, texels, (width, height));
+        let ([step_u, step_v], [taps_u, taps_v]) =
+            crate::screen::spread(picture, texels, (width, height));
         let gl = &self.gl;
         // SAFETY: live swapchain texture and video texture; the context is current.
         unsafe {
@@ -212,7 +218,8 @@ impl Renderer {
             gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(video));
             gl.uniform_2_f32(self.offset.as_ref(), u, v);
             gl.uniform_2_f32(self.scale.as_ref(), w, h);
-            gl.uniform_2_f32(self.spread.as_ref(), spread_u, spread_v);
+            gl.uniform_2_f32(self.step.as_ref(), step_u, step_v);
+            gl.uniform_2_i32(self.taps.as_ref(), taps_u as i32, taps_v as i32);
             gl.uniform_4_f32(self.hold.as_ref(), 0.0, 0.0, 0.0, 0.0);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
