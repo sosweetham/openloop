@@ -76,6 +76,138 @@ pub fn to_annex_b(unit: &[u8], prefix: usize, out: &mut Vec<u8>) {
     }
 }
 
+/// The NAL units of an Annex-B access unit, each from its header byte.
+fn units(unit: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut starts = Vec::new();
+    let mut at = 0;
+    while at + 3 <= unit.len() {
+        if unit[at] == 0 && unit[at + 1] == 0 && unit[at + 2] == 1 {
+            starts.push(at + 3);
+            at += 3;
+        } else {
+            at += 1;
+        }
+    }
+    let ends: Vec<usize> = starts
+        .iter()
+        .skip(1)
+        .map(|&s| {
+            // Back over the start code and the zero byte of a four-byte one.
+            let mut end = s - 3;
+            while end > 0 && unit[end - 1] == 0 {
+                end -= 1;
+            }
+            end
+        })
+        .chain(std::iter::once(unit.len()))
+        .collect();
+    starts
+        .into_iter()
+        .zip(ends)
+        .filter(|(s, e)| s < e)
+        .map(move |(s, e)| &unit[s..e])
+}
+
+/// Whether a decoder can start at `unit`, an Annex-B access unit of H.264, or HEVC when `hevc`,
+/// and show what follows it without referring to anything before it, its leading pictures aside
+/// (the headset shows none earlier than the unit it starts at, and drops an HEVC CRA's RASL
+/// pictures): an H.264 IDR (type 5), or an I picture with a recovery point SEI (an open GOP's
+/// keyframe, x264's `--open-gop`); an HEVC BLA, IDR or CRA (types 16 to 21). A container's
+/// keyframe flag is no promise of that: Matroska marks every intra picture.
+pub fn random_access(unit: &[u8], hevc: bool) -> bool {
+    if hevc {
+        return units(unit).any(|nal| (16..=21).contains(&((nal[0] >> 1) & 0x3f)));
+    }
+    let mut recovery = false;
+    let mut intra = false;
+    for nal in units(unit) {
+        match nal[0] & 0x1f {
+            5 => return true,
+            6 => recovery |= sei_types(&rbsp(&nal[1..])).any(|t| t == 6),
+            1 => intra |= slice_type(&rbsp(&nal[1..])).is_some_and(|t| t % 5 == 2 || t % 5 == 4),
+            _ => {}
+        }
+    }
+    recovery && intra
+}
+
+/// A NAL unit's payload with its emulation prevention bytes taken out (H.264 §7.4.1).
+fn rbsp(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len());
+    let mut zeros = 0;
+    for &byte in payload {
+        if zeros >= 2 && byte == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+        out.push(byte);
+    }
+    out
+}
+
+/// The payload types of an SEI's messages (H.264 §7.3.2.3).
+fn sei_types(rbsp: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        // rbsp_trailing_bits: a lone 0x80 is the end.
+        if at >= rbsp.len() || rbsp[at] == 0x80 {
+            return None;
+        }
+        let mut read = || {
+            let mut value = 0u32;
+            while *rbsp.get(at)? == 0xff {
+                value += 255;
+                at += 1;
+            }
+            value += u32::from(*rbsp.get(at)?);
+            at += 1;
+            Some(value)
+        };
+        let kind = read()?;
+        let size = read()?;
+        at += size as usize;
+        Some(kind)
+    })
+}
+
+/// A slice's `slice_type`, after its `first_mb_in_slice` (H.264 §7.3.3).
+fn slice_type(rbsp: &[u8]) -> Option<u32> {
+    let mut bits = Bits { data: rbsp, at: 0 };
+    bits.ue()?;
+    bits.ue()
+}
+
+struct Bits<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl Bits<'_> {
+    fn bit(&mut self) -> Option<u32> {
+        let byte = self.data.get(self.at / 8)?;
+        let bit = (byte >> (7 - self.at % 8)) & 1;
+        self.at += 1;
+        Some(u32::from(bit))
+    }
+
+    /// An Exp-Golomb `ue(v)`.
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        let mut value = 1u64;
+        for _ in 0..zeros {
+            value = value << 1 | u64::from(self.bit()?);
+        }
+        u32::try_from(value - 1).ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,5 +259,135 @@ mod tests {
         let mut out = Vec::new();
         to_annex_b(&unit, 4, &mut out);
         assert_eq!(out, unit);
+    }
+
+    fn annex_b(nals: &[&[u8]]) -> Vec<u8> {
+        nals.iter().flat_map(|n| [&START[..], n].concat()).collect()
+    }
+
+    #[test]
+    fn only_units_a_decoder_can_start_at_are_random_access() {
+        let sps: &[u8] = &[0x67, 0x64, 0, 0x28];
+        let pps: &[u8] = &[0x68, 0xee, 0x3c, 0x80];
+        // first_mb_in_slice 0 (1), slice_type 7 (I, 0001000): 1000 1000 0...
+        let i_slice: &[u8] = &[0x01, 0x88, 0x80];
+        // slice_type 5 (P): 1 00110 → 1001 1000
+        let p_slice: &[u8] = &[0x01, 0x98, 0x80];
+        let idr: &[u8] = &[0x65, 0x88, 0x80];
+        // A recovery point SEI (type 6, 2 bytes), after a user data one (type 5, 3 bytes).
+        let recovery: &[u8] = &[0x06, 0x05, 0x03, 1, 2, 3, 0x06, 0x02, 0x80, 0x00, 0x80];
+        assert!(random_access(&annex_b(&[sps, pps, idr]), false));
+        assert!(random_access(&annex_b(&[recovery, i_slice]), false));
+        assert!(
+            !random_access(&annex_b(&[sps, pps, i_slice]), false),
+            "no recovery point"
+        );
+        assert!(!random_access(&annex_b(&[recovery, p_slice]), false));
+        let hevc = |t: u8| annex_b(&[&[0x40, 1], &[t << 1, 1, 0xaa]]);
+        for t in [16, 19, 20, 21] {
+            assert!(random_access(&hevc(t), true), "{t}");
+        }
+        for t in [0, 1, 8, 9] {
+            assert!(!random_access(&hevc(t), true), "{t}");
+        }
+        assert!(!random_access(&[], false));
+    }
+
+    #[test]
+    fn emulation_prevention_is_taken_out_before_reading_a_header() {
+        assert_eq!(rbsp(&[0, 0, 3, 1, 0, 0, 3, 0]), [0, 0, 1, 0, 0, 0]);
+        let nals: Vec<_> = units(&[0, 0, 0, 1, 9, 0, 0, 1, 7, 7, 0, 0, 0, 1, 5]).collect();
+        assert_eq!(nals, [&[9][..], &[7, 7], &[5]]);
+    }
+
+    /// An open-GOP stream from the real encoder, as Annex-B access units (each after an access
+    /// unit delimiter); `None` without `ffmpeg` and the encoder.
+    fn open_gop(encoder: &str, params: &str, codec: &str) -> Option<Vec<Vec<u8>>> {
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-v", "error", "-f", "lavfi", "-i"])
+            .args([
+                "testsrc2=size=320x180:rate=24",
+                "-t",
+                "10",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .args([
+                "-c:v",
+                &format!("lib{encoder}"),
+                &format!("-{encoder}-params"),
+                params,
+            ])
+            .args([
+                "-bsf:v",
+                &format!("{codec}_metadata=aud=insert"),
+                "-f",
+                codec,
+                "-",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success() && !o.stdout.is_empty())?;
+        let aud = |nal: &[u8]| {
+            if codec == "hevc" {
+                (nal[0] >> 1) & 0x3f == 35
+            } else {
+                nal[0] & 0x1f == 9
+            }
+        };
+        let mut access_units: Vec<Vec<u8>> = Vec::new();
+        for nal in units(&out.stdout) {
+            if aud(nal) || access_units.is_empty() {
+                access_units.push(Vec::new());
+            }
+            let current = access_units.last_mut().expect("pushed");
+            current.extend_from_slice(&START);
+            current.extend_from_slice(nal);
+        }
+        Some(access_units)
+    }
+
+    #[test]
+    fn an_open_gop_starts_at_its_recovery_points_and_cras() {
+        let Some(h264) = open_gop("x264", "open-gop=1:keyint=48:bframes=3:scenecut=0", "h264")
+        else {
+            eprintln!("skipped: no ffmpeg with libx264");
+            return;
+        };
+        let starts: Vec<usize> = (0..h264.len())
+            .filter(|&i| random_access(&h264[i], false))
+            .collect();
+        // In decoding order, a keyframe every 48 pictures goes before the B-frames shown ahead of it.
+        assert_eq!(starts.len(), 5, "one a GOP: {starts:?}");
+        assert_eq!(starts[0], 0);
+        let idr = |unit: &[u8]| units(unit).any(|nal| nal[0] & 0x1f == 5);
+        assert!(idr(&h264[0]) && !starts[1..].iter().any(|&i| idr(&h264[i])));
+        let Some(hevc) = open_gop(
+            "x265",
+            "open-gop=1:keyint=48:scenecut=0:log-level=error",
+            "hevc",
+        ) else {
+            eprintln!("skipped: no ffmpeg with libx265");
+            return;
+        };
+        let kinds = |unit: &[u8]| {
+            units(unit)
+                .map(|nal| (nal[0] >> 1) & 0x3f)
+                .collect::<Vec<_>>()
+        };
+        let starts: Vec<usize> = (0..hevc.len())
+            .filter(|&i| random_access(&hevc[i], true))
+            .collect();
+        assert_eq!(starts.len(), 5, "{starts:?}");
+        assert!(
+            starts[1..].iter().all(|&i| kinds(&hevc[i]).contains(&21)),
+            "CRAs"
+        );
+        assert!(
+            hevc.iter()
+                .any(|u| kinds(u).iter().any(|&t| t == 8 || t == 9)),
+            "with RASL"
+        );
     }
 }
