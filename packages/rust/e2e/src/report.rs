@@ -125,6 +125,8 @@ pub struct Stream {
     pub ended_at_s: Option<f64>,
     pub first_index: Option<u64>,
     pub began_with_keyframe: Option<bool>,
+    #[serde(default)]
+    pub keyframes: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -208,6 +210,15 @@ pub struct Handover {
     pub limit_s: f64,
 }
 
+/// An app stopped for `seconds` mid-stream, as one that blocks its main thread on loading.
+pub struct Stall {
+    pub seconds: f64,
+}
+
+/// How much longer than the stall the headset may wait for the first frame after it: the app's
+/// next frame, composed and encoded.
+const STALL_RECOVERY_S: f64 = 0.25;
+
 /// The sound a run must deliver: `openloopd`'s synthetic tone, to be heard the pipeline latency
 /// after its capture.
 pub struct Sound {
@@ -227,13 +238,18 @@ impl Sound {
     }
 }
 
-pub fn judge_file(path: &Path, handover: Option<Handover>, sound: Option<Sound>) -> Vec<Check> {
+pub fn judge_file(
+    path: &Path,
+    handover: Option<Handover>,
+    sound: Option<Sound>,
+    stall: Option<Stall>,
+) -> Vec<Check> {
     match std::fs::read(path)
         .map_err(|e| e.to_string())
         .and_then(|bytes| serde_json::from_slice::<Report>(&bytes).map_err(|e| e.to_string()))
     {
         Ok(report) => {
-            let mut checks = judge(&report);
+            let mut checks = judge(&report, stall.as_ref());
             if let Some(sound) = &sound {
                 checks.extend(heard(&report, sound));
             }
@@ -252,17 +268,53 @@ pub fn judge_file(path: &Path, handover: Option<Handover>, sound: Option<Sound>)
     }
 }
 
-pub fn judge(r: &Report) -> Vec<Check> {
-    vec![
+pub fn judge(r: &Report, stall: Option<&Stall>) -> Vec<Check> {
+    let mut checks = vec![
         link_held(r),
         stream_started(r),
         keyframe_first(r),
-        refresh_rate(r),
+        refresh_rate(r, stall),
         no_gaps(r),
         keyframe_requests_answered(r),
         clock_mapped(r),
         no_errors(r),
-    ]
+    ];
+    checks.extend(stall.map(|s| recovered(r, s)));
+    checks
+}
+
+/// The headset holds the last frame through the stall, and the app's first frame after it goes
+/// out at once and continues the stream: no frame dropped as stale, no keyframe to restart it.
+fn recovered(r: &Report, stall: &Stall) -> Check {
+    let longest = r.video.arrival_interval_ms.max / 1e3;
+    // A stream opens with a keyframe and answers each of the headset's requests with one; any
+    // other was asked for by the Mac to restart the stream.
+    let restarts: u64 = r
+        .video
+        .streams
+        .iter()
+        .map(|s| {
+            let end = s.ended_at_s.unwrap_or(f64::INFINITY);
+            let asked = r
+                .keyframe_requests
+                .iter()
+                .filter(|k| k.at_s >= s.began_at_s && k.at_s < end)
+                .count() as u64;
+            s.keyframes.saturating_sub(1 + asked)
+        })
+        .sum();
+    Check::new(
+        longest >= 0.8 * stall.seconds
+            && longest <= stall.seconds + STALL_RECOVERY_S
+            && restarts == 0,
+        format!(
+            "after a {:.1} s stall the stream resumes within {:.2} s with no keyframe",
+            stall.seconds, STALL_RECOVERY_S
+        ),
+        format!(
+            "longest arrival interval {longest:.3} s; {restarts} keyframe(s) the headset did not ask for"
+        ),
+    )
 }
 
 /// The killed app's stream ends with `StreamEnded`, and the next app's starts after it.
@@ -473,17 +525,27 @@ fn keyframe_first(r: &Report) -> Check {
     )
 }
 
-fn refresh_rate(r: &Report) -> Check {
+/// With a stall, its time and its one long interval are left out.
+fn refresh_rate(r: &Report, stall: Option<&Stall>) -> Check {
     let refresh = f64::from(r.profile.refresh_rate);
+    let stalled_s = stall.map_or(0.0, |s| s.seconds);
     let streaming_s: f64 = r
         .video
         .streams
         .iter()
         .map(|s| s.ended_at_s.unwrap_or(r.duration_s) - s.began_at_s)
-        .sum();
+        .sum::<f64>()
+        - stalled_s;
     let intervals = &r.video.arrival_interval_ms;
-    let rate = if intervals.count > 0 && intervals.mean > 0.0 {
-        1000.0 / intervals.mean
+    let (count, total_ms) = match stall {
+        Some(_) if intervals.count > 1 => (
+            intervals.count - 1,
+            intervals.mean * intervals.count as f64 - intervals.max,
+        ),
+        _ => (intervals.count, intervals.mean * intervals.count as f64),
+    };
+    let rate = if count > 0 && total_ms > 0.0 {
+        1000.0 * count as f64 / total_ms
     } else {
         0.0
     };
@@ -596,11 +658,53 @@ mod tests {
 
     fn failures(report: serde_json::Value) -> Vec<String> {
         let report: Report = serde_json::from_value(report).unwrap();
-        judge(&report)
+        judge(&report, None)
             .into_iter()
             .filter(|c| !c.ok)
             .map(|c| c.name)
             .collect()
+    }
+
+    fn stall_failures(report: serde_json::Value) -> Vec<String> {
+        let report: Report = serde_json::from_value(report).unwrap();
+        judge(&report, Some(&Stall { seconds: 1.5 }))
+            .into_iter()
+            .filter(|c| !c.ok)
+            .map(|c| c.name)
+            .collect()
+    }
+
+    /// `healthy`, with the app stopped for 1.5 s in the middle: 135 frames fewer, one interval
+    /// of the stall's length.
+    fn stalled() -> serde_json::Value {
+        let mut r = healthy();
+        r["video"]["frames"] = 757.into();
+        r["video"]["arrival_interval_ms"] = serde_json::json!({ "count": 756, "mean": 13.07, "p50": 11.1, "p99": 13.0, "max": 1511.0 });
+        r["video"]["streams"][0]["keyframes"] = 2.into();
+        r
+    }
+
+    #[test]
+    fn a_stream_that_resumes_from_a_stall_at_once_passes() {
+        assert_eq!(stall_failures(stalled()), Vec::<String>::new());
+        assert_eq!(
+            failures(stalled()).len(),
+            1,
+            "the stall costs the rate when it is not declared"
+        );
+    }
+
+    #[test]
+    fn a_stream_restarted_after_a_stall_fails() {
+        let mut r = stalled();
+        r["video"]["streams"][0]["keyframes"] = 3.into();
+        let failed = stall_failures(r);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].starts_with("after a 1.5 s stall"), "{failed:?}");
+
+        let mut r = stalled();
+        r["video"]["arrival_interval_ms"]["max"] = 1900.0.into();
+        assert!(stall_failures(r)[0].starts_with("after a 1.5 s stall"));
     }
 
     #[test]

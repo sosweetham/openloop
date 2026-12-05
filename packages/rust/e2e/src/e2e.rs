@@ -27,6 +27,9 @@ const BEGAN: &str = "began; its video goes to the headset";
 const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the crashed app's successor waits after the crash before it starts.
 const RESTART_GAP: Duration = Duration::from_secs(1);
+/// How long the next app streams before it stalls, and for how long it stalls.
+const STALL_AFTER: Duration = Duration::from_secs(4);
+const STALL: Duration = Duration::from_millis(1500);
 /// openloopd must have ended the crashed app's stream this soon after the kill.
 const STREAM_END_LIMIT_S: f64 = 2.0;
 
@@ -180,12 +183,12 @@ fn in_process(options: &Options, dir: &WorkDir) -> Result<Vec<Check>, String> {
         },
         Check::no_errors_logged("hello_xr", &app.stderr),
     ];
-    checks.extend(report::judge_file(&report, None, None));
+    checks.extend(report::judge_file(&report, None, None, None));
     Ok(checks)
 }
 
 /// openloopd owns the fake headset's link while one hello_xr streams, is killed mid-stream, and a
-/// second one takes over the same link.
+/// second one takes over the same link and stalls for a moment.
 fn through_openloopd(
     options: &Options,
     openloopd: &std::path::Path,
@@ -225,6 +228,8 @@ fn through_openloopd(
 
     thread::sleep(RESTART_GAP);
     let mut second = app("hello_xr")?;
+    thread::sleep(STALL_AFTER);
+    second.stall(STALL)?;
     let headset_status =
         headset.wait_timeout(Duration::from_secs(headset_seconds) + REPORT_GRACE)?;
     let ran_throughout = second.exited().is_none();
@@ -299,6 +304,9 @@ fn through_openloopd(
             limit_s: STREAM_END_LIMIT_S,
         }),
         Some(report::Sound::synthetic()),
+        Some(report::Stall {
+            seconds: STALL.as_secs_f64(),
+        }),
     ));
     Ok(checks)
 }
