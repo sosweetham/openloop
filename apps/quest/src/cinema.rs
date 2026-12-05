@@ -3,6 +3,7 @@
 //! once, and a movie's picture each time a new one is due; the compositor shows the last image
 //! released. The picture's glow, its colour by thirds, follows it for the theatre to be lit by.
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -54,12 +55,17 @@ void main() {
 }
 "#;
 
-/// The screen's swapchain, the size of what it shows.
+/// The screen's swapchain, the size of what it shows, with a full chain of mipmaps. The screen
+/// often has fewer pixels on the display than the picture has texels (a 1080p movie on a small
+/// screen, a large photo), and the compositor samples a layer bilinearly at the level it
+/// is given: from level 0 alone the picture's lines shimmer and crawl as the head moves.
 struct Surface {
     swapchain: xr::Swapchain<xr::OpenGlEs>,
     images: Vec<u32>,
     width: u32,
     height: u32,
+    /// The levels each image has; the ones past 0 are made from it after each draw.
+    levels: u32,
     /// An image has been released, so the layer has something to show.
     drawn: bool,
 }
@@ -70,32 +76,63 @@ impl Surface {
         format: u32,
         (width, height): (u32, u32),
     ) -> Result<Self, xr::sys::Result> {
-        let swapchain = session.create_swapchain(&xr::SwapchainCreateInfo {
-            create_flags: xr::SwapchainCreateFlags::EMPTY,
-            usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT,
-            format,
-            sample_count: 1,
-            width,
-            height,
-            face_count: 1,
-            array_size: 1,
-            mip_count: 1,
-        })?;
+        let create = |levels| {
+            session.create_swapchain(&xr::SwapchainCreateInfo {
+                create_flags: xr::SwapchainCreateFlags::EMPTY,
+                usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT
+                    | xr::SwapchainUsageFlags::SAMPLED,
+                format,
+                sample_count: 1,
+                width,
+                height,
+                face_count: 1,
+                array_size: 1,
+                mip_count: levels,
+            })
+        };
+        let levels = screen::mip_levels(width, height);
+        let (swapchain, levels) = match create(levels) {
+            Ok(swapchain) => (swapchain, levels),
+            Err(e) if levels > 1 => {
+                log::warn!("screen swapchain without mipmaps: {e}");
+                (create(1)?, 1)
+            }
+            Err(e) => return Err(e),
+        };
         let images = swapchain.enumerate_images()?;
         Ok(Self {
             swapchain,
             images,
             width,
             height,
+            levels,
             drawn: false,
         })
     }
 
-    /// `draw(target, width, height)` into the next image.
-    fn draw(&mut self, draw: impl FnOnce(u32, u32, u32)) -> Result<(), xr::sys::Result> {
+    /// `draw(target, width, height)` into the next image's level 0, and the levels below made
+    /// from it.
+    fn draw(
+        &mut self,
+        gl: &glow::Context,
+        draw: impl FnOnce(u32, u32, u32),
+    ) -> Result<(), xr::sys::Result> {
         let image = self.swapchain.acquire_image()?;
         self.swapchain.wait_image(xr::Duration::INFINITE)?;
-        draw(self.images[image as usize], self.width, self.height);
+        let target = self.images[image as usize];
+        draw(target, self.width, self.height);
+        if self.levels > 1 {
+            // SAFETY: a live swapchain texture of `levels` levels; the context is current.
+            unsafe {
+                gl.bind_texture(
+                    glow::TEXTURE_2D,
+                    NonZeroU32::new(target).map(glow::NativeTexture),
+                );
+                gl.generate_mipmap(glow::TEXTURE_2D);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.flush();
+            }
+        }
         self.swapchain.release_image()?;
         self.drawn = true;
         Ok(())
@@ -346,6 +383,8 @@ pub struct Cinema {
     video: VideoTexture,
     /// The movie's picture in [`Cinema::video`], `[u, v, width, height]`, once there is one.
     picture: Option<[f32; 4]>,
+    /// The movie's picture's size, in texels.
+    texels: (u32, u32),
     caption: Panel,
     caption_canvas: Canvas,
     /// The subtitle drawn into the caption's swapchain; empty for none.
@@ -378,6 +417,7 @@ impl Cinema {
             movie: None,
             video,
             picture: None,
+            texels: (0, 0),
             caption: Panel::new(session, &renderer.gl, format, CAPTION_PIXELS)?,
             caption_canvas: Canvas::new(width, height, 1.0),
             caption_text: String::new(),
@@ -598,8 +638,9 @@ impl Cinema {
                 self.photo = Some(texture);
                 let size = (picture.width as u32, picture.height as u32);
                 let mut surface = Surface::new(session, self.format, size)?;
-                surface
-                    .draw(|target, width, height| renderer.photo(target, width, height, texture))?;
+                surface.draw(gl, |target, width, height| {
+                    renderer.photo(target, width, height, texture)
+                })?;
                 self.aspect = picture.aspect();
                 self.surface = Some(surface);
             }
@@ -607,6 +648,7 @@ impl Cinema {
                 let Some(video) = media.playback().and_then(|p| p.video.as_ref()) else {
                     return Ok(());
                 };
+                self.texels = (video.width, video.height);
                 let size = screen::texels(video.width, video.height);
                 self.surface = Some(Surface::new(session, self.format, size)?);
                 self.aspect = video.width as f32 / video.height.max(1) as f32;
@@ -621,9 +663,9 @@ impl Cinema {
         let Some(surface) = self.surface.as_mut() else {
             return Ok(());
         };
-        let (texture, picture) = (self.video.texture, self.picture);
-        surface.draw(|target, width, height| match picture {
-            Some(picture) => renderer.picture(target, width, height, texture, picture),
+        let (texture, picture, texels) = (self.video.texture, self.picture, self.texels);
+        surface.draw(&renderer.gl, |target, width, height| match picture {
+            Some(picture) => renderer.picture(target, (width, height), texture, picture, texels),
             None => renderer.clear(target, width, height, [0.0; 3]),
         })
     }

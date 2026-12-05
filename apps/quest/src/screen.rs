@@ -342,6 +342,26 @@ pub fn texels(width: u32, height: u32) -> (u32, u32) {
     (scale(width) as u32, scale(height) as u32)
 }
 
+/// The levels of a full mipmap chain for a `width` × `height` image, down to 1 × 1.
+pub fn mip_levels(width: u32, height: u32) -> u32 {
+    u32::BITS - width.max(height).max(1).leading_zeros()
+}
+
+/// Where a picture `texels` across and down, at `[u, v, width, height]` of its texture, is drawn
+/// into fewer pixels `target`: a quarter of a target pixel in texture coordinates, the offset of
+/// the four taps that take in every texel under a pixel; `[0, 0]` when each pixel has a texel of
+/// its own, for one tap at its centre.
+pub fn spread(picture: [f32; 4], texels: (u32, u32), target: (u32, u32)) -> [f32; 2] {
+    let (target_w, target_h) = (target.0.max(1), target.1.max(1));
+    if texels.0 <= target_w && texels.1 <= target_h {
+        return [0.0, 0.0];
+    }
+    [
+        0.25 * picture[2] / target_w as f32,
+        0.25 * picture[3] / target_h as f32,
+    ]
+}
+
 /// Paints `text` as subtitles onto `canvas`, which is [`CAPTION_PIXELS`] at a scale of 1: its
 /// lines wrapped, the last of them along the bottom, on a dark box; clear elsewhere.
 pub fn draw_caption(canvas: &mut Canvas, text: &str) {
@@ -410,6 +430,32 @@ mod tests {
 
     fn close(a: [f32; 3], b: [f32; 3]) -> bool {
         a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4)
+    }
+
+    #[test]
+    fn a_full_mip_chain_reaches_one_texel() {
+        assert_eq!(mip_levels(1, 1), 1);
+        assert_eq!(mip_levels(1920, 1080), 11);
+        assert_eq!(mip_levels(2048, 1152), 12);
+        assert_eq!(mip_levels(1280, 720), 11);
+        assert_eq!(mip_levels(640, 2560), 12);
+        assert_eq!(mip_levels(0, 0), 1);
+        for (w, h) in [(1920, 1080), (2560, 1440), (853, 480)] {
+            let smallest = w.max(h) >> (mip_levels(w, h) - 1);
+            assert_eq!(smallest, 1, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn only_a_picture_drawn_smaller_is_spread_over_four_taps() {
+        let whole = [0.0, 0.0, 1.0, 1.0];
+        assert_eq!(spread(whole, (1920, 1080), texels(1920, 1080)), [0.0, 0.0]);
+        let [u, v] = spread(whole, (3840, 2160), texels(3840, 2160));
+        // A target pixel is 1.5 texels; its quarter is 0.375 of a texel.
+        assert!((u * 3840.0 - 0.375).abs() < 1e-4 && (v * 2160.0 - 0.375).abs() < 1e-4);
+        // A cropped picture spreads by its share of the texture.
+        let [u, _] = spread([0.0, 0.0, 0.5, 1.0], (3840, 2160), (2560, 1440));
+        assert!((u - 0.25 * 0.5 / 2560.0).abs() < 1e-9);
     }
 
     fn head_turned_left_and_tilted() -> Pose {

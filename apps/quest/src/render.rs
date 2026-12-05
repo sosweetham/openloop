@@ -25,14 +25,29 @@ precision highp float;
 uniform samplerExternalOES u_video;
 uniform vec2 u_offset;
 uniform vec2 u_scale;
+// A quarter of a pixel of the target, in texture coordinates, when the picture is drawn into
+// fewer pixels than it has texels; 0 otherwise. One bilinear tap would then skip texels, and lines
+// would break up; four taps across the pixel take them all in.
+uniform vec2 u_spread;
 in vec2 v_pos;
 out vec4 color;
 vec3 to_linear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));
 }
+vec3 at(vec2 uv) {
+    return to_linear(texture(u_video, uv).rgb);
+}
 void main() {
     vec2 uv = u_offset + vec2(v_pos.x, 1.0 - v_pos.y) * u_scale;
-    color = vec4(to_linear(texture(u_video, uv).rgb), 1.0);
+    vec3 c;
+    if (u_spread.x > 0.0) {
+        vec2 s = u_spread;
+        c = 0.25 * (at(uv + vec2(-s.x, -s.y)) + at(uv + vec2(s.x, -s.y))
+                  + at(uv + vec2(-s.x, s.y)) + at(uv + vec2(s.x, s.y)));
+    } else {
+        c = at(uv);
+    }
+    color = vec4(c, 1.0);
 }
 "#;
 
@@ -89,6 +104,7 @@ pub struct Renderer {
     vertex_array: glow::VertexArray,
     offset: Option<glow::UniformLocation>,
     scale: Option<glow::UniformLocation>,
+    spread: Option<glow::UniformLocation>,
 }
 
 impl Renderer {
@@ -101,6 +117,7 @@ impl Renderer {
             let photo = self::program(&gl, VERTEX, PHOTO)?;
             let offset = gl.get_uniform_location(program, "u_offset");
             let scale = gl.get_uniform_location(program, "u_scale");
+            let spread = gl.get_uniform_location(program, "u_spread");
             Ok(Self {
                 gl,
                 framebuffer,
@@ -109,6 +126,7 @@ impl Renderer {
                 vertex_array,
                 offset,
                 scale,
+                spread,
             })
         }
     }
@@ -155,22 +173,25 @@ impl Renderer {
             gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(video));
             gl.uniform_2_f32(self.offset.as_ref(), u + eye as f32 * w * 0.5, v);
             gl.uniform_2_f32(self.scale.as_ref(), w * 0.5, h);
+            gl.uniform_2_f32(self.spread.as_ref(), 0.0, 0.0);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.flush();
         }
     }
 
-    /// Draws the whole decoded picture `[u, v, width, height]` of `video` into `target`.
+    /// Draws the whole decoded picture `[u, v, width, height]` of `video`, `texels` across and
+    /// down, into `target`.
     pub fn picture(
         &self,
         target: u32,
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
         video: glow::Texture,
         picture: [f32; 4],
+        texels: (u32, u32),
     ) {
         let [u, v, w, h] = picture;
+        let [spread_u, spread_v] = crate::screen::spread(picture, texels, (width, height));
         let gl = &self.gl;
         // SAFETY: live swapchain texture and video texture; the context is current.
         unsafe {
@@ -182,6 +203,7 @@ impl Renderer {
             gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(video));
             gl.uniform_2_f32(self.offset.as_ref(), u, v);
             gl.uniform_2_f32(self.scale.as_ref(), w, h);
+            gl.uniform_2_f32(self.spread.as_ref(), spread_u, spread_v);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.flush();
