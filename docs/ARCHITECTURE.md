@@ -549,14 +549,17 @@ playback has its own.
   before their segment's first clock are the run-up from the keyframe, and are let go as they
   come so that the decoder never runs out of buffers. At most two decoded pictures are held for
   their time, and the decoder is given only as many units as it needs to give pictures out (six
-  in it at first, one more each 40 ms it gives nothing, up to 32), never all the half second the
+  in it at first, one more each 40 ms it gives nothing while the first in it is due within 20 ms,
+  up to 32), never all the half second the
   Mac sends ahead: a decoder fed that far decodes ahead into every buffer it has and starves
   itself. `operating-rate` is the most, so a seek's run-up decodes fast; `low-latency` is never
   set, as a Qualcomm decoder then gives pictures in decoding order. A new segment flushes the
   decoder; the parameter sets go to it as codec config before the next keyframe, which goes with
   `BUFFER_FLAG_KEY_FRAME`. A keyframe is a unit a decoder can start at, as `openloopd` judges it
   from the NAL units, not the container's flag: an H.264 IDR, or an I picture with a recovery
-  point SEI (an open GOP); an HEVC BLA, IDR or CRA. Pictures before the keyframe decoding
+  point SEI (an open GOP); an HEVC BLA, IDR or CRA. A segment that has gone 2 s with none of
+  those takes the container's keyframes from then on, as some encoders give periodic I pictures
+  with no SEI and no IDR after the first. Pictures before the keyframe decoding
   started at are its leading pictures, which may refer to what came before it, and are never
   shown; after an HEVC CRA its RASL units are dropped until the next IRAP. The picture is the
   visible part of the decoded buffer: the image's crop, else the decoder's output format's
@@ -565,11 +568,13 @@ playback has its own.
   never bleeds in. A movie's swapchain is drawn at the display pixels its screen covers (25 a
   degree in the middle of the display, and a quarter more; never more than the picture's own,
   at most 2560 on a side), each pixel a tent of bilinear taps at most a texel apart reaching to
-  the next pixels' centres, and has no mipmaps and no compositor filtering: the compositor
+  the next pixels' centres, and has no mipmaps and no compositor supersampling: the compositor
   samples it near one to one, and a chain at that size only blends in a blurred level. A
   sampling simulation of a halftone film frame and a zone plate under head motion put that
   ahead of the picture's own size with mipmaps (less shimmer, closer to an ideal filter).
-  `AUTO_LAYER_FILTER` is never on the screen, since it comes and goes with the GPU's load. A
+  The menu's Sharpening switch asks the compositor to sharpen the screen's layer as it does the
+  stream's. `AUTO_LAYER_FILTER` is never on the screen, since it comes and goes with the GPU's
+  load. A
   photo's swapchain is the photo's size with a full chain of mipmaps. The headset logs what
   became of a movie's units (fed, dropped on the way in, RASL dropped) and pictures (decoded,
   shown, passed over, leading) every 5 s while it plays and when it ends, and the time since
@@ -592,6 +597,10 @@ playback has its own.
   where the nearest thing to the eye is the screen's own quad or cylinder, with the layer's
   radius, angle and size, so a seat before the screen hides it as it would in a cinema. The
   subtitles stay over everything, and the screen stays under the hall while the hall fades out.
+  The compositor reprojects a projection layer late for a missed frame for the head's turn only,
+  but puts the screen's layer where it belongs for every move, so the hole would slide against the
+  picture: from a missed display frame until frames have come on time for 3 s the screen goes over
+  the hall instead, with the front wall behind it.
   Otherwise (the stream, a visualizer, passthrough, or the hall fading out after the screen) the
   projection layer is opaque and first, as before. The rows step
   down steeply enough that, from the eyes the screen was placed for, every line to the bottom of
@@ -609,7 +618,8 @@ playback has its own.
   stream, passthrough, a visualizer) it eases back to where it was placed. The hall is
   rasterized: its walls, ceiling, stepped floor and risers, the folded drapes by the screen, and
   each seat's back, cushion, base and arms as rounded boxes (each face a grid that runs around
-  its rounded edges in steps of 22.5°), at most 150 000 triangles, built and uploaded only when
+  its rounded edges in steps of 22.5°; the wearer's row first, then outwards, so the nearest
+  hide the rest before they are shaded), at most 150 000 triangles, built and uploaded only when
   the screen is placed, sized or curved; a screen that rises keeps its hall, and its own triangles
   rise with it. The screen's quad, or its cylinder cut into chords 0.02 rad apart, is drawn in the
   same pass, clear and with depth, so what stands before it hides it. Each eye is drawn with a
@@ -622,7 +632,8 @@ playback has its own.
   shader lights the hall from those thirds as three rectangular lights, with a little bounce, dim
   sconces along the side walls and step lights at the aisles. Until a picture comes the house
   lights are up, a warm light from above that shows the seats and brightens the sconces; they go
-  down over about 0.6 s as the picture's light comes in, and come up again when there is no
+  down to an eighth over about 0.6 s as the picture's light comes in, so the room still reads in
+  a dark scene, and come up again when there is no
   picture. A paused movie's picture stays, and so does its light. Nothing is read back to the
   CPU. Where the driver has `GL_EXT_disjoint_timer_query`, the GPU's time for the theatre, the
   glow and the movie's picture is logged every 5 s as an average display frame's. While a song plays, the Playing page shows its album art, and unless the stream

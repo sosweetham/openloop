@@ -33,6 +33,9 @@ const GLOW_FOLLOW_S: f32 = 0.25;
 /// The house lights go down over about this long once there is a picture to light the hall, and
 /// come up again over as long while there is none.
 const HOUSE_FOLLOW_S: f32 = 0.6;
+/// How far the house lights stay up under a picture: enough that the seats and the room read in
+/// a dark scene.
+const HOUSE_DOWN: f32 = 0.12;
 
 // Each texel of the glow is the mean of a grid over its third of the picture, in linear light.
 // `{sampler}` and `{fetch}` take a movie's external texture or a photo's sRGB one.
@@ -265,7 +268,7 @@ impl Glow {
             .frame_at
             .replace(now)
             .map_or(0.0, |at| now.duration_since(at).as_secs_f32());
-        let house = if picture.is_some() { 0.0 } else { 1.0 };
+        let house = if picture.is_some() { HOUSE_DOWN } else { 1.0 };
         self.house += (house - self.house) * (1.0 - (-dt / HOUSE_FOLLOW_S).exp());
         let last = self.last.take();
         let Some(look) = picture else {

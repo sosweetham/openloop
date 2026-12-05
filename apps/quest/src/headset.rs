@@ -89,14 +89,21 @@ impl Filters {
             .filter(|_| self.sharpen)
     }
 
-    /// The screen: a movie's surface is already drawn at the display's pixels, so nothing unless
-    /// `debug.openloop.screen_filter` asks; never automatic by default, as that comes and goes
-    /// with the GPU's load and the picture's look with it.
+    /// The screen: a movie's surface is already drawn at the display's pixels, so only sharpened
+    /// while the menu's switch is on, unless `debug.openloop.screen_filter` asks for more; never
+    /// automatic by default, as that comes and goes with the GPU's load and the picture's look
+    /// with it.
     fn screen(self) -> Option<xr::sys::CompositionLayerSettingsFB> {
         use crate::debug::ScreenFilter;
         let ss = xr::sys::CompositionLayerSettingsFlagsFB::QUALITY_SUPER_SAMPLING;
+        let sharpening = xr::sys::CompositionLayerSettingsFlagsFB::QUALITY_SHARPENING;
         match crate::debug::screen_filter() {
-            ScreenFilter::None => None,
+            ScreenFilter::None => Self {
+                automatic: false,
+                ..self
+            }
+            .settings(sharpening)
+            .filter(|_| self.sharpen),
             ScreenFilter::SuperSampling => Self {
                 automatic: false,
                 ..self
@@ -312,6 +319,9 @@ pub struct Headset {
     theatre_fade: f32,
     /// The screen the theatre was last drawn around, kept while it fades out.
     hall: Option<Layout>,
+    underlay: hall::Underlay,
+    /// The frame under way follows one that was displayed late.
+    missed: bool,
     /// Writes the wearer's choice of screen to the app's storage, off the render thread.
     keeper: Option<std::sync::mpsc::Sender<String>>,
     started: Instant,
@@ -640,6 +650,8 @@ impl Headset {
             theatre,
             theatre_fade: 0.0,
             hall: None,
+            underlay: hall::Underlay::default(),
+            missed: false,
             keeper,
             started: Instant::now(),
             last_frame: None,
@@ -869,11 +881,10 @@ impl Headset {
         let time = state.predicted_display_time;
         let display_ns = self.to_monotonic(time);
         let period_ns = state.predicted_display_period.as_nanos();
-        self.stats.display_frame(
-            display_ns,
-            period_ns,
-            self.last_display_ns.replace(display_ns),
-        );
+        let last_display_ns = self.last_display_ns.replace(display_ns);
+        self.missed = hall::missed_frame(display_ns, last_display_ns, period_ns);
+        self.stats
+            .display_frame(display_ns, period_ns, last_display_ns);
         // A movie's picture taken at the start of a frame is seen at its display time and
         // stays a frame: released half a frame before it is due, it is seen when due, give or
         // take half a frame.
@@ -1018,7 +1029,7 @@ impl Headset {
                     )
             })
             .collect();
-        // Sharpening is for the stream, which is magnified towards the lens centre.
+        // The stream is sharpened in the projection layer; the screen in its own (`Filters::screen`).
         let video_filter = self.filters.video().filter(|_| self.shown.is_some());
         // While the theatre stands around the screen, the screen goes under the hall, which
         // leaves it a hole where it is the nearest thing to the eye: the seats before it hide it.
@@ -1238,9 +1249,17 @@ impl Headset {
         let step = if self.theatre_wanted() { dt } else { -dt } / FADE_S;
         self.theatre_fade = (self.theatre_fade + step).clamp(0.0, 1.0);
         let shows = self.theatre_fade > 0.0 && self.shown.is_none() && self.passthrough.is_none();
+        let was = self.underlay.under();
+        let under = self.underlay.frame(self.missed, dt);
+        if under != was {
+            log::info!(
+                "theatre: the screen goes {} the hall",
+                if under { "under" } else { "over" }
+            );
+        }
         self.hall
             .filter(|_| shows)
-            .map(|hall| (hall, screen.is_some()))
+            .map(|hall| (hall, screen.is_some() && under))
     }
 
     /// The wearer's new choice of screen, shown at once and kept for the next run.

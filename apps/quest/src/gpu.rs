@@ -85,18 +85,21 @@ impl Timers {
     pub fn frame(&mut self, gl: &glow::Context) {
         // SAFETY: the context is current; the queries are its own and have ended.
         unsafe {
-            // A disjoint event (a clock change, a context switch) spoils every result in flight.
-            let disjoint = gl.get_parameter_i32(GPU_DISJOINT) != 0;
+            let mut taken_ns = [0u64; 3];
             while self.oldest < self.next {
                 let (query, pass) = self.queries[self.oldest % QUERIES];
                 if gl.get_query_parameter_u32(query, QUERY_RESULT_AVAILABLE) == 0 {
                     break;
                 }
-                let ns = gl.get_query_parameter_u64(query, QUERY_RESULT);
-                if !disjoint {
-                    self.total_ns[pass as usize] += ns;
-                }
+                taken_ns[pass as usize] += gl.get_query_parameter_u64(query, QUERY_RESULT);
                 self.oldest += 1;
+            }
+            // GL_EXT_disjoint_timer_query: a disjoint event (a clock change, a context switch)
+            // spoils results in flight, so the flag is read after the results it covers.
+            if gl.get_parameter_i32(GPU_DISJOINT) == 0 {
+                for (total, taken) in self.total_ns.iter_mut().zip(taken_ns) {
+                    *total += taken;
+                }
             }
         }
         self.frames += 1;

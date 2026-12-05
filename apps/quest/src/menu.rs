@@ -187,7 +187,7 @@ pub struct Status {
     pub connected: bool,
     pub video: Option<(u32, u32)>,
     pub passthrough: bool,
-    /// Whether the headset's compositor sharpens the stream; `None` where it cannot.
+    /// Whether the headset's compositor sharpens the stream and the screen; `None` where it cannot.
     pub sharpening: Option<bool>,
     pub route: Option<Route>,
     /// A Mac on the Wi-Fi refused this headset, which it has not paired.

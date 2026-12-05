@@ -234,6 +234,9 @@ pub struct Layout {
     pub size_m: (f32, f32),
     /// The height of its middle.
     pub middle_y: f32,
+    /// The height of its middle where it was placed. `middle_y` is derived from it and never the
+    /// other way round, so that the placed screen is the same at every lift.
+    placed_y: f32,
     /// How far the screen stands above where it was placed, so that the theatre's seats keep
     /// clear of it (`crate::hall::lift`).
     pub lift_m: f32,
@@ -252,6 +255,7 @@ impl Layout {
             distance_m: size.distance_m,
             size_m: fit(aspect, (size.width_m, size.width_m / ROOM_ASPECT)),
             middle_y: anchor.position[1] - BELOW_EYES_M,
+            placed_y: anchor.position[1] - BELOW_EYES_M,
             lift_m: 0.0,
             radius_m: (bend > 0.0).then(|| size.distance_m / bend),
         }
@@ -260,7 +264,7 @@ impl Layout {
     /// The screen `lift_m` above where it was placed.
     pub fn lifted(self, lift_m: f32) -> Self {
         Self {
-            middle_y: self.middle_y - self.lift_m + lift_m,
+            middle_y: self.placed_y + lift_m,
             lift_m,
             ..self
         }
@@ -311,6 +315,7 @@ impl Layout {
         Self {
             size_m: (width, caption_h),
             middle_y: self.middle_y - drop,
+            placed_y: self.placed_y - drop,
             ..*self
         }
     }

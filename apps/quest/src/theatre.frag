@@ -45,7 +45,7 @@ const vec3 CEILING_COLOUR = vec3(0.022, 0.022, 0.026);
 // The step lights and sconces, and the least light the hall ever has, as if its house lights
 // were at their lowest.
 const vec3 WARM = vec3(1.0, 0.52, 0.2);
-const vec3 HOUSE = vec3(0.010, 0.008, 0.0065);
+const vec3 HOUSE = vec3(0.020, 0.016, 0.013);
 // The house lights up, from above: a warm white that shows the hall before the picture does.
 const vec3 HOUSE_UP = vec3(0.36, 0.31, 0.25);
 
@@ -92,7 +92,7 @@ vec3 screen_light(vec3 p, vec3 n) {
 }
 
 vec3 lit(vec3 albedo, vec3 p, vec3 n) {
-    vec3 house = u_house * HOUSE_UP * (0.35 + 0.65 * max(n.y, 0.0) + 0.25 * max(-n.z, 0.0));
+    vec3 house = u_house * HOUSE_UP * (0.5 + 0.5 * max(n.y, 0.0) + 0.25 * max(-n.z, 0.0));
     return albedo * (screen_light(p, n) * u_exposure + bounce * 0.06 + HOUSE + house);
 }
 

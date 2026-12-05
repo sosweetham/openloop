@@ -265,6 +265,49 @@ pub fn to_hall(screen: &Layout, point: Vec3) -> Vec3 {
     )
 }
 
+/// Whether the screen's layer goes under the hall's. The compositor reprojects a projection layer
+/// late for a missed frame for the head's turn only, but puts a quad or cylinder where it belongs
+/// for the head's every move, so the hall's hole slides against the picture while frames are
+/// missed. The hall then goes under the screen, its front wall behind it, until frames have come
+/// on time for [`Self::ON_TIME_S`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Underlay {
+    on_time_s: f32,
+}
+
+impl Default for Underlay {
+    fn default() -> Self {
+        Self {
+            on_time_s: Self::ON_TIME_S,
+        }
+    }
+}
+
+impl Underlay {
+    pub const ON_TIME_S: f32 = 3.0;
+
+    /// Whether the screen goes under the hall this frame, `dt` seconds after the last, which
+    /// `missed` a display frame or not.
+    pub fn frame(&mut self, missed: bool, dt: f32) -> bool {
+        self.on_time_s = if missed {
+            0.0
+        } else {
+            (self.on_time_s + dt).min(Self::ON_TIME_S)
+        };
+        self.under()
+    }
+
+    pub fn under(&self) -> bool {
+        self.on_time_s >= Self::ON_TIME_S
+    }
+}
+
+/// Whether a frame displayed at `display_ns` missed one, the last having been displayed at
+/// `last_ns`, `period_ns` apart.
+pub fn missed_frame(display_ns: i64, last_ns: Option<i64>, period_ns: i64) -> bool {
+    last_ns.is_some_and(|last| display_ns - last > period_ns + period_ns / 2)
+}
+
 /// The screen's lift as the wearer settles: it follows the lift [`lift`] asks for only once the
 /// ask has held for a while, so that a nod or a glance down never moves the screen, eases there,
 /// and comes down again only once the ask has fallen well below for longer still.
@@ -614,7 +657,12 @@ impl Mesh {
 
     fn seats(&mut self, hall: &Hall) {
         let last = Self::seats_in_a_row(hall);
-        for row in -(hall.rows_ahead as i32)..=ROWS_BEHIND as i32 {
+        // The wearer's row, then outwards ahead and behind, so the nearest seats hide the rest.
+        let ahead = (1..=hall.rows_ahead as i32).map(|r| -r);
+        for row in std::iter::once(0)
+            .chain(ahead)
+            .chain(1..=ROWS_BEHIND as i32)
+        {
             let place = Vec3::new(0.0, hall.level(row), row as f32 * PITCH_M + SEAT_BACK_M);
             for seat in -last..=last {
                 let at = place + Vec3::X * seat as f32 * SEAT_W_M;
@@ -1437,9 +1485,33 @@ mod tests {
     }
 
     #[test]
+    fn the_screen_goes_over_the_hall_while_frames_are_missed() {
+        let period = 11_111_111;
+        assert!(!missed_frame(period, Some(0), period));
+        assert!(!missed_frame(period, None, period));
+        assert!(missed_frame(2 * period, Some(0), period));
+        let mut underlay = Underlay::default();
+        assert!(underlay.frame(false, 0.011));
+        assert!(!underlay.frame(true, 0.022));
+        let mut held = 0.0;
+        while !underlay.frame(false, 0.011) {
+            held += 0.011;
+            assert!(held < Underlay::ON_TIME_S + 0.05);
+        }
+        assert!(held > Underlay::ON_TIME_S - 0.05);
+        assert!(!underlay.frame(true, 0.022));
+    }
+
+    #[test]
     fn a_risen_screen_keeps_its_hall() {
         let screen = screen_at(1.2, 3, 2);
-        assert_eq!(MeshKey::new(&screen), MeshKey::new(&screen.lifted(0.3)));
+        let key = MeshKey::new(&screen);
+        let mut risen = screen;
+        for step in 1..=400 {
+            risen = risen.lifted(step as f32 * 0.00173);
+            assert_eq!(MeshKey::new(&risen), key, "at {} m", risen.lift_m);
+            assert_eq!(risen.placed(), screen);
+        }
         assert_ne!(MeshKey::new(&screen), MeshKey::new(&screen_at(1.2, 4, 2)));
     }
 

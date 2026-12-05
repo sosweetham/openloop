@@ -43,6 +43,10 @@ const PREROLL_US: i64 = 400_000;
 /// of their length more is allowed for that, up to [`MAX_RUN_UP_US`].
 const RUN_UP_SHARE: i64 = 4;
 const MAX_RUN_UP_US: i64 = 1_500_000;
+/// A segment whose pictures have gone this long since its first with no unit a decoder can start
+/// at takes the file's own keyframes: some encoders give periodic I pictures with no recovery
+/// point SEI and no IDR after the first.
+const NO_RANDOM_ACCESS_US: i64 = 2_000_000;
 const RESUME_PREROLL_US: i64 = 250_000;
 /// A converted stream starts exactly at its position, with no run-up to decode, into a decoder
 /// the headset made when the movie was announced: less to wait for than a copy.
@@ -791,6 +795,8 @@ struct Pacer<'a> {
     picture_after: Option<Duration>,
     /// Pictures the file marks as keyframes that a decoder cannot start at.
     not_random_access: u32,
+    /// Which units go to the headset as keyframes.
+    keys: Keys,
 }
 
 impl<'a> Pacer<'a> {
@@ -831,6 +837,7 @@ impl<'a> Pacer<'a> {
             tracks_after: None,
             picture_after: None,
             not_random_access: 0,
+            keys: Keys::default(),
         }
     }
 
@@ -1075,7 +1082,11 @@ impl<'a> Pacer<'a> {
         if Some(block.track) == tracks.video {
             for frame in &block.frames {
                 nal::to_annex_b(frame, tracks.prefix, &mut self.scratch);
-                let keyframe = nal::random_access(&self.scratch, tracks.hevc);
+                let keyframe = self.keys.keyframe(
+                    nal::random_access(&self.scratch, tracks.hevc),
+                    block.keyframe,
+                    self.first_video_us.map(|first| media_us - first),
+                );
                 self.not_random_access += u32::from(block.keyframe && !keyframe);
                 let mut data = Vec::with_capacity(tracks.config.len() + self.scratch.len());
                 if keyframe {
@@ -1397,9 +1408,60 @@ impl<'a> Pacer<'a> {
     }
 }
 
+/// Which of a segment's pictures go to the headset as keyframes.
+#[derive(Clone, Copy, Debug, Default)]
+struct Keys {
+    sent: bool,
+    /// The file's own keyframes are taken: none a decoder can start at came in time.
+    container: bool,
+}
+
+impl Keys {
+    /// Whether a picture `since_first_us` after the segment's first goes as a keyframe: it is
+    /// `random_access`, or the file marks it one (`container`) and either none was sent though
+    /// the segment's pictures have run [`NO_RANDOM_ACCESS_US`], or the file's are taken already.
+    fn keyframe(
+        &mut self,
+        random_access: bool,
+        container: bool,
+        since_first_us: Option<i64>,
+    ) -> bool {
+        let late = !self.sent && since_first_us.is_some_and(|us| us >= NO_RANDOM_ACCESS_US);
+        let taken = container && (self.container || late);
+        self.container |= taken && !random_access;
+        self.sent |= random_access || taken;
+        random_access || taken
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_with_no_random_access_falls_back_to_its_own_keyframes() {
+        let mut keys = Keys::default();
+        assert!(
+            !keys.keyframe(false, true, None),
+            "the first, an I picture with no SEI"
+        );
+        assert!(!keys.keyframe(false, false, Some(40_000)));
+        assert!(!keys.keyframe(false, true, Some(1_000_000)));
+        assert!(keys.keyframe(false, true, Some(NO_RANDOM_ACCESS_US)));
+        assert!(!keys.keyframe(false, false, Some(NO_RANDOM_ACCESS_US + 40_000)));
+        assert!(
+            keys.keyframe(false, true, Some(3 * NO_RANDOM_ACCESS_US)),
+            "taken from then on"
+        );
+
+        let mut keys = Keys::default();
+        assert!(keys.keyframe(true, true, None), "an IDR");
+        assert!(
+            !keys.keyframe(false, true, Some(NO_RANDOM_ACCESS_US)),
+            "a file with IDRs keeps to them"
+        );
+        assert!(keys.keyframe(true, false, Some(5 * NO_RANDOM_ACCESS_US)));
+    }
 
     fn movie(codec: &str, profile: &str, pix: &str, width: u32) -> Probe {
         Probe {

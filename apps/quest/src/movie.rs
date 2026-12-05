@@ -18,7 +18,7 @@ use ndk::media::media_codec::{
 use ndk::native_window::NativeWindow;
 use openloop_protocol::{ClientTime, MediaClock, MediaVideoFormat, VideoCodec};
 
-use crate::media::{Pace, Unit, pace};
+use crate::media::{Pace, Unit, pace, shown_at};
 use crate::nal;
 use crate::net::now_ns;
 use crate::screen::Rect;
@@ -31,20 +31,22 @@ const MAX_WAITING: usize = 600;
 /// into while it is held.
 const MAX_READY: usize = 2;
 const POLL: Duration = Duration::from_millis(2);
-/// The reader's images the render thread holds at once: the one bound to its texture, which the
-/// glow samples too; the newer one `acquire_latest_image` takes before letting that go; and up to
-/// two released by the pacer since its last frame (a 60 fps movie under a 45 Hz render). An image
-/// let go is handed back with its GPU fence at once (`AImage_deleteAsync`), so it holds none. The
-/// decoder's own buffers, its DPB, are on the other side of the queue, which MediaCodec sizes.
+/// The reader's images acquired at once: the one bound to the render thread's texture, which the
+/// glow samples too; the newer one `acquire_latest_image` takes before letting that go; and two
+/// more for those let go whose GPU fence (`AImage_deleteAsync`) has not yet signalled. Pictures
+/// the pacer released and the reader has not acquired stay queued in the reader's queue, as do
+/// the decoder's own buffers, its DPB and the pictures it holds out, which MediaCodec sizes.
 const IMAGES: i32 = 1 + 1 + 2;
 /// Units in the decoder, fed and not yet come out, at first. A decoder that buffers more to put
 /// pictures in order (B-pyramids, a stream with no `max_dec_frame_buffering`) shows it by giving
-/// nothing while this many are in; it is then given one more each [`STARVED`], up to
-/// [`MOST_AHEAD`]. Feeding all the movie sent, as far as half a second ahead, would let it decode
+/// nothing while this many are in and the first of them is due within [`DUE_SOON`]; it is then
+/// given one more each [`STARVED`], up to [`MOST_AHEAD`]. A picture merely not due yet asks for
+/// no more. Feeding all the movie sent, as far as half a second ahead, would let it decode
 /// that far ahead into every buffer it has, and starve itself (`queueOutputs: Allocation failed`).
 const FIRST_AHEAD: usize = 6;
 const MOST_AHEAD: usize = 32;
 const STARVED: Duration = Duration::from_millis(40);
+const DUE_SOON_NS: i64 = 20_000_000;
 /// Until the render thread has measured its own.
 const FIRST_LEAD_NS: i64 = 30_000_000;
 /// What became of the units and pictures is logged this often while the movie plays.
@@ -333,7 +335,10 @@ impl Pacer {
             while let Ok(input) = rx.try_recv() {
                 self.take(input, codec, &mut ready);
             }
-            self.feed(codec, ready.is_empty());
+            let clock = self.clock.filter(|c| Some(c.segment) == self.segment);
+            let due_by = ClientTime(now_ns() + lead.load(Ordering::Relaxed));
+            let starving = ready.is_empty() && self.first_due(clock.as_ref(), due_by);
+            self.feed(codec, starving);
             while ready.len() < MAX_READY {
                 match codec.dequeue_output_buffer(Duration::ZERO) {
                     Ok(DequeuedOutputBufferInfoResult::Buffer(buffer)) => {
@@ -364,8 +369,6 @@ impl Pacer {
             }
             times.clear();
             times.extend(ready.iter().map(|(_, pts)| *pts));
-            let clock = self.clock.filter(|c| Some(c.segment) == self.segment);
-            let due_by = ClientTime(now_ns() + lead.load(Ordering::Relaxed));
             let Pace { skip, show } = pace(&times, clock.as_ref(), due_by);
             self.tally.passed += skip as u64;
             for (buffer, _) in ready.drain(..skip) {
@@ -382,6 +385,21 @@ impl Pacer {
                 tallied = (Instant::now(), self.tally.clone());
             }
         }
+    }
+
+    /// Whether the first picture in the decoder is due within [`DUE_SOON_NS`] of `due_by` by
+    /// `clock`, the decoder's segment's; before that clock comes, pictures are run-up, due at
+    /// once.
+    fn first_due(&self, clock: Option<&MediaClock>, due_by: ClientTime) -> bool {
+        let Some(clock) = clock else {
+            return true;
+        };
+        let soon = ClientTime(due_by.0.saturating_add(DUE_SOON_NS));
+        self.in_codec
+            .iter()
+            .min()
+            .and_then(|&pts| shown_at(clock, pts))
+            .is_some_and(|at| at <= soon)
     }
 
     /// A picture of time `pts` has come out of the decoder.
@@ -461,7 +479,7 @@ impl Pacer {
     }
 
     /// Gives the decoder the units waiting, as many as it has room for; `starving` when no
-    /// picture waits to be shown.
+    /// picture waits to be shown and the first in the decoder is due.
     fn feed(&mut self, codec: &MediaCodec, starving: bool) {
         if starving
             && !self.waiting.is_empty()
