@@ -6,10 +6,12 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use glam::Vec3;
 use glow::HasContext;
 use openloop_protocol::{ClientTime, MediaClock, MediaStarted, Pose};
 use openxr as xr;
 
+use crate::hall::{self, Lift};
 use crate::media::{Media, Unit};
 use crate::movie::Movie;
 use crate::panel::Panel;
@@ -313,6 +315,10 @@ pub struct Cinema {
     /// Of the picture on show, wide to high.
     aspect: f32,
     view: View,
+    /// How far the screen has risen to stay clear of the theatre's seats.
+    lift: Lift,
+    /// The screen was placed, sized or curved: it goes straight to the lift it needs.
+    relift: bool,
     /// The runtime has cylinder layers (XR_KHR_composition_layer_cylinder).
     curves: bool,
     glow: Glow,
@@ -346,6 +352,8 @@ impl Cinema {
             anchor: None,
             aspect: 16.0 / 9.0,
             view: View::default(),
+            lift: Lift::default(),
+            relift: true,
             curves,
             glow: Glow::new(&renderer.gl)?,
             photo: None,
@@ -423,6 +431,7 @@ impl Cinema {
 
     /// How large, how curved and in what the screen shows from now on.
     pub fn set_view(&mut self, view: View) {
+        self.relift |= view != self.view;
         self.view = view;
     }
 
@@ -430,7 +439,28 @@ impl Cinema {
     pub fn layout(&self) -> Option<Layout> {
         let anchor = self.anchor.as_ref()?;
         self.surface.as_ref().filter(|s| s.drawn)?;
-        Some(Layout::new(anchor, self.view, self.aspect, self.curves))
+        let placed = Layout::new(anchor, self.view, self.aspect, self.curves);
+        Some(placed.lifted(self.lift.now()))
+    }
+
+    /// Raises the screen, `dt` seconds on, as far as the theatre's seats ask from `eyes`, both
+    /// in the tracking space, or lowers it when they ask less; see [`Lift`]. Without the theatre
+    /// there are no seats to clear. While `hold` it only finishes a move it began.
+    pub fn follow_eyes(&mut self, eyes: &[Vec3; 2], dt: f32, hold: bool) {
+        let Some(screen) = self.layout() else {
+            return;
+        };
+        let asked = if self.view.theatre() {
+            hall::lift(&screen, eyes)
+        } else {
+            0.0
+        };
+        let most = hall::most_lift(&screen);
+        if std::mem::take(&mut self.relift) {
+            self.lift.snap(asked, most);
+        } else {
+            self.lift.follow(asked, most, dt, hold);
+        }
     }
 
     /// The picture's colour by thirds, linear, in texels 0 to 2 of row 0.
@@ -484,6 +514,7 @@ impl Cinema {
             self.anchor = None;
         } else if self.anchor.is_none() {
             self.anchor = head.map(screen::anchor);
+            self.relift = true;
         }
         let look = match (&self.showing, self.photo, self.picture) {
             _ if !lit => None,

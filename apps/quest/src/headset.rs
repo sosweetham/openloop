@@ -6,6 +6,7 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::Instant;
 
+use glam::Vec3;
 use glow::HasContext;
 use openloop_protocol::{
     ClientTime, ControllerState, DeviceProfile, Fov, Haptics, Message, PROTOCOL_VERSION, Pose,
@@ -763,6 +764,9 @@ impl Headset {
             .replace(now)
             .map_or(0.0, |at| now.duration_since(at).as_secs_f32())
             .min(0.1);
+        let eyes = views.map(|view| Vec3::from_array(view.pose.position));
+        let menu_open = self.menu.panel().is_some();
+        self.cinema.follow_eyes(&eyes, dt, menu_open);
         let visualize = self.listen(dt);
         let theatre = self.theatre_shows(dt);
         let eased = ease(self.fade);
@@ -838,7 +842,18 @@ impl Headset {
             .collect();
         // Sharpening is for the stream, which is magnified towards the lens centre.
         let video_filter = self.filters.video().filter(|_| self.shown.is_some());
+        // While the theatre stands around the screen, the screen goes under the hall, which
+        // leaves it a hole where it is the nearest thing to the eye: the seats before it hide it.
+        // `theatre.frag` writes premultiplied alpha, the default without
+        // XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT.
+        let underlay = matches!(theatre, Some((_, true)));
+        let hall_flags = if underlay {
+            xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
+        } else {
+            xr::CompositionLayerFlags::EMPTY
+        };
         let mut video = xr::CompositionLayerProjection::new()
+            .layer_flags(hall_flags)
             .space(&self.space)
             .views(&projection)
             .into_raw();
@@ -846,10 +861,11 @@ impl Headset {
         // SAFETY: the builder's own fields, and `video_filter`, which outlives `end` below.
         let video = unsafe { xr::CompositionLayerProjection::from_raw(video) };
         let room = self.passthrough.as_ref().map(Passthrough::layer);
-        let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::OpenGlEs>> = Vec::with_capacity(5);
+        let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::OpenGlEs>> = Vec::with_capacity(6);
         match &room {
             Some(room) => layers.push(passthrough::as_base(room)),
-            None => layers.push(&*video),
+            None if !underlay => layers.push(&*video),
+            None => {}
         }
         // Photos and movies have more texels than the display has pixels for them.
         let screen_filter = self.filters.menu();
@@ -860,6 +876,10 @@ impl Headset {
         if let Some(screen) = &screen {
             layers.push(screen.base());
         }
+        if underlay && room.is_none() {
+            layers.push(&*video);
+        }
+        // Subtitles stay over the hall, readable whatever stands before the screen.
         let caption = self.cinema.caption(&self.space);
         if let Some(caption) = &caption {
             layers.push(caption.base());

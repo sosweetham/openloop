@@ -234,6 +234,9 @@ pub struct Layout {
     pub size_m: (f32, f32),
     /// The height of its middle.
     pub middle_y: f32,
+    /// How far the screen stands above where it was placed, so that the theatre's seats keep
+    /// clear of it (`crate::hall::lift`).
+    pub lift_m: f32,
     /// Of its cylinder; `None` when flat.
     pub radius_m: Option<f32>,
 }
@@ -249,8 +252,23 @@ impl Layout {
             distance_m: size.distance_m,
             size_m: fit(aspect, (size.width_m, size.width_m / ROOM_ASPECT)),
             middle_y: anchor.position[1] - BELOW_EYES_M,
+            lift_m: 0.0,
             radius_m: (bend > 0.0).then(|| size.distance_m / bend),
         }
+    }
+
+    /// The screen `lift_m` above where it was placed.
+    pub fn lifted(self, lift_m: f32) -> Self {
+        Self {
+            middle_y: self.middle_y - self.lift_m + lift_m,
+            lift_m,
+            ..self
+        }
+    }
+
+    /// The screen where it was placed, before any lift.
+    pub fn placed(self) -> Self {
+        self.lifted(0.0)
     }
 
     /// Ahead of the wearer, level.

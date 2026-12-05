@@ -17,8 +17,8 @@ uniform sampler2D u_glow;
 vec3 glow(int i) { return texelFetch(u_glow, ivec2(i, 0), 0).rgb; }
 "#;
 const BODY: &str = include_str!("theatre.frag");
-/// Of each eye's swapchain, which the compositor scales up: the hall is dark and soft, and its
-/// seats are sphere-traced.
+/// Of each eye's swapchain, which the compositor scales up: the hall is dark and soft, and each of
+/// its pixels walks the seats its ray passes.
 pub const SCALE: f32 = 0.7;
 
 pub struct Theatre {
@@ -71,7 +71,8 @@ impl Theatre {
 
     /// Draws the hall around `screen` as `view` sees it into [`Theatre::extent`] of `target`, an
     /// eye's swapchain image of `size`, lit by `glow` and `fade` of the way in from the
-    /// placeholder. Unless `up`, the screen's layer is not up, and its place is front wall.
+    /// placeholder, premultiplied. While `up`, the screen's layer lies under the hall, which is
+    /// clear where the screen is the nearest thing to the eye; otherwise its place is front wall.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,

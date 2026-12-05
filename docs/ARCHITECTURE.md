@@ -554,12 +554,30 @@ playback has its own.
   over the same 1.2 s, while a photo or a movie shows and neither the stream, passthrough nor a
   song's visualizer does: `theatre.frag` intersects each eye's rays with a cinema hall laid out
   around the screen by `hall.rs`. The wall behind the screen is black velvet; the rows of seats
-  step down towards the screen, steeply enough that no seat rises into the line from the eyes to
-  the bottom of the picture (the screen is a layer over the hall, so a seat there would show
-  through it), and up behind the wearer, whose own seat is left out. Larger screens get a larger
-  hall with more rows. The hall's planes and steps are intersected exactly and only the seats are
-  sphere-traced, inside each row's box; a near miss covers part of the pixel, so their edges are
-  smooth, and patterns finer than a pixel fade out. It is lit by the picture: every frame a draw
+  step down towards the screen and up behind the wearer, whose own seat is left out. Larger
+  screens get a larger hall with more rows. While the theatre shows, the screen's layer goes under
+  the projection layer the hall is drawn into, as an underlay: the hall's layer blends by its
+  premultiplied alpha (`XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT`) and is clear exactly
+  where the first thing an eye's ray meets is the screen's own quad or cylinder, with the layer's
+  radius, angle and size, so a seat before the screen hides it as it would in a cinema. The
+  subtitles stay over everything. Otherwise (the stream, a visualizer, passthrough, or the hall
+  fading out after the screen) the projection layer is opaque and first, as before. The rows step
+  down steeply enough that, from the eyes the screen was placed for, every line to the bottom of
+  the picture, across its whole width, clears every seat back by 0.12 m: a curved screen's ends
+  come nearer the eyes and sit lower in view. As the wearer slouches, sits lower or leans, the
+  screen rises (with its subtitles, its light and its spill on the wall) just enough for every line
+  from either eye to the bottom of the picture to pass 5 cm over the seats, checked against the
+  rows' back tops each frame. It moves only once the ask has held for 0.6 s, eases there over
+  0.8 s, goes 4 cm higher than asked, comes down only once the ask has stayed 14 cm under its lift for 3 s,
+  and stays under the ceiling and within 10° above the eyes it was placed for; while the menu is
+  open it does not start a move, and it goes straight to its lift when placed, sized, curved or
+  given the theatre. The hall's planes and steps, and each seat's back, cushion, base and arms,
+  are intersected exactly: a seat's part is a rounded box, met first as the convex box with its
+  edges cut back (nine slabs), then in at most four steps to its rounding, where a ray that has
+  not arrived counts as a hit. Each row's seats are cells walked in the ray's order, the first
+  cell with a hit holding the nearest; so nothing behind a seat ever shows through it. Only a near
+  miss in front of the nearest hit covers part of its pixel, so the seats' edges are smooth, and
+  patterns finer than a pixel fade out. It is lit by the picture: every frame a draw
   into a 3 × 1 sRGB texture averages 24 taps of each third of the movie's or photo's texture and
   blends them in with a 0.25 s time constant, and the shader lights the hall from those thirds as
   three rectangular lights, with a little bounce, dim sconces along the side walls and step
