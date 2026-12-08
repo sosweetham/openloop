@@ -702,10 +702,16 @@ playback has its own.
   first. Under Auto the Mac moves by the headset's `MediaHealth`, sent about once a second (what
   was received, fed, decoded, shown, passed, late; starvation; how far ahead it has; decode
   times; frames missed): down a rung after two bad windows of four reports, two rungs on a
-  severe one (a fifth of pictures passed or late, or under 100 ms buffered); up after 30 s good
-  with the link at most 0.6 of its measured rate and under 1% passed; an upgrade gone bad within
-  20 s is undone and not tried again for 5 min, doubling to 40 min; it settles 10 s after a move
-  and moves at most once each 15 s. A rung the headset's decoders (`DeviceProfile` lists them,
+  severe one (a fifth of pictures out of the decoder late, or passed or shown late, or under
+  100 ms buffered); up after 30 s good with the link at most 0.6 of its measured rate and under
+  1% passed; an upgrade gone bad within 20 s is undone and not tried again for 5 min, doubling to
+  40 min. Pictures passed or shown late count only in reports with no display frame missed: a
+  render loop that misses frames (the menu open, a decoder being made) shows them late at any
+  rung. Pictures out of the decoder late with under 250 ms buffered are the Mac's or the link's,
+  not the headset's. A downgrade for the headset's sake whose rung is no better once settled,
+  within 25 s, is undone, and that rung and those below wait as an upgrade's would. It settles
+  10 s after a start, seek, change of tracks or move, the windows before that not counting, and
+  moves at most once each 15 s; a move is logged with the window's sums. A rung the headset's decoders (`DeviceProfile` lists them,
   from MediaCodecList) cannot take is never sent. A fixed rung at least as wide as the film is the
   film's own. A headset that lists no decoders sends no `MediaHealth`, so its Auto is Original.
 - **HDR.** HEVC Main 10 in PQ (HDR10, HDR10+) or HLG goes as it is when the headset says it

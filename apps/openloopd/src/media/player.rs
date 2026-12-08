@@ -2387,7 +2387,10 @@ impl<'a> Pacer<'a> {
                     return None;
                 }
                 let (rung, reason) = self.auto.observe(now / 1_000_000, &sample)?;
-                log!("media: {reason:?}: to {rung:?} after {health:?}");
+                log!(
+                    "media: {reason:?}: to {rung:?} after a window of {}; last {health:?}",
+                    self.auto.judged()
+                );
                 self.end_sound();
                 Some(here)
             }
