@@ -98,8 +98,9 @@ Pre-release. Build from source. Planned work is tracked in the repository's
   interaction profiles.
 - **An in-headset menu.** Holding the left controller's menu button opens OpenLoop's menu (a
   short press still reaches the app). It recentres the view and switches passthrough and the
-  headset's sharpening, and its status line says whether the headset is connected and which
-  way (`· adb` or `· USB networking`). While it is open the app loses input focus, so apps can
+  headset's sharpening, and its status line says whether the headset is connected, to what
+  ("Connected to the Mac", or "the Linux PC" with openloopd on Linux), and which way (`· adb` or
+  `· USB networking`). While it is open the app loses input focus, so apps can
   pause.
 - **Stock Godot.** A Godot 4.7 project with OpenXR enabled runs with no OpenLoop-specific code;
   [`examples/godot/hello`](examples/godot/hello) is the acceptance test.

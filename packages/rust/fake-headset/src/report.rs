@@ -2,9 +2,10 @@
 //! quality gates are judged on. Serialises to the JSON the command line writes.
 
 use openloop_protocol::{
-    AudioFormat, AudioPacket, ClientTime, DeviceProfile, Haptics, LibraryApp, MediaClock, MediaCue,
-    MediaFrame, MediaImageCue, MediaListing, MediaPicture, MediaStarted, MediaTrack, MediaTracks,
-    MediaVideo, PROTOCOL_VERSION, ServerHello, VideoFrame, VideoInfo, WifiHost,
+    AudioFormat, AudioPacket, ClientTime, DeviceProfile, Haptics, HostSystem, LibraryApp,
+    MediaClock, MediaCue, MediaFrame, MediaImageCue, MediaListing, MediaPicture, MediaStarted,
+    MediaTrack, MediaTracks, MediaVideo, PROTOCOL_VERSION, ServerHello, VideoFrame, VideoInfo,
+    WifiHost,
 };
 use serde::Serialize;
 
@@ -466,6 +467,9 @@ pub struct Report {
     pub library: LibraryReport,
     pub media: MediaReport,
     pub wifi_hosts: Vec<WifiHostEvent>,
+    /// The system the computer said it runs, as `HostSystem` names it ("Linux"), the latest
+    /// link's.
+    pub host_system: Option<String>,
     pub tracking_sent: u64,
     pub client_stats_sent: u64,
     pub clock_pings: PingReport,
@@ -505,6 +509,7 @@ pub struct Recorder {
     library: LibraryReport,
     media: MediaReport,
     wifi_hosts: Vec<WifiHostEvent>,
+    host_system: Option<String>,
     assembling: Option<Assembling>,
     tracking_sent: u64,
     client_stats_sent: u64,
@@ -545,6 +550,7 @@ impl Recorder {
             library: LibraryReport::default(),
             media: MediaReport::default(),
             wifi_hosts: Vec::new(),
+            host_system: None,
             assembling: None,
             tracking_sent: 0,
             client_stats_sent: 0,
@@ -910,6 +916,10 @@ impl Recorder {
         });
     }
 
+    pub fn host(&mut self, system: HostSystem) {
+        self.host_system = Some(format!("{system:?}"));
+    }
+
     pub fn app_notice(&mut self, at: i64, id: u32, text: String) {
         let at_s = self.seconds(at);
         self.library.notices.push(NoticeEvent { at_s, id, text });
@@ -1006,6 +1016,7 @@ impl Recorder {
             library: self.library.clone(),
             media: self.media.clone(),
             wifi_hosts: self.wifi_hosts.clone(),
+            host_system: self.host_system.clone(),
             tracking_sent: self.tracking_sent,
             client_stats_sent: self.client_stats_sent,
             clock_pings: PingReport {

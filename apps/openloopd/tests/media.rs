@@ -351,6 +351,13 @@ fn the_wearers_media_is_browsed_pictured_and_played_and_never_changed() {
     let headset = FakeHeadset::connect(Config::new(headset_port(&dir))).unwrap();
 
     let places = browse(&headset, 1, "");
+    // The headset is told what this computer runs, to name it to the wearer.
+    let system = if cfg!(target_os = "macos") {
+        "MacOs"
+    } else {
+        "Linux"
+    };
+    assert_eq!(headset.report().host_system.as_deref(), Some(system));
     let names: Vec<(&str, u8)> = places
         .entries
         .iter()

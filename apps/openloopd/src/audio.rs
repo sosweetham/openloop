@@ -184,7 +184,14 @@ impl Audio {
         let (commands, receiver) = mpsc::channel();
         let notes = Arc::new(Notes::default());
         let said = match source {
-            Source::Off => Some("off; apps play on the Mac".to_owned()),
+            Source::Off => Some(format!(
+                "off; apps play on {}",
+                if cfg!(target_os = "macos") {
+                    "the Mac"
+                } else {
+                    "this computer"
+                }
+            )),
             Source::Synthetic => Some(format!(
                 "a synthetic {} Hz tone stands in for every app",
                 Tone::default().frequency_hz

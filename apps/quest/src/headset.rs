@@ -651,6 +651,7 @@ impl Headset {
                 visualizer: 0,
                 view: screen_view,
                 curves,
+                host: None,
             },
             passthrough: None,
             view_space,
@@ -789,6 +790,7 @@ impl Headset {
                     log::info!("streaming link down");
                     self.status.connected = false;
                     self.status.route = None;
+                    self.status.host = None;
                     self.end_video();
                     self.media.reset();
                     self.assembler = Assembler::default();
@@ -801,6 +803,10 @@ impl Headset {
                         note,
                     } = answer;
                     self.media.pictured(request, picture, note, Instant::now());
+                }
+                Event::Message(Message::Host { system }) => {
+                    log::info!("the computer runs {system:?}");
+                    self.status.host = Some(system);
                 }
                 Event::Message(Message::MediaListing(listing)) => self.media.listed(listing),
                 Event::Message(Message::MediaStarted(started)) => {

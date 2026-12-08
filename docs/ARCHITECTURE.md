@@ -936,6 +936,12 @@ profiles, and features (hand tracking, passthrough, boundary). `openloopd` confi
 that profile, so another Android OpenXR headset is a profile plus quirks, and Vision Pro is a new
 client with no Mac-side change.
 
+Nor does the headset assume a Mac. Once a link's hello is accepted, before anything else on it,
+the computer sends `Host` (kind 40) with the system it runs: `HostSystem` macOS, Linux or
+Windows, a byte that later systems extend. The menu names the computer by it: "the Mac", "the
+Linux PC" or "the Windows PC". Before a link has said, while unlinked, from an openloopd that
+does not send it, or for a code it has no name for, the menu says "the computer".
+
 ## Quest client
 
 Pure Rust plus an `AndroidManifest.xml`: `NativeActivity` via `android-activity`, OpenXR

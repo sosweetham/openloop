@@ -429,6 +429,7 @@ impl Shared {
                 lock(&self.recorder).media_ended(arrival, session, note);
             }
             Message::WifiHost(host) => lock(&self.recorder).wifi_host(arrival, host),
+            Message::Host { system } => lock(&self.recorder).host(system),
             Message::MediaTracks(tracks) => lock(&self.recorder).media_tracks(arrival, tracks),
             Message::MediaImageCue(cue) => lock(&self.recorder).media_image_cue(arrival, cue),
             Message::MediaVideo(video) => lock(&self.recorder).media_video(arrival, video),
@@ -654,5 +655,6 @@ fn name(message: &Message) -> &'static str {
         Message::MediaVideo(_) => "MediaVideo",
         Message::SetMediaQuality { .. } => "SetMediaQuality",
         Message::MediaHealth(_) => "MediaHealth",
+        Message::Host { .. } => "Host",
     }
 }
