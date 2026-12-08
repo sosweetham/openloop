@@ -3,9 +3,10 @@
 //! maps to pixels.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
 
-use fontdue::{Font, FontSettings};
+use fontdue::{Font, FontSettings, Metrics};
 
 /// sRGB colour with straight alpha.
 pub type Rgba = [u8; 4];
@@ -26,6 +27,8 @@ pub struct Image<'a> {
 
 const SYSTEM_FONT: &str = "/system/fonts/Roboto-Regular.ttf";
 const ELLIPSIS: &str = "…";
+/// Glyphs kept rasterised; past this many the cache starts again.
+const MOST_GLYPHS: usize = 2048;
 
 pub struct Canvas {
     pub width: usize,
@@ -34,6 +37,8 @@ pub struct Canvas {
     pub pixels: Vec<u8>,
     scale: f32,
     font: Option<Font>,
+    /// Each glyph drawn, by character and pixel size: rasterising one is most of a redraw.
+    glyphs: HashMap<(char, u32), (Metrics, Vec<u8>)>,
 }
 
 /// Loads a TrueType font; `None`, logged, when it cannot.
@@ -69,6 +74,7 @@ impl Canvas {
             pixels: vec![0; width * height * 4],
             scale,
             font,
+            glyphs: HashMap::new(),
         }
     }
 
@@ -108,17 +114,68 @@ impl Canvas {
     }
 
     /// Coverage comes from the signed distance to the rounded rectangle, so edges are smooth.
+    /// Only the pixels near its edge are measured: the rest are covered whole.
     pub fn rounded_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Rgba) {
         let rect = self.to_pixels(x, y, w, h);
-        let radius = radius * self.scale;
+        let (rx, ry, rw, rh) = rect;
+        let radius = (radius * self.scale).min(rw / 2.0).min(rh / 2.0).max(0.0);
         let (rows, cols) = self.span(rect);
+        let corner = radius.max(0.5);
         for py in rows {
+            let cy = py as f32 + 0.5;
+            // Pixel centres at least half a pixel inside, and clear of the corners, are covered
+            // whole: their signed distance is at most -0.5.
+            let inset = if cy >= ry + corner && cy <= ry + rh - corner {
+                0.5
+            } else if cy >= ry + 0.5 && cy <= ry + rh - 0.5 {
+                corner
+            } else {
+                f32::INFINITY
+            };
+            let whole = if inset.is_finite() {
+                let first = (rx + inset - 0.5).ceil().max(cols.start as f32) as usize;
+                let last = (rx + rw - inset - 0.5).floor();
+                let end = if last < 0.0 {
+                    0
+                } else {
+                    (last as usize + 1).min(cols.end)
+                };
+                first..end.max(first)
+            } else {
+                cols.start..cols.start
+            };
             for px in cols.clone() {
-                let coverage = rounded_coverage(px as f32 + 0.5, py as f32 + 0.5, rect, radius);
+                if whole.contains(&px) {
+                    continue;
+                }
+                let coverage = rounded_coverage(px as f32 + 0.5, cy, rect, radius);
                 if coverage > 0.0 {
                     self.blend(px, py, color, coverage);
                 }
             }
+            self.fill_row(py, whole, color);
+        }
+    }
+
+    /// Covers `cols` of row `y` whole with `color`, as [`Self::blend`] does at full coverage.
+    fn fill_row(&mut self, y: usize, cols: Range<usize>, color: Rgba) {
+        if cols.is_empty() {
+            return;
+        }
+        let row =
+            &mut self.pixels[(y * self.width + cols.start) * 4..(y * self.width + cols.end) * 4];
+        if color[3] == 255 {
+            for pixel in row.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[color[0], color[1], color[2], 255]);
+            }
+            return;
+        }
+        let alpha = f32::from(color[3]) / 255.0;
+        for pixel in row.chunks_exact_mut(4) {
+            for (dst, &src) in pixel[..3].iter_mut().zip(&color[..3]) {
+                *dst = (f32::from(src) * alpha + f32::from(*dst) * (1.0 - alpha)).round() as u8;
+            }
+            pixel[3] = (255.0 * alpha + f32::from(pixel[3]) * (1.0 - alpha)).round() as u8;
         }
     }
 
@@ -301,9 +358,16 @@ impl Canvas {
         let Some(font) = self.font.take() else {
             return;
         };
+        let mut glyphs = std::mem::take(&mut self.glyphs);
+        if glyphs.len() > MOST_GLYPHS {
+            glyphs.clear();
+        }
         let mut pen = x;
         for ch in text.chars() {
-            let (metrics, bitmap) = font.rasterize(ch, size);
+            let (metrics, bitmap) = glyphs
+                .entry((ch, size.to_bits()))
+                .or_insert_with(|| font.rasterize(ch, size));
+            let metrics = *metrics;
             let left = (pen + metrics.xmin as f32).round() as i64;
             let top = (baseline - metrics.height as f32 - metrics.ymin as f32).round() as i64;
             for row in 0..metrics.height {
@@ -320,6 +384,7 @@ impl Canvas {
             }
             pen += metrics.advance_width;
         }
+        self.glyphs = glyphs;
         self.font = Some(font);
     }
 
@@ -378,6 +443,33 @@ pub(crate) mod tests {
 
     fn solid(size: usize, color: Rgba) -> Vec<u8> {
         color.repeat(size * size)
+    }
+
+    #[test]
+    fn a_rounded_rectangle_covers_its_inside_whole_and_measures_its_edge() {
+        for (rect, radius, color) in [
+            ((0.0, 0.0, 64.0, 40.0), 12.0, [10, 20, 30, 255]),
+            ((3.3, 2.7, 30.4, 17.9), 6.5, [200, 100, 50, 128]),
+            ((10.5, 5.5, 20.0, 9.0), 0.0, [255, 255, 255, 255]),
+            ((1.2, 1.7, 9.0, 3.2), 0.3, [9, 9, 9, 77]),
+            ((-5.0, -4.0, 80.0, 60.0), 30.0, [1, 2, 3, 200]),
+        ] {
+            let mut fast = Canvas::with_font(48, 32, 1.0, None);
+            fast.pixels.fill(90);
+            let mut slow = Canvas::with_font(48, 32, 1.0, None);
+            slow.pixels.fill(90);
+            fast.rounded_rect(rect.0, rect.1, rect.2, rect.3, radius, color);
+            let (rows, cols) = slow.span(rect);
+            for py in rows {
+                for px in cols.clone() {
+                    let coverage = rounded_coverage(px as f32 + 0.5, py as f32 + 0.5, rect, radius);
+                    if coverage > 0.0 {
+                        slow.blend(px, py, color, coverage);
+                    }
+                }
+            }
+            assert!(fast.pixels == slow.pixels, "{rect:?} r {radius}");
+        }
     }
 
     #[test]

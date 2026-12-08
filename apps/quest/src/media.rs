@@ -332,8 +332,11 @@ pub struct Note {
 
 #[derive(Default)]
 pub struct Media {
-    /// Changes with everything the menu shows of this.
+    /// Changes with everything the menu shows of this but the movie's health.
     revision: u64,
+    /// Changes with each health report, about once a second; only the Quality page shows it,
+    /// and a redraw for it on any other page would cost the render loop frames for nothing.
+    health_revision: u64,
     requests: u32,
     /// What to send the Mac, in order.
     pub outbox: Vec<Message>,
@@ -363,6 +366,10 @@ pub struct Media {
 impl Media {
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn health_revision(&self) -> u64 {
+        self.health_revision
     }
 
     fn changed(&mut self) {
@@ -475,7 +482,7 @@ impl Media {
         };
         playback.health = Some(health);
         self.outbox.push(Message::MediaHealth(health));
-        self.changed();
+        self.health_revision += 1;
     }
 
     fn say(&mut self, text: String) {
@@ -1904,6 +1911,25 @@ mod tests {
             ..clock(7, 1, 3_000_000, false)
         });
         assert_eq!(media.playback().unwrap().cue(at(5)), None, "seeked away");
+    }
+
+    #[test]
+    fn a_health_report_goes_to_the_mac_without_redrawing_the_whole_menu() {
+        let mut media = at_home(vec![entry("a.mkv", MediaKind::Video)]);
+        media.started(started(3, true), Instant::now());
+        let (revision, health) = (media.revision(), media.health_revision());
+        media.report_health(MediaHealth {
+            session: 3,
+            decoded: 24,
+            ..MediaHealth::default()
+        });
+        assert_eq!(media.revision(), revision);
+        assert_eq!(media.health_revision(), health + 1);
+        assert!(
+            sent(&mut media)
+                .iter()
+                .any(|m| matches!(m, Message::MediaHealth(_)))
+        );
     }
 
     #[test]

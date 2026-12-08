@@ -258,6 +258,8 @@ struct Shown {
     pending: Option<Request>,
     notice: Option<u64>,
     media: u64,
+    /// The movie's health, while the Quality page shows it.
+    health: u64,
     /// The playing media's position on show, in whole seconds.
     second: i64,
     track_pages: [usize; 2],
@@ -750,6 +752,10 @@ impl Menu {
             pending: self.pending.map(|p| p.request),
             notice: self.notice().map(|n| n.seq),
             media: media.revision(),
+            health: match self.page {
+                Page::Quality => media.health_revision(),
+                _ => 0,
+            },
             second,
             track_pages: self.track_pages,
         };

@@ -937,7 +937,10 @@ depth in both eyes and reprojects it with the latest head pose; the quad turns a
 to face the viewer, and its picture (soft edges, a bright core, fading in at the hand and out
 towards the far end) is painted once at start. The ring is drawn by the shader that already
 copies the menu's canvas into its swapchain each frame, so moving it never re-rasterises the
-canvas. Both show only while the menu is open and the pointing controller is tracked. The APK is packaged with the SDK
+canvas. The canvas is rasterised on the render thread, only when what it shows changes (a hover,
+the page, the media's state, the playing second; a movie's health only on the Quality page), so
+each redraw must fit in a display frame: a rounded rectangle measures its coverage only near its
+edge and fills the rest, and each glyph is rasterised once per size and kept. Both show only while the menu is open and the pointing controller is tracked. The APK is packaged with the SDK
 command-line tools, without Gradle. The few Android features that are Java-only (USB networking,
 multicast lock, system keyboard) are reached through JNI from Rust; there are no Java or Kotlin
 sources.
