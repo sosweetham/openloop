@@ -1017,6 +1017,18 @@ impl Cinema {
         Ok(())
     }
 
+    /// Destroys every replaced surface once the GPU work on it has completed; for the session's
+    /// end, with the context current.
+    pub fn retire_all(&mut self, gl: &glow::Context) {
+        // SAFETY: the context is current.
+        unsafe { gl.finish() };
+        for (surface, fence) in self.retired.drain(..) {
+            // SAFETY: the fence was made by `show` and not yet deleted; it is not used again.
+            unsafe { gl.delete_sync(fence) };
+            drop(surface);
+        }
+    }
+
     /// Destroys the replaced surfaces whose GPU work has completed.
     fn retire(&mut self, gl: &glow::Context) {
         self.retired.retain(|&(_, fence)| {

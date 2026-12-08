@@ -389,6 +389,14 @@ fn velocity(v: &xr::SpaceVelocity) -> Velocity {
     }
 }
 
+impl Drop for Headset {
+    /// xrDestroySwapchain: "All submitted graphics API commands that refer to swapchain must
+    /// have completed execution". The fields go after this, the context still current.
+    fn drop(&mut self) {
+        self.cinema.retire_all(&self.renderer.gl);
+    }
+}
+
 impl Headset {
     /// `activity` is the Activity's JNI object. `ndk_context` holds the Application instead,
     /// and Meta's runtime only binds a session to an activity's window, and ends the shell's
