@@ -52,7 +52,7 @@ pub fn quest_3() -> DeviceProfile {
                 ten_bit: false,
                 max_width: 4096,
                 max_height: 2304,
-                max_pixel_rate: 1_000_000_000,
+                max_pixel_rate: 4096 * 2304 * 60,
                 max_kbps: 100_000,
             },
         ],

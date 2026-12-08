@@ -22,6 +22,8 @@ void main() {
 // Texture coordinates need highp: Adreno runs mediump as fp16, whose 11 bits cannot address the
 // texels of a 3000-texel-wide video (in [0.5, 1) it steps 1/2048, so the right eye repeats
 // columns). With highp and a swapchain the size of the eye, each pixel lands on a texel centre.
+// An HDR movie's taps are each taken to light by `hdr::GLSL` before they are weighed, and the
+// result dithered, as 8 bits would band its gradients.
 const FRAGMENT: &str = r#"#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
@@ -43,8 +45,9 @@ out vec4 color;
 vec3 to_linear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));
 }
+{light}
 vec3 at(vec2 uv) {
-    return to_linear(texture(u_video, clamp(uv, u_clamp.xy, u_clamp.zw)).rgb);
+    return light(texture(u_video, clamp(uv, u_clamp.xy, u_clamp.zw)).rgb);
 }
 float tent(float offset, float reach) {
     return reach > 0.0 ? max(1.0 - abs(offset) / reach, 0.0) : 1.0;
@@ -63,9 +66,81 @@ void main() {
         }
     }
     c /= total;
+    {dither}
     color = vec4(mix(c, u_hold.rgb, u_hold.a), 1.0);
 }
 "#;
+
+const SDR_LIGHT: &str = "vec3 light(vec3 c) { return to_linear(c); }";
+const HDR_LIGHT: &str = "vec3 light(vec3 c) { return hdr_light(c); }";
+const HDR_DITHER: &str = r#"
+    vec2 p = gl_FragCoord.xy;
+    float n = fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453)
+        + fract(sin(dot(p, vec2(39.3468, 11.1351))) * 24634.6345) - 1.0;
+    vec3 s = mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+    c = to_linear(clamp(s + n / 255.0, 0.0, 1.0));
+"#;
+
+/// The picture shader, for SDR or HDR movies.
+fn fragment(hdr: bool) -> String {
+    let (light, dither) = if hdr {
+        (format!("{}\n{HDR_LIGHT}", crate::hdr::GLSL), HDR_DITHER)
+    } else {
+        (SDR_LIGHT.to_owned(), "")
+    };
+    FRAGMENT
+        .replace("{light}", &light)
+        .replace("{dither}", dither)
+}
+
+/// How an HDR movie's picture is drawn: its [`crate::hdr::Transfer`], the light of the
+/// display's white, cd/m², and the tone-map's table, an `R16F` texture.
+#[derive(Clone, Copy)]
+pub struct Hdr {
+    pub transfer: i32,
+    pub white: f32,
+    pub lut: glow::Texture,
+}
+
+/// The picture shader and where its uniforms are.
+struct Picture {
+    program: glow::Program,
+    offset: Option<glow::UniformLocation>,
+    scale: Option<glow::UniformLocation>,
+    step: Option<glow::UniformLocation>,
+    taps: Option<glow::UniformLocation>,
+    reach: Option<glow::UniformLocation>,
+    clamp: Option<glow::UniformLocation>,
+    hold: Option<glow::UniformLocation>,
+    transfer: Option<glow::UniformLocation>,
+    white: Option<glow::UniformLocation>,
+    lut: Option<glow::UniformLocation>,
+}
+
+impl Picture {
+    /// # Safety
+    /// The GLES context must be current.
+    unsafe fn new(gl: &glow::Context, hdr: bool) -> Result<Self, String> {
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            let program = program(gl, VERTEX, &fragment(hdr))?;
+            let at = |name: &str| gl.get_uniform_location(program, name);
+            Ok(Self {
+                offset: at("u_offset"),
+                scale: at("u_scale"),
+                step: at("u_step"),
+                taps: at("u_taps"),
+                reach: at("u_reach"),
+                clamp: at("u_clamp"),
+                hold: at("u_hold"),
+                transfer: at("u_hdr"),
+                white: at("u_white"),
+                lut: at("u_lut"),
+                program,
+            })
+        }
+    }
+}
 
 // A photo, uploaded to an sRGB texture with its rows top-down; sampling it linearises.
 const PHOTO: &str = r#"#version 300 es
@@ -115,16 +190,11 @@ pub const PLACEHOLDER: [f32; 3] = [0.06, 0.08, 0.11];
 pub struct Renderer {
     pub gl: glow::Context,
     framebuffer: glow::Framebuffer,
-    program: glow::Program,
+    sdr: Picture,
+    /// None where its shader would not build: HDR movies are then tone-mapped on the Mac.
+    hdr: Option<Picture>,
     photo: glow::Program,
     vertex_array: glow::VertexArray,
-    offset: Option<glow::UniformLocation>,
-    scale: Option<glow::UniformLocation>,
-    step: Option<glow::UniformLocation>,
-    taps: Option<glow::UniformLocation>,
-    reach: Option<glow::UniformLocation>,
-    clamp: Option<glow::UniformLocation>,
-    hold: Option<glow::UniformLocation>,
     timers: Option<RefCell<Timers>>,
 }
 
@@ -134,32 +204,27 @@ impl Renderer {
         unsafe {
             let framebuffer = gl.create_framebuffer()?;
             let vertex_array = gl.create_vertex_array()?;
-            let program = program(&gl, VERTEX, FRAGMENT)?;
+            let sdr = Picture::new(&gl, false)?;
+            let hdr = Picture::new(&gl, true)
+                .inspect_err(|e| log::warn!("no HDR pictures: {e}"))
+                .ok();
             let photo = self::program(&gl, VERTEX, PHOTO)?;
-            let offset = gl.get_uniform_location(program, "u_offset");
-            let scale = gl.get_uniform_location(program, "u_scale");
-            let step = gl.get_uniform_location(program, "u_step");
-            let taps = gl.get_uniform_location(program, "u_taps");
-            let reach = gl.get_uniform_location(program, "u_reach");
-            let clamp = gl.get_uniform_location(program, "u_clamp");
-            let hold = gl.get_uniform_location(program, "u_hold");
             let timers = Timers::new(&gl).map(RefCell::new);
             Ok(Self {
                 gl,
                 framebuffer,
-                program,
+                sdr,
+                hdr,
                 photo,
                 vertex_array,
-                offset,
-                scale,
-                step,
-                taps,
-                reach,
-                clamp,
-                hold,
                 timers,
             })
         }
+    }
+
+    /// HDR movies' pictures can be drawn.
+    pub fn draws_hdr(&self) -> bool {
+        self.hdr.is_some()
     }
 
     /// Runs `draw`, timing what it asks of the GPU as `pass` (`crate::gpu`). `draw` times
@@ -218,22 +283,23 @@ impl Renderer {
     ) {
         let [u, v, w, h] = picture;
         let gl = &self.gl;
+        let p = &self.sdr;
         // SAFETY: live swapchain texture and video texture; the context is current.
         unsafe {
             self.bind_target(target);
             gl.viewport(0, 0, width as i32, height as i32);
-            gl.use_program(Some(self.program));
+            gl.use_program(Some(p.program));
             gl.bind_vertex_array(Some(self.vertex_array));
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(video));
-            gl.uniform_2_f32(self.offset.as_ref(), u + eye as f32 * w * 0.5, v);
-            gl.uniform_2_f32(self.scale.as_ref(), w * 0.5, h);
-            gl.uniform_2_f32(self.step.as_ref(), 0.0, 0.0);
-            gl.uniform_2_i32(self.taps.as_ref(), 1, 1);
-            gl.uniform_2_f32(self.reach.as_ref(), 0.0, 0.0);
-            gl.uniform_4_f32(self.clamp.as_ref(), 0.0, 0.0, 1.0, 1.0);
+            gl.uniform_2_f32(p.offset.as_ref(), u + eye as f32 * w * 0.5, v);
+            gl.uniform_2_f32(p.scale.as_ref(), w * 0.5, h);
+            gl.uniform_2_f32(p.step.as_ref(), 0.0, 0.0);
+            gl.uniform_2_i32(p.taps.as_ref(), 1, 1);
+            gl.uniform_2_f32(p.reach.as_ref(), 0.0, 0.0);
+            gl.uniform_4_f32(p.clamp.as_ref(), 0.0, 0.0, 1.0, 1.0);
             let [r, g, b] = PLACEHOLDER;
-            gl.uniform_4_f32(self.hold.as_ref(), r, g, b, hold);
+            gl.uniform_4_f32(p.hold.as_ref(), r, g, b, hold);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.flush();
@@ -241,7 +307,8 @@ impl Renderer {
     }
 
     /// Draws the whole decoded picture `[u, v, width, height]` of `video`, `texels` across and
-    /// down, into `target`, sampling only inside `within`, `[u0, v0, u1, v1]`.
+    /// down, into `target`, sampling only inside `within`, `[u0, v0, u1, v1]`; tone-mapped as
+    /// `hdr` says, when it is an HDR movie's.
     pub fn picture(
         &self,
         target: u32,
@@ -249,28 +316,45 @@ impl Renderer {
         video: glow::Texture,
         (picture, within): ([f32; 4], [f32; 4]),
         texels: (u32, u32),
+        hdr: Option<Hdr>,
     ) {
         let [u, v, w, h] = picture;
         let spread = crate::screen::spread(picture, texels, (width, height));
         let gl = &self.gl;
-        // SAFETY: live swapchain texture and video texture; the context is current.
+        let (p, hdr) = match (hdr, &self.hdr) {
+            (Some(hdr), Some(p)) => (p, Some(hdr)),
+            _ => (&self.sdr, None),
+        };
+        // SAFETY: live swapchain texture, video texture and table; the context is current.
         unsafe {
             self.bind_target(target);
             gl.viewport(0, 0, width as i32, height as i32);
-            gl.use_program(Some(self.program));
+            gl.use_program(Some(p.program));
             gl.bind_vertex_array(Some(self.vertex_array));
+            if let Some(hdr) = hdr {
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, Some(hdr.lut));
+                gl.uniform_1_i32(p.lut.as_ref(), 1);
+                gl.uniform_1_i32(p.transfer.as_ref(), hdr.transfer);
+                gl.uniform_1_f32(p.white.as_ref(), hdr.white);
+            }
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(video));
-            gl.uniform_2_f32(self.offset.as_ref(), u, v);
-            gl.uniform_2_f32(self.scale.as_ref(), w, h);
+            gl.uniform_2_f32(p.offset.as_ref(), u, v);
+            gl.uniform_2_f32(p.scale.as_ref(), w, h);
             let ([step_u, step_v], [taps_u, taps_v]) = (spread.step, spread.taps);
-            gl.uniform_2_f32(self.step.as_ref(), step_u, step_v);
-            gl.uniform_2_i32(self.taps.as_ref(), taps_u as i32, taps_v as i32);
-            gl.uniform_2_f32(self.reach.as_ref(), spread.reach[0], spread.reach[1]);
+            gl.uniform_2_f32(p.step.as_ref(), step_u, step_v);
+            gl.uniform_2_i32(p.taps.as_ref(), taps_u as i32, taps_v as i32);
+            gl.uniform_2_f32(p.reach.as_ref(), spread.reach[0], spread.reach[1]);
             let [u0, v0, u1, v1] = within;
-            gl.uniform_4_f32(self.clamp.as_ref(), u0, v0, u1, v1);
-            gl.uniform_4_f32(self.hold.as_ref(), 0.0, 0.0, 0.0, 0.0);
+            gl.uniform_4_f32(p.clamp.as_ref(), u0, v0, u1, v1);
+            gl.uniform_4_f32(p.hold.as_ref(), 0.0, 0.0, 0.0, 0.0);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            if hdr.is_some() {
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.active_texture(glow::TEXTURE0);
+            }
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.flush();
         }

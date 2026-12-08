@@ -80,10 +80,10 @@ pub struct DeviceProfile {
     pub audio_sample_rate: u32,
     /// At most [`MAX_AUDIO_CHANNELS`].
     pub audio_channels: u8,
-    /// The hardware decoders of movies; empty from a client that does not say, for which the
-    /// Mac goes by `supports_hevc`.
+    /// The hardware video decoders the client has. Empty for a client that predates the list:
+    /// the Mac then goes by `supports_hevc`.
     pub video_decoders: Vec<VideoDecoder>,
-    /// [`hdr`] flags: what the client tone-maps itself.
+    /// The high dynamic range transfers the client tone-maps itself, [`hdr`] flags.
     pub hdr: u8,
 }
 
@@ -481,59 +481,70 @@ pub enum MediaControl {
     Stop,
 }
 
-/// What a [`MediaTrack`] is. A kind this build does not know arrives as `Other`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum TrackKind {
-    #[default]
-    Audio,
-    Subtitle,
-    Other(Unknown),
+/// An enum carried as a `u8` wire code, with `Other` for a code this build does not know.
+macro_rules! coded {
+    ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident = $code:literal,)+ }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $($(#[$vmeta])* $variant,)+
+            Other(Unknown),
+        }
+
+        impl $name {
+            pub fn code(self) -> u8 {
+                match self {
+                    $($name::$variant => $code,)+
+                    $name::Other(unknown) => unknown.code(),
+                }
+            }
+
+            pub fn from_code(code: u8) -> Self {
+                match code {
+                    $($code => $name::$variant,)+
+                    code => $name::Other(Unknown(code)),
+                }
+            }
+        }
+    };
 }
 
-impl TrackKind {
-    pub fn code(self) -> u8 {
-        match self {
-            TrackKind::Audio => 1,
-            TrackKind::Subtitle => 2,
-            TrackKind::Other(unknown) => unknown.code(),
-        }
-    }
-
-    pub fn from_code(code: u8) -> Self {
-        match code {
-            1 => TrackKind::Audio,
-            2 => TrackKind::Subtitle,
-            code => TrackKind::Other(Unknown(code)),
-        }
+coded! {
+    /// What a [`MediaTrack`] carries.
+    #[derive(Default)]
+    TrackKind {
+        #[default]
+        Audio = 1,
+        Subtitle = 2,
     }
 }
 
-/// Bitflags for [`MediaTrack::flags`].
+/// [`MediaTrack::flags`].
 pub mod track_flag {
     pub const DEFAULT: u16 = 1 << 0;
-    /// The stream's disposition says forced, or its title does.
+    /// The disposition says forced, or the title "forced".
     pub const FORCED: u16 = 1 << 1;
-    /// Its disposition, or a title of "SDH" or "CC".
+    /// The disposition says so, or the title "SDH" or "CC".
     pub const HEARING_IMPAIRED: u16 = 1 << 2;
-    /// Its disposition, or a title of "commentary".
+    /// The disposition says comment, or the title "commentary".
     pub const COMMENTARY: u16 = 1 << 3;
-    /// Its disposition, or a title of "original".
+    /// The disposition says original, or the title "original".
     pub const ORIGINAL: u16 = 1 << 4;
     /// A file beside the movie.
     pub const EXTERNAL: u16 = 1 << 5;
-    /// Pictures of text (PGS, VobSub, DVB), sent as [`super::MediaImageCue`]s.
+    /// PGS, VobSub or DVB: sent as [`super::MediaImageCue`]s.
     pub const BITMAP: u16 = 1 << 6;
-    /// Listed, and cannot be chosen.
+    /// Listed, but cannot be chosen.
     pub const UNSUPPORTED: u16 = 1 << 7;
     /// Audio description.
     pub const VISUAL_IMPAIRED: u16 = 1 << 8;
 }
 
-/// No track: subtitles off.
+/// [`TrackChoice::subtitle`] for none.
 pub const NO_TRACK: u32 = u32::MAX;
 /// Ids of files beside the movie start here; below it an id is the file's stream index.
 pub const EXTERNAL_TRACK_BASE: u32 = 0x4000_0000;
-/// The most tracks of one kind one [`MediaTracks`] lists.
+/// The most tracks of one kind a [`MediaTracks`] lists.
 pub const MAX_MEDIA_TRACKS: usize = 256;
 
 /// An audio or subtitle stream a movie can play (not a song's number in its folder).
@@ -541,67 +552,46 @@ pub const MAX_MEDIA_TRACKS: usize = 256;
 pub struct MediaTrack {
     pub id: u32,
     pub kind: TrackKind,
-    /// As `ffprobe` names it: "truehd", "eac3", "hdmv_pgs_subtitle", "subrip".
+    /// `ffprobe`'s `codec_name`: "truehd", "eac3", "hdmv_pgs_subtitle", "subrip".
     pub codec: String,
-    /// As the file says (ISO 639-2, B or T form, or two letters); empty when unknown.
+    /// As the file says: ISO 639-2, B or T form, or two letters; empty when unknown.
     pub language: String,
     /// The stream's title tag, or the external file's name.
     pub title: String,
-    /// Audio's; 0 for subtitles.
+    /// 0 for subtitles.
     pub channels: u8,
-    /// Audio's, such as "7.1" or "5.1(side)"; empty for subtitles.
+    /// "7.1", "5.1(side)"; empty for subtitles.
     pub layout: String,
     /// [`track_flag`]s.
     pub flags: u16,
 }
 
-/// How a movie's sound is mixed down to the headset's channels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum AudioMix {
-    #[default]
-    Standard,
-    /// Loud parts quieter.
-    Night,
-    /// The centre channel, where speech is, louder.
-    Dialogue,
-    Other(Unknown),
-}
-
-impl AudioMix {
-    pub fn code(self) -> u8 {
-        match self {
-            AudioMix::Standard => 0,
-            AudioMix::Night => 1,
-            AudioMix::Dialogue => 2,
-            AudioMix::Other(unknown) => unknown.code(),
-        }
-    }
-
-    pub fn from_code(code: u8) -> Self {
-        match code {
-            0 => AudioMix::Standard,
-            1 => AudioMix::Night,
-            2 => AudioMix::Dialogue,
-            code => AudioMix::Other(Unknown(code)),
-        }
+coded! {
+    /// How a movie's sound is mixed down to the headset's channels.
+    #[derive(Default)]
+    AudioMix {
+        #[default]
+        Standard = 0,
+        Night = 1,
+        Dialogue = 2,
     }
 }
 
-/// The tracks a movie plays.
+/// Which tracks a movie plays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrackChoice {
     /// A [`MediaTrack::id`].
     pub audio: u32,
     /// A [`MediaTrack::id`], or [`NO_TRACK`] for none.
     pub subtitle: u32,
-    /// Of `subtitle`, only what the stream marks forced (picture subtitles).
+    /// Of `subtitle`, only what the stream marks forced (bitmap tracks).
     pub forced_only: bool,
     pub mix: AudioMix,
 }
 
 impl Default for TrackChoice {
     fn default() -> Self {
-        TrackChoice {
+        Self {
             audio: NO_TRACK,
             subtitle: NO_TRACK,
             forced_only: false,
@@ -630,52 +620,31 @@ pub struct TrackKey {
     pub title: String,
 }
 
-/// The tracks last chosen for a file.
+/// A movie's last choice of tracks, kept by the headset.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrackMemory {
     pub audio: TrackKey,
-    /// Id [`NO_TRACK`]: subtitles were off.
+    /// Id [`NO_TRACK`]: off.
     pub subtitle: TrackKey,
     pub forced_only: bool,
 }
 
-/// When subtitles show for a movie nothing is remembered of.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum SubtitlePolicy {
-    /// When the sound is in a language the wearer does not speak; else only forced ones.
-    #[default]
-    Foreign,
-    Always,
-    ForcedOnly,
-    Off,
-    Other(Unknown),
-}
-
-impl SubtitlePolicy {
-    pub fn code(self) -> u8 {
-        match self {
-            SubtitlePolicy::Foreign => 0,
-            SubtitlePolicy::Always => 1,
-            SubtitlePolicy::ForcedOnly => 2,
-            SubtitlePolicy::Off => 3,
-            SubtitlePolicy::Other(unknown) => unknown.code(),
-        }
-    }
-
-    pub fn from_code(code: u8) -> Self {
-        match code {
-            0 => SubtitlePolicy::Foreign,
-            1 => SubtitlePolicy::Always,
-            2 => SubtitlePolicy::ForcedOnly,
-            3 => SubtitlePolicy::Off,
-            code => SubtitlePolicy::Other(Unknown(code)),
-        }
+coded! {
+    /// When a movie's subtitles show unless the wearer chose otherwise.
+    #[derive(Default)]
+    SubtitlePolicy {
+        /// When the sound is not in a language of the wearer's.
+        #[default]
+        Foreign = 0,
+        Always = 1,
+        ForcedOnly = 2,
+        Off = 3,
     }
 }
 
 /// A subtitle drawn by the Mac: `rects` over a `canvas_width` x `canvas_height` frame (PGS: the
-/// disc's 1920x1080), shown from `start_us` until `end_us`, or with `end_us == i64::MAX` until
-/// the segment's next image cue starts. No rects clears.
+/// disc's 1920x1080), shown from `start_us` until `end_us`, or with `end_us == i64::MAX` until the
+/// segment's next image cue starts. No rects clears.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MediaImageCue {
     pub session: u32,
@@ -689,7 +658,6 @@ pub struct MediaImageCue {
     pub rects: Vec<CueRect>,
 }
 
-/// One picture of a [`MediaImageCue`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CueRect {
     pub x: u16,
@@ -700,6 +668,8 @@ pub struct CueRect {
     pub runs: Vec<u8>,
 }
 
+/// The most entries a [`MediaImageCue::palette`] holds.
+pub const MAX_CUE_PALETTE: usize = 256;
 /// The most bytes of runs one [`MediaImageCue`] carries.
 pub const MAX_IMAGE_CUE_BYTES: usize = 2 << 20;
 
@@ -716,53 +686,30 @@ pub struct VideoColor {
 /// SMPTE ST 2086 mastering display colour volume.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mastering {
-    /// R, G, B, then white; units of 0.00002.
+    /// R, G, B, then white, as (x, y); units of 0.00002.
     pub primaries: [[u16; 2]; 4],
     /// Units of 0.0001 cd/m².
     pub max_luminance: u32,
     pub min_luminance: u32,
 }
 
-/// The pictures' size a movie is sent at.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Resolution {
-    #[default]
-    Auto,
-    Original,
-    P2160,
-    P1440,
-    P1080,
-    P720,
-    Other(Unknown),
-}
-
-impl Resolution {
-    pub fn code(self) -> u8 {
-        match self {
-            Resolution::Auto => 0,
-            Resolution::Original => 1,
-            Resolution::P2160 => 2,
-            Resolution::P1440 => 3,
-            Resolution::P1080 => 4,
-            Resolution::P720 => 5,
-            Resolution::Other(unknown) => unknown.code(),
-        }
-    }
-
-    pub fn from_code(code: u8) -> Self {
-        match code {
-            0 => Resolution::Auto,
-            1 => Resolution::Original,
-            2 => Resolution::P2160,
-            3 => Resolution::P1440,
-            4 => Resolution::P1080,
-            5 => Resolution::P720,
-            code => Resolution::Other(Unknown(code)),
-        }
+coded! {
+    /// The most a movie's pictures are sent at: the width of each rung, its aspect kept.
+    #[derive(Default)]
+    Resolution {
+        /// The Mac picks and changes it as the link and the headset keep up.
+        #[default]
+        Auto = 0,
+        /// The file's own pictures.
+        Original = 1,
+        P2160 = 2,
+        P1440 = 3,
+        P1080 = 4,
+        P720 = 5,
     }
 }
 
-/// How the wearer wants movies sent.
+/// What the wearer asks of a movie's stream.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StreamQuality {
     pub resolution: Resolution,
@@ -770,42 +717,19 @@ pub struct StreamQuality {
     pub max_kbps: u32,
 }
 
-/// Why a movie is sent as it is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum QualityReason {
-    #[default]
-    Chosen,
-    Undecodable,
-    LinkSlow,
-    HeadsetBehind,
-    MacBehind,
-    Recovered,
-    Other(Unknown),
-}
-
-impl QualityReason {
-    pub fn code(self) -> u8 {
-        match self {
-            QualityReason::Chosen => 1,
-            QualityReason::Undecodable => 2,
-            QualityReason::LinkSlow => 3,
-            QualityReason::HeadsetBehind => 4,
-            QualityReason::MacBehind => 5,
-            QualityReason::Recovered => 6,
-            QualityReason::Other(unknown) => unknown.code(),
-        }
-    }
-
-    pub fn from_code(code: u8) -> Self {
-        match code {
-            1 => QualityReason::Chosen,
-            2 => QualityReason::Undecodable,
-            3 => QualityReason::LinkSlow,
-            4 => QualityReason::HeadsetBehind,
-            5 => QualityReason::MacBehind,
-            6 => QualityReason::Recovered,
-            code => QualityReason::Other(Unknown(code)),
-        }
+coded! {
+    /// Why a movie's pictures are sent as they are.
+    #[derive(Default)]
+    QualityReason {
+        #[default]
+        Chosen = 1,
+        /// The rung asked for cannot be decoded by the headset.
+        Undecodable = 2,
+        LinkSlow = 3,
+        HeadsetBehind = 4,
+        MacBehind = 5,
+        /// Back up after a fall.
+        Recovered = 6,
     }
 }
 
@@ -816,13 +740,15 @@ pub struct VideoInfo {
     pub frame_rate: (u32, u32),
     pub color: VideoColor,
     pub mastering: Option<Mastering>,
+    /// cd/m²; 0 unknown.
     pub max_cll: u16,
     pub max_fall: u16,
     /// Its units carry ST 2094-40 SEI.
     pub hdr10plus: bool,
     /// The Mac re-encoded it.
     pub transcoded: bool,
-    /// P2160..P720, or Original when sent as it is.
+    /// [`Resolution::P2160`] to [`Resolution::P720`], or [`Resolution::Original`] when sent as it
+    /// is.
     pub rung: Resolution,
     /// Average of what is sent; 0 unknown.
     pub kbps: u32,
@@ -857,19 +783,19 @@ pub struct MediaHealth {
     pub late: u32,
     /// Came out of the decoder after its own due time.
     pub late_out: u32,
-    /// Loop turns with nothing ready and the first in it due.
+    /// Loop turns with nothing ready and the first in the decoder due.
     pub starved: u32,
     /// Units waiting for the decoder.
     pub waiting_max: u32,
     /// Units in the decoder.
     pub ahead_max: u32,
-    /// The newest received unit's pts minus media now.
+    /// The newest received unit's time minus media now.
     pub buffered_ms: i32,
     pub decode_ms_mean: f32,
     pub decode_ms_max: f32,
     pub bytes: u64,
     pub display_period_ms: f32,
-    /// Display frames the render loop missed.
+    /// Render-loop display frames missed.
     pub frames_missed: u32,
     pub thermal_status: u8,
 }
@@ -893,10 +819,15 @@ pub struct VideoDecoder {
     pub max_kbps: u32,
 }
 
-/// What the wearer wants of a movie before it starts.
+/// The most decoders a [`DeviceProfile`] lists.
+pub const MAX_VIDEO_DECODERS: usize = 16;
+/// The most languages a [`MediaPrefs`] lists.
+pub const MAX_LANGUAGES: usize = 32;
+
+/// What the wearer wants of a movie, sent with [`Message::PlayMedia`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MediaPrefs {
-    /// The wearer's languages, most wanted first (ISO 639-2/B).
+    /// The wearer's, most wanted first (ISO 639-2/B).
     pub languages: Vec<String>,
     pub subtitles: SubtitlePolicy,
     /// This file's last choice, kept by the headset.
@@ -1052,7 +983,7 @@ pub enum Message {
     MediaImageCue(MediaImageCue),
     /// Mac → client.
     MediaVideo(MediaVideo),
-    /// Client → Mac: send movie `session` this way from where it is.
+    /// Client → Mac: stream movie `session` at this quality from now on.
     SetMediaQuality {
         session: u32,
         quality: StreamQuality,

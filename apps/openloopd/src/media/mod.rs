@@ -12,6 +12,7 @@ pub mod picture;
 pub mod places;
 pub mod player;
 pub mod probe;
+pub mod quality;
 pub mod sidecar;
 pub mod srt;
 pub mod tools;

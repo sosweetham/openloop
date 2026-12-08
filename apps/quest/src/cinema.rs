@@ -9,24 +9,32 @@ use std::time::Instant;
 
 use glam::Vec3;
 use glow::HasContext;
-use openloop_protocol::{ClientTime, MediaClock, MediaStarted, Pose};
+use openloop_protocol::{
+    ClientTime, MediaClock, MediaHealth, MediaStarted, MediaVideo, MediaVideoFormat, Pose,
+    VideoInfo,
+};
 use openxr as xr;
 
 use crate::caption_image::{self, IMAGE_PIXELS};
 use crate::debug::{self, Switches};
 use crate::gpu::Pass;
 use crate::hall::{self, Lift};
+use crate::hdr::{self, LUT_SIZE, Peak, Transfer};
 use crate::media::{Media, Unit};
 use crate::movie::Movie;
 use crate::panel::Panel;
 use crate::pictures::Picture;
-use crate::render::{Renderer, VERTEX, program};
+use crate::render::{Hdr, Renderer, VERTEX, program};
 use crate::screen::{self, CAPTION_PIXELS, Layout, Rect, View};
 use crate::ui::Canvas;
 use crate::video::{Bound, VideoTexture};
 
 const GL_SRGB8_ALPHA8: u32 = 0x8C43;
 const GL_RGBA16F: u32 = 0x881A;
+const GL_R16F: u32 = 0x822D;
+const GL_HALF_FLOAT: u32 = 0x140B;
+/// How often a movie's health is reported to the Mac.
+const HEALTH_EVERY_NS: i64 = 1_000_000_000;
 /// The glow's texels: the picture's thirds, left to right.
 const GLOW_TEXELS: i32 = 3;
 /// The glow follows the picture over about this long, so that a cut does not flash the hall.
@@ -50,6 +58,7 @@ out vec4 color;
 vec3 to_linear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));
 }
+{hdr}
 void main() {
     float third = floor(gl_FragCoord.x);
     vec3 sum = vec3(0.0);
@@ -195,6 +204,9 @@ struct Glow {
     framebuffer: glow::Framebuffer,
     movie: glow::Program,
     movie_rect: Option<glow::UniformLocation>,
+    /// An HDR movie's, with where its rectangle, transfer, white and table go; none where it
+    /// would not build.
+    hdr: Option<(glow::Program, [Option<glow::UniformLocation>; 4])>,
     photo: glow::Program,
     last: Option<Instant>,
     /// 0..1: how far the house lights are up.
@@ -205,11 +217,13 @@ struct Glow {
 
 impl Glow {
     fn new(gl: &glow::Context) -> Result<Self, String> {
-        let source = |sampler: &str, extension: &str, fetch: &str| {
+        let source = |sampler: &str, extension: &str, fetch: &str, hdr: &str| {
             GLOW.replace("{sampler}", sampler)
                 .replace("{extension}", extension)
                 .replace("{fetch}", fetch)
+                .replace("{hdr}", hdr)
         };
+        let external = "#extension GL_OES_EGL_image_external_essl3 : require";
         // SAFETY: the GLES context is current.
         unsafe {
             let framebuffer = gl.create_framebuffer()?;
@@ -223,18 +237,26 @@ impl Glow {
             let movie = program(
                 gl,
                 VERTEX,
-                &source(
-                    "samplerExternalOES",
-                    "#extension GL_OES_EGL_image_external_essl3 : require",
-                    "to_linear(c)",
-                ),
+                &source("samplerExternalOES", external, "to_linear(c)", ""),
             )?;
-            let photo = program(gl, VERTEX, &source("sampler2D", "", "c"))?;
+            let hdr = program(
+                gl,
+                VERTEX,
+                &source("samplerExternalOES", external, "hdr_light(c)", hdr::GLSL),
+            )
+            .inspect_err(|e| log::warn!("no HDR glow: {e}"))
+            .ok()
+            .map(|p| {
+                let at = |name: &str| gl.get_uniform_location(p, name);
+                (p, [at("u_rect"), at("u_hdr"), at("u_white"), at("u_lut")])
+            });
+            let photo = program(gl, VERTEX, &source("sampler2D", "", "c", ""))?;
             let glow = Self {
                 texture,
                 framebuffer,
                 movie_rect: gl.get_uniform_location(movie, "u_rect"),
                 movie,
+                hdr,
                 photo,
                 last: None,
                 house: 1.0,
@@ -286,7 +308,21 @@ impl Glow {
             gl.viewport(0, 0, GLOW_TEXELS, 1);
             gl.active_texture(glow::TEXTURE0);
             match look {
-                Look::Movie(texture, [u, v, w, h]) => {
+                Look::Movie(texture, [u, v, w, h], Some(light)) if self.hdr.is_some() => {
+                    let Some((program, [rect, transfer, white, lut])) = &self.hdr else {
+                        return;
+                    };
+                    gl.use_program(Some(*program));
+                    gl.uniform_4_f32(rect.as_ref(), u, v, w, h);
+                    gl.uniform_1_i32(transfer.as_ref(), light.transfer);
+                    gl.uniform_1_f32(white.as_ref(), light.white);
+                    gl.uniform_1_i32(lut.as_ref(), 1);
+                    gl.active_texture(glow::TEXTURE1);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(light.lut));
+                    gl.active_texture(glow::TEXTURE0);
+                    gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture));
+                }
+                Look::Movie(texture, [u, v, w, h], _) => {
                     gl.use_program(Some(self.movie));
                     gl.uniform_4_f32(self.movie_rect.as_ref(), u, v, w, h);
                     gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture));
@@ -302,6 +338,12 @@ impl Glow {
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.disable(glow::BLEND);
             match look {
+                Look::Movie(_, _, Some(_)) => {
+                    gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, None);
+                    gl.active_texture(glow::TEXTURE1);
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                    gl.active_texture(glow::TEXTURE0);
+                }
                 Look::Movie(..) => gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, None),
                 Look::Photo(_) => gl.bind_texture(glow::TEXTURE_2D, None),
             }
@@ -350,8 +392,9 @@ unsafe fn target(
 /// What the glow looks at.
 #[derive(Clone, Copy)]
 enum Look {
-    /// The video texture, and the picture in it, `[u, v, width, height]`.
-    Movie(glow::Texture, [f32; 4]),
+    /// The video texture, the picture in it, `[u, v, width, height]`, and how to light it when
+    /// it is HDR.
+    Movie(glow::Texture, [f32; 4], Option<Hdr>),
     Photo(glow::Texture),
 }
 
@@ -417,6 +460,19 @@ pub struct Cinema {
     picture: Option<([f32; 4], [f32; 4])>,
     /// The movie's picture's size, in texels.
     texels: (u32, u32),
+    /// The next decoder's pictures' size, taken on once its first picture is bound: until then
+    /// the screen keeps the last decoder's last picture.
+    next_texels: Option<(u32, u32)>,
+    /// The movie's last clock, which a decoder made for its next segment starts from.
+    last_clock: Option<MediaClock>,
+    /// The display's period, nanoseconds, as the headset last said.
+    period_ns: i64,
+    tone: Tone,
+    /// Units received since the last health report, their bytes, the newest one's segment and
+    /// time, and when the last report was made.
+    received: (u32, u64),
+    newest: Option<(u32, i64)>,
+    reported_at: Option<ClientTime>,
     caption: Panel,
     caption_canvas: Canvas,
     /// The subtitle drawn into the caption's swapchain; empty for none.
@@ -428,6 +484,132 @@ pub struct Cinema {
     image_drawn: Option<(u32, u32, i64)>,
     image_uv: Option<[f32; 4]>,
     switches: Switches,
+}
+
+/// How an HDR movie's light is mapped to the display: the transfer, the peak it is mapped from,
+/// and the table that does it, kept in a texture.
+struct Tone {
+    transfer: Transfer,
+    static_peak: f32,
+    peak: Peak,
+    /// The peak and the white the texture's table was made for.
+    made_for: Option<(f32, f32)>,
+    table: Box<[f32; LUT_SIZE]>,
+    halves: Box<[u16; LUT_SIZE]>,
+    texture: Option<glow::Texture>,
+}
+
+impl Tone {
+    fn new(gl: &glow::Context) -> Self {
+        // SAFETY: the GLES context is current.
+        let texture = unsafe { lut_texture(gl) }
+            .inspect_err(|e| log::warn!("no tone-map table: {e}"))
+            .ok();
+        Self {
+            transfer: Transfer::Sdr,
+            static_peak: 1000.0,
+            peak: Peak::new(1000.0),
+            made_for: None,
+            table: Box::new([0.0; LUT_SIZE]),
+            halves: Box::new([0; LUT_SIZE]),
+            texture,
+        }
+    }
+
+    /// The movie's pictures are as `info` says.
+    fn follow(&mut self, info: &VideoInfo) {
+        self.transfer = Transfer::of(&info.color);
+        self.static_peak = if self.transfer == Transfer::Hlg {
+            hdr::HLG_PEAK
+        } else {
+            hdr::static_peak(info)
+        };
+        self.peak = Peak::new(self.static_peak);
+        log::info!(
+            "movie light: {:?}, peak {} cd/m²{}",
+            self.transfer,
+            self.static_peak,
+            if info.hdr10plus { ", HDR10+" } else { "" }
+        );
+    }
+
+    /// How to draw a new picture whose HDR10+ peak is `scene`, with the display's white at
+    /// `white` cd/m²; none for an SDR movie.
+    fn next(&mut self, gl: &glow::Context, scene: Option<f32>, white: f32) -> Option<Hdr> {
+        if self.transfer == Transfer::Sdr {
+            return None;
+        }
+        let texture = self.texture?;
+        let peak = self.peak.next(scene, white);
+        let stale = self
+            .made_for
+            .is_none_or(|(p, w)| (p - peak).abs() > 1.0 || w != white);
+        if stale {
+            hdr::lut(peak, white, &mut self.table);
+            for (half, value) in self.halves.iter_mut().zip(self.table.iter()) {
+                *half = hdr::half(*value);
+            }
+            // SAFETY: the texture is LUT_SIZE texels of R16F; the context is current.
+            unsafe {
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 2);
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    LUT_SIZE as i32,
+                    1,
+                    glow::RED,
+                    GL_HALF_FLOAT,
+                    glow::PixelUnpackData::Slice(Some(bytemuck_halves(&self.halves))),
+                );
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
+            self.made_for = Some((peak, white));
+        }
+        Some(Hdr {
+            transfer: self.transfer as i32,
+            white,
+            lut: texture,
+        })
+    }
+
+    /// How the last picture was drawn.
+    fn last(&self) -> Option<Hdr> {
+        let (_, white) = self.made_for?;
+        (self.transfer != Transfer::Sdr).then_some(Hdr {
+            transfer: self.transfer as i32,
+            white,
+            lut: self.texture?,
+        })
+    }
+}
+
+fn bytemuck_halves(halves: &[u16; LUT_SIZE]) -> &[u8] {
+    // SAFETY: u16 has no padding, and u8's alignment is 1.
+    unsafe { std::slice::from_raw_parts(halves.as_ptr().cast(), LUT_SIZE * 2) }
+}
+
+/// # Safety
+/// The GLES context must be current.
+unsafe fn lut_texture(gl: &glow::Context) -> Result<glow::Texture, String> {
+    // SAFETY: the caller's.
+    unsafe {
+        let texture = gl.create_texture()?;
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        gl.tex_storage_2d(glow::TEXTURE_2D, 1, GL_R16F, LUT_SIZE as i32, 1);
+        for (name, value) in [
+            (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+            (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+            (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+            (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+        ] {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, name, value as i32);
+        }
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        Ok(texture)
+    }
 }
 
 /// What of a movie's start has been logged.
@@ -465,6 +647,13 @@ impl Cinema {
             video,
             picture: None,
             texels: (0, 0),
+            next_texels: None,
+            last_clock: None,
+            period_ns: 0,
+            tone: Tone::new(&renderer.gl),
+            received: (0, 0),
+            newest: None,
+            reported_at: None,
             caption: Panel::new(session, &renderer.gl, format, CAPTION_PIXELS)?,
             caption_canvas: Canvas::new(width, height, 1.0),
             caption_text: String::new(),
@@ -482,20 +671,53 @@ impl Cinema {
         let Some(format) = &started.video else {
             return;
         };
+        self.last_clock = None;
+        if self.open_movie(started.session, format, &started.video_info, 0) {
+            self.texels = (format.width, format.height);
+        }
+    }
+
+    /// The playing movie's pictures change at a segment: a decoder for them replaces the last,
+    /// whose last picture stays on the screen until the new one's first.
+    pub fn video_changed(&mut self, video: &MediaVideo) {
+        if self.movie.as_ref().is_none_or(|(s, _)| *s != video.session) {
+            return;
+        }
+        // The picture goes before its reader does.
+        self.video.release();
+        self.picture = None;
+        self.movie = None;
+        let format = &video.format;
+        if self.open_movie(video.session, format, &video.info, video.segment) {
+            self.next_texels = Some((format.width, format.height));
+        }
+    }
+
+    fn open_movie(
+        &mut self,
+        session: u32,
+        format: &MediaVideoFormat,
+        info: &VideoInfo,
+        segment: u32,
+    ) -> bool {
         let now = Instant::now();
-        match Movie::new(format, now) {
+        match Movie::new(format, info, segment, self.last_clock, now) {
             Ok(movie) => {
                 log::info!(
-                    "movie {}x{} {:?}",
+                    "movie {}x{} {:?} from segment {segment}: {info:?}",
                     format.width,
                     format.height,
                     format.codec
                 );
-                self.movie = Some((started.session, movie));
-                self.texels = (format.width, format.height);
+                self.movie = Some((session, movie));
                 self.movie_start = Some((now, Started::default()));
+                self.tone.follow(info);
+                true
             }
-            Err(e) => log::error!("movie decoder: {e}"),
+            Err(e) => {
+                log::error!("movie decoder: {e}");
+                false
+            }
         }
     }
 
@@ -503,6 +725,13 @@ impl Cinema {
         if let Some((session, movie)) = &self.movie
             && *session == unit.session
         {
+            self.received.0 += 1;
+            self.received.1 += unit.data.len() as u64;
+            if self.newest.is_none_or(|(segment, pts)| {
+                unit.segment > segment || (unit.segment == segment && unit.pts_us > pts)
+            }) {
+                self.newest = Some((unit.segment, unit.pts_us));
+            }
             if let Some((at, told)) = &mut self.movie_start
                 && !std::mem::replace(&mut told.received, true)
             {
@@ -515,12 +744,52 @@ impl Cinema {
         }
     }
 
-    pub fn clocked(&self, clock: MediaClock) {
+    pub fn clocked(&mut self, clock: MediaClock) {
         if let Some((session, movie)) = &self.movie
             && *session == clock.session
         {
             movie.clock(clock);
+            self.last_clock = Some(clock);
         }
+    }
+
+    /// The playing movie's health since the last report, once [`HEALTH_EVERY_NS`] has passed;
+    /// `media_us` is where the movie is at `now`.
+    pub fn health(&mut self, now: ClientTime, media_us: i64) -> Option<MediaHealth> {
+        let (session, movie) = self.movie.as_ref()?;
+        let since = *self.reported_at.get_or_insert(now);
+        let interval_ns = now.0 - since.0;
+        if interval_ns < HEALTH_EVERY_NS {
+            return None;
+        }
+        self.reported_at = Some(now);
+        let h = movie.health();
+        let (received, bytes) = std::mem::take(&mut self.received);
+        let (segment, newest) = self.newest.unwrap_or((0, media_us));
+        Some(MediaHealth {
+            session: *session,
+            segment,
+            at: now,
+            interval_ns,
+            received,
+            fed: h.fed,
+            decoded: h.decoded,
+            shown: h.shown,
+            passed: h.passed,
+            late: h.late,
+            late_out: h.late_out,
+            starved: h.starved,
+            waiting_max: h.waiting_max,
+            ahead_max: h.ahead_max,
+            buffered_ms: ((newest - media_us) / 1000).clamp(i32::MIN as i64, i32::MAX as i64)
+                as i32,
+            decode_ms_mean: h.decode_ms_mean,
+            decode_ms_max: h.decode_ms_max,
+            bytes,
+            display_period_ms: self.period_ns as f32 / 1e6,
+            frames_missed: 0,
+            thermal_status: 0,
+        })
     }
 
     /// Playback `session` is over, or every playback is when `None`.
@@ -536,10 +805,15 @@ impl Cinema {
         self.picture = None;
         self.movie = None;
         self.movie_start = None;
+        self.next_texels = None;
+        self.received = (0, 0);
+        self.newest = None;
+        self.reported_at = None;
     }
 
-    /// See [`Movie::set_lead`].
-    pub fn set_lead(&self, ns: i64) {
+    /// See [`Movie::set_lead`]; the display's frames are `period_ns` apart.
+    pub fn set_lead(&mut self, ns: i64, period_ns: i64) {
+        self.period_ns = period_ns;
         if let Some((_, movie)) = &self.movie {
             movie.set_lead(ns);
         }
@@ -637,8 +911,18 @@ impl Cinema {
         // Taken even while a photo covers the movie, or the picture is frozen, so that its
         // decoder never waits on the reader, and the movie's picture is there when the photo goes.
         let image = self.movie.as_ref().and_then(|(_, movie)| movie.latest());
+        if let Some((_, movie)) = &self.movie
+            && self.period_ns > 0
+        {
+            movie.took_for(now, self.period_ns);
+        }
         let image = image.filter(|_| !debug::freeze());
         let crop = self.movie.as_ref().and_then(|(_, movie)| movie.crop());
+        if image.is_some()
+            && let Some(texels) = self.next_texels.take()
+        {
+            self.texels = texels;
+        }
         let bound = image.map(|image| {
             self.video
                 .bind_movie(&renderer.gl, image, crop, self.texels)
@@ -647,6 +931,9 @@ impl Cinema {
             Some(Ok(bound)) => {
                 self.bound(&bound, crop);
                 self.picture = Some((bound.picture, bound.within));
+                let scene = self.movie.as_ref().and_then(|(_, m)| m.scene_peak());
+                let white = media.quality().white_nits();
+                self.tone.next(&renderer.gl, scene, white);
                 true
             }
             Some(Err(e)) => {
@@ -669,7 +956,7 @@ impl Cinema {
             _ if !lit => None,
             (Showing::Photo(_), Some(photo), _) => Some(Look::Photo(photo)),
             (Showing::Movie(_), _, Some((picture, _))) => {
-                Some(Look::Movie(self.video.texture, picture))
+                Some(Look::Movie(self.video.texture, picture, self.tone.last()))
             }
             _ => None,
         };
@@ -804,10 +1091,11 @@ impl Cinema {
             return Ok(());
         };
         let (texture, picture, texels) = (self.video.texture, self.picture, self.texels);
+        let hdr = self.tone.last();
         renderer.timed(Pass::Picture, || {
             surface.draw(&renderer.gl, |target, width, height| match picture {
                 Some(picture) => {
-                    renderer.picture(target, (width, height), texture, picture, texels)
+                    renderer.picture(target, (width, height), texture, picture, texels, hdr)
                 }
                 None => renderer.clear(target, width, height, [0.0; 3]),
             })

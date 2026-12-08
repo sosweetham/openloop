@@ -55,12 +55,6 @@ mod kind {
     pub const MEDIA_HEALTH: u8 = 39;
 }
 
-/// The most languages one [`MediaPrefs`] carries.
-const MAX_LANGUAGES: usize = 32;
-/// The most decoders one [`DeviceProfile`] lists.
-const MAX_VIDEO_DECODERS: usize = 32;
-/// The most colours one [`MediaImageCue`] has.
-const MAX_CUE_PALETTE: usize = 256;
 /// The most pictures one [`MediaImageCue`] has.
 const MAX_CUE_RECTS: usize = 64;
 
@@ -2381,6 +2375,29 @@ mod tests {
             (0, 0),
             "no audio output"
         );
+    }
+
+    #[test]
+    fn the_new_media_codes_keep_their_numbers() {
+        assert_eq!(
+            [
+                TrackKind::Audio.code(),
+                TrackKind::Subtitle.code(),
+                AudioMix::Standard.code(),
+                AudioMix::Night.code(),
+                AudioMix::Dialogue.code(),
+                SubtitlePolicy::Foreign.code(),
+                SubtitlePolicy::Off.code(),
+                Resolution::Auto.code(),
+                Resolution::Original.code(),
+                Resolution::P2160.code(),
+                Resolution::P720.code(),
+                QualityReason::Chosen.code(),
+                QualityReason::Recovered.code(),
+            ],
+            [1, 2, 0, 1, 2, 0, 3, 0, 1, 2, 5, 1, 6]
+        );
+        assert_eq!(Resolution::from_code(42).code(), 42);
     }
 
     #[test]

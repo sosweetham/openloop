@@ -1,12 +1,11 @@
 //! What the wearer chose for media and is kept between runs in the app's own storage: when to
 //! show subtitles, how to mix the sound down, each movie's tracks (`media-choices`), and the
-//! stream's quality (`media-quality`). Free of Android, so its tests run on the host.
+//! stream's quality (`media-quality`, as `media::QualitySettings::text` writes it). Free of
+//! Android, so its tests run on the host.
 
 use std::collections::VecDeque;
 
-use openloop_protocol::{
-    AudioMix, Resolution, StreamQuality, SubtitlePolicy, TrackKey, TrackMemory,
-};
+use openloop_protocol::{AudioMix, SubtitlePolicy, TrackKey, TrackMemory};
 
 pub const CHOICES_FILE: &str = "media-choices";
 pub const QUALITY_FILE: &str = "media-quality";
@@ -95,23 +94,6 @@ fn clean(field: &str) -> String {
     field.replace(['\t', '\n', '\r'], " ")
 }
 
-pub fn quality_text(quality: &StreamQuality) -> String {
-    format!("{}\t{}\n", quality.resolution.code(), quality.max_kbps)
-}
-
-pub fn parse_quality(text: &str) -> StreamQuality {
-    let mut fields = text.trim().split('\t');
-    let resolution = fields
-        .next()
-        .and_then(|f| f.parse().ok())
-        .map_or(Resolution::Auto, Resolution::from_code);
-    let max_kbps = fields.next().and_then(|f| f.parse().ok()).unwrap_or(0);
-    StreamQuality {
-        resolution,
-        max_kbps,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,15 +148,5 @@ mod tests {
         choices.remember("/new".into(), memory(1, ""));
         assert!(choices.remembered("/0").is_none() && choices.remembered("/2").is_none());
         assert_eq!(choices.remembered("/1").unwrap().audio.id, 2);
-    }
-
-    #[test]
-    fn quality_reads_back() {
-        let quality = StreamQuality {
-            resolution: Resolution::P1080,
-            max_kbps: 20_000,
-        };
-        assert_eq!(parse_quality(&quality_text(&quality)), quality);
-        assert_eq!(parse_quality("junk"), StreamQuality::default());
     }
 }

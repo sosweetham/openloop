@@ -269,12 +269,14 @@ impl Observer for Hub {
                 self.tell_library(library::Event::Greeted);
                 if let Some(p) = &state.profile {
                     log!(
-                        "headset is {:?}: {}x{} per eye at {} Hz, {}",
+                        "headset is {:?}: {}x{} per eye at {} Hz, {}, HDR {:#x}, decoders {:?}",
                         p.name,
                         p.eye_width,
                         p.eye_height,
                         p.refresh_rate,
-                        if p.supports_hevc { "HEVC" } else { "H.264" }
+                        if p.supports_hevc { "HEVC" } else { "H.264" },
+                        p.hdr,
+                        p.video_decoders
                     );
                 }
             }

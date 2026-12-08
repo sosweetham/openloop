@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use openloop_protocol::{
-    ClientTime, MediaClock, MediaControl, MediaCue, MediaEntry, MediaFrame, MediaImageCue,
-    MediaKind, MediaListing, MediaPrefs, MediaStarted, MediaTrack, MediaTracks, MediaVideo,
-    MediaVideoFormat, Message, StreamQuality, SubtitlePolicy, TrackChoice, TrackKey, TrackMemory,
-    VideoInfo,
+    ClientTime, MediaClock, MediaControl, MediaCue, MediaEntry, MediaFrame, MediaHealth,
+    MediaImageCue, MediaKind, MediaListing, MediaPrefs, MediaStarted, MediaTrack, MediaTracks,
+    MediaVideo, MediaVideoFormat, Message, Resolution, StreamQuality, SubtitlePolicy, TrackChoice,
+    TrackKey, TrackMemory, VideoInfo,
 };
 
 use crate::choices::{self, Choices};
@@ -62,7 +62,100 @@ pub enum Intent {
     Tracks(TrackChoice),
     /// When subtitles show by themselves, for the movies played from now on.
     Subtitles(SubtitlePolicy),
+    /// Movies' streams from now on, the one playing too.
     Quality(StreamQuality),
+    /// HDR movies' brightness, an index into [`BRIGHTNESS`].
+    HdrBrightness(usize),
+    /// The display's refresh follows a movie's frame rate.
+    MatchRate(bool),
+}
+
+/// HDR brightness, by the menu's name for each, and the light shown as the display's white: the
+/// less, the brighter the picture.
+pub const BRIGHTNESS: [(&str, f32); 3] = [("Dim", 300.0), ("Normal", 203.0), ("Bright", 140.0)];
+/// The resolutions the wearer can ask for, by the menu's name for each.
+pub const RESOLUTIONS: [(Resolution, &str); 6] = [
+    (Resolution::Auto, "Auto"),
+    (Resolution::Original, "Original"),
+    (Resolution::P2160, "2160p"),
+    (Resolution::P1440, "1440p"),
+    (Resolution::P1080, "1080p"),
+    (Resolution::P720, "720p"),
+];
+/// The caps on a stream's rate the wearer can ask for, kb/s; 0 for none.
+pub const CAPS_KBPS: [u32; 5] = [0, 80_000, 40_000, 20_000, 10_000];
+
+/// The wearer's settings for movies' streams, kept in the app's storage as a line of
+/// `key=value`s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QualitySettings {
+    pub quality: StreamQuality,
+    /// An index into [`BRIGHTNESS`].
+    pub brightness: usize,
+    pub match_rate: bool,
+}
+
+impl Default for QualitySettings {
+    fn default() -> Self {
+        Self {
+            quality: StreamQuality::default(),
+            brightness: 1,
+            match_rate: true,
+        }
+    }
+}
+
+impl QualitySettings {
+    pub fn text(&self) -> String {
+        format!(
+            "resolution={} max_kbps={} brightness={} match_rate={}",
+            self.quality.resolution.code(),
+            self.quality.max_kbps,
+            BRIGHTNESS[self.brightness.min(BRIGHTNESS.len() - 1)]
+                .0
+                .to_lowercase(),
+            u8::from(self.match_rate)
+        )
+    }
+
+    /// What `text` says; anything it does not say, or says wrongly, keeps its default.
+    pub fn parse(text: &str) -> Self {
+        let mut settings = Self::default();
+        for (key, value) in text.split_whitespace().filter_map(|kv| kv.split_once('=')) {
+            match key {
+                "resolution" => {
+                    if let Some(&(r, _)) = value
+                        .parse::<u8>()
+                        .ok()
+                        .and_then(|c| RESOLUTIONS.iter().find(|(r, _)| r.code() == c))
+                    {
+                        settings.quality.resolution = r;
+                    }
+                }
+                "max_kbps" => {
+                    if let Some(kbps) = value.parse().ok().filter(|k| CAPS_KBPS.contains(k)) {
+                        settings.quality.max_kbps = kbps;
+                    }
+                }
+                "brightness" => {
+                    if let Some(i) = BRIGHTNESS
+                        .iter()
+                        .position(|(name, _)| name.eq_ignore_ascii_case(value))
+                    {
+                        settings.brightness = i;
+                    }
+                }
+                "match_rate" => settings.match_rate = value != "0",
+                _ => {}
+            }
+        }
+        settings
+    }
+
+    /// The light, cd/m², an HDR picture shows as the display's white.
+    pub fn white_nits(&self) -> f32 {
+        BRIGHTNESS[self.brightness.min(BRIGHTNESS.len() - 1)].1
+    }
 }
 
 /// A picture the headset waits for.
@@ -105,6 +198,10 @@ pub struct Playback {
     /// Which of its folder's songs, from 1, of how many; 0 for a movie.
     pub track: u16,
     pub tracks: u16,
+    /// About `video`, as of its last change.
+    pub video_info: VideoInfo,
+    /// The last report of how its pictures fared, as sent to the Mac.
+    pub health: Option<MediaHealth>,
     clock: Option<MediaClock>,
     /// The current segment's, by start.
     cues: VecDeque<MediaCue>,
@@ -114,7 +211,6 @@ pub struct Playback {
     pub streams: Option<MediaTracks>,
     /// The choice asked of the Mac and not yet answered.
     pub switching: Option<TrackChoice>,
-    pub info: VideoInfo,
     pub art: Option<Arc<Picture>>,
     /// The colours a visualizer takes from the album art.
     pub palette: [Colour; 3],
@@ -134,12 +230,13 @@ impl Playback {
             video: started.video,
             track: started.track,
             tracks: started.tracks,
+            video_info: started.video_info,
+            health: None,
             clock: None,
             cues: VecDeque::new(),
             image_cues: VecDeque::new(),
             streams: None,
             switching: None,
-            info: started.video_info,
             art: None,
             palette: pictures::DEFAULT_PALETTE,
         }
@@ -258,7 +355,7 @@ pub struct Media {
     /// The wearer's languages, most wanted first.
     pub languages: Vec<String>,
     choices: Choices,
-    quality: StreamQuality,
+    quality: QualitySettings,
     /// What to write to [`choices::CHOICES_FILE`] and [`choices::QUALITY_FILE`], once changed.
     pub to_keep: Vec<(&'static str, String)>,
 }
@@ -327,12 +424,12 @@ impl Media {
         self.choices.policy
     }
 
-    pub fn quality(&self) -> StreamQuality {
+    pub fn quality(&self) -> QualitySettings {
         self.quality
     }
 
     /// What was kept from the last run.
-    pub fn restore(&mut self, choices: Choices, quality: StreamQuality) {
+    pub fn restore(&mut self, choices: Choices, quality: QualitySettings) {
         self.choices = choices;
         self.quality = quality;
         self.changed();
@@ -343,6 +440,42 @@ impl Media {
             .retain(|(file, _)| *file != choices::CHOICES_FILE);
         self.to_keep
             .push((choices::CHOICES_FILE, self.choices.text()));
+    }
+
+    fn keep_quality(&mut self) {
+        self.to_keep
+            .retain(|(file, _)| *file != choices::QUALITY_FILE);
+        self.to_keep
+            .push((choices::QUALITY_FILE, self.quality.text()));
+    }
+
+    /// The playing movie's pictures change from a segment on.
+    pub fn video_changed(&mut self, video: &MediaVideo) -> bool {
+        let Some(playback) = self
+            .playback
+            .as_mut()
+            .filter(|p| p.session == video.session)
+        else {
+            return false;
+        };
+        playback.video = Some(video.format.clone());
+        playback.video_info = video.info;
+        self.changed();
+        true
+    }
+
+    /// The report about the playing movie's pictures, for the Mac.
+    pub fn report_health(&mut self, health: MediaHealth) {
+        let Some(playback) = self
+            .playback
+            .as_mut()
+            .filter(|p| p.session == health.session)
+        else {
+            return;
+        };
+        playback.health = Some(health);
+        self.outbox.push(Message::MediaHealth(health));
+        self.changed();
     }
 
     fn say(&mut self, text: String) {
@@ -549,7 +682,7 @@ impl Media {
                             subtitles: self.choices.policy,
                             remembered: self.choices.remembered(&entry.path).cloned(),
                             mix: self.choices.mix,
-                            quality: self.quality,
+                            quality: self.quality.quality,
                         };
                         self.outbox.push(Message::PlayMedia {
                             path: entry.path,
@@ -630,17 +763,24 @@ impl Media {
                 self.keep_choices();
             }
             Intent::Quality(quality) => {
-                self.quality = quality;
-                self.to_keep
-                    .retain(|(file, _)| *file != choices::QUALITY_FILE);
-                self.to_keep
-                    .push((choices::QUALITY_FILE, choices::quality_text(&quality)));
-                if let Some(playback) = &self.playback {
-                    self.outbox.push(Message::SetMediaQuality {
-                        session: playback.session,
-                        quality,
-                    });
+                if quality != self.quality.quality {
+                    self.quality.quality = quality;
+                    self.keep_quality();
+                    if let Some(playback) = self.playback.as_ref().filter(|p| p.is_movie()) {
+                        self.outbox.push(Message::SetMediaQuality {
+                            session: playback.session,
+                            quality,
+                        });
+                    }
                 }
+            }
+            Intent::HdrBrightness(index) => {
+                self.quality.brightness = index.min(BRIGHTNESS.len() - 1);
+                self.keep_quality();
+            }
+            Intent::MatchRate(on) => {
+                self.quality.match_rate = on;
+                self.keep_quality();
             }
         }
         self.changed();
@@ -790,19 +930,6 @@ impl Media {
         self.changed();
     }
 
-    /// The movie's picture is sent differently from this segment on.
-    pub fn video(&mut self, video: MediaVideo) {
-        if let Some(playback) = self
-            .playback
-            .as_mut()
-            .filter(|p| p.session == video.session)
-        {
-            playback.video = Some(video.format);
-            playback.info = video.info;
-            self.changed();
-        }
-    }
-
     /// Playback `session` is over; `note` says why when it did not just end.
     pub fn ended(&mut self, session: u32, note: String) -> bool {
         if self.playback.as_ref().is_none_or(|p| p.session != session) {
@@ -871,6 +998,124 @@ pub fn shown_at(clock: &MediaClock, pts_us: i64) -> Option<ClientTime> {
     }
     let offset_ns = (pts_us - clock.position_us).saturating_mul(1000);
     Some(ClientTime(clock.at.0.saturating_add(offset_ns)))
+}
+
+/// The display's frames: one is seen at `display`, and the rest every `period_ns` from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grid {
+    pub display: ClientTime,
+    pub period_ns: i64,
+}
+
+impl Grid {
+    /// The frame nearest `at`.
+    pub fn nearest(&self, at: i64) -> i64 {
+        let p = self.period_ns.max(1) as f64;
+        self.display.0 + (((at - self.display.0) as f64 / p).round() * p) as i64
+    }
+}
+
+/// A picture held this many frames off its time keeps the cadence; past it, it moves a frame.
+/// Within half a frame, a picture whose time lies near a frame's edge would flip between two
+/// frames with the smallest jitter; this keeps 23.976 at 72 Hz to 3:3, with one 4 about every
+/// 13.9 s, and at 90 Hz to 4-4-4-3.
+const HOLD_FRAMES: f64 = 0.75;
+/// Pictures further apart than this start the cadence again: a seek, or a pause.
+const CADENCE_GAP_NS: i64 = 1_000_000_000;
+
+/// Which display frame each of a movie's pictures goes to: the one the last picture shown went
+/// to, plus the frames between their times, unless that puts it more than [`HOLD_FRAMES`] from
+/// its own time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cadence {
+    /// The last picture shown: its media time, the time it was meant for and the frame it went
+    /// to, both client time.
+    last: Option<(i64, i64, i64)>,
+}
+
+impl Cadence {
+    /// The display time a picture of media time `pts`, meant for `at`, is seen at.
+    pub fn slot(&self, pts: i64, at: ClientTime, grid: Grid) -> ClientTime {
+        let p = grid.period_ns.max(1) as f64;
+        let Some((last_pts, last_at, last_slot)) = self.last else {
+            return ClientTime(grid.nearest(at.0));
+        };
+        let since = at.0 - last_at;
+        if pts <= last_pts || since <= 0 || since > CADENCE_GAP_NS {
+            return ClientTime(grid.nearest(at.0));
+        }
+        let steady = (since as f64 / p).round();
+        let wanted = (at.0 - last_slot) as f64 / p;
+        let frames = if (wanted - steady).abs() <= HOLD_FRAMES {
+            steady
+        } else {
+            wanted.round()
+        };
+        ClientTime(grid.nearest(last_slot + (frames * p) as i64))
+    }
+
+    /// The picture of `pts`, meant for `at`, was shown at `slot`.
+    pub fn shown(&mut self, pts: i64, at: ClientTime, slot: ClientTime) {
+        self.last = Some((pts, at.0, slot.0));
+    }
+
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
+}
+
+/// What [`pace_on`] decided, and the shown picture's place for [`Cadence::shown`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Paced {
+    pub pace: Pace,
+    /// The shown picture's media time, the time it was meant for and its frame.
+    pub shown: Option<(i64, ClientTime, ClientTime)>,
+    /// The shown picture's frame is more than half a frame after its time.
+    pub late: bool,
+}
+
+/// [`pace`] on the display's frames: a picture is due once the frame `cadence` gives it is the
+/// next one the render loop takes a picture for, `grid.display` being the one it last took one
+/// for. A picture's frame is a whole frame, so the moment the movie's thread looks within a frame
+/// never moves a picture to the frame either side.
+pub fn pace_on(
+    waiting: &[i64],
+    clock: Option<&MediaClock>,
+    grid: Grid,
+    cadence: &Cadence,
+) -> Paced {
+    let Some(clock) = clock else {
+        return Paced {
+            pace: pace(waiting, None, grid.display),
+            shown: None,
+            late: false,
+        };
+    };
+    let next = grid.display.0 + grid.period_ns;
+    let mut ahead = *cadence;
+    let mut due = 0usize;
+    let mut shown = None;
+    for &pts in waiting {
+        let Some(at) = shown_at(clock, pts) else {
+            break;
+        };
+        let slot = ahead.slot(pts, at, grid);
+        if slot.0 > next + grid.period_ns / 4 {
+            break;
+        }
+        ahead.shown(pts, at, slot);
+        due += 1;
+        shown = Some((pts, at, slot));
+    }
+    let late = shown.is_some_and(|(_, at, _)| next - at.0 > grid.period_ns / 2);
+    Paced {
+        pace: Pace {
+            skip: due.saturating_sub(1),
+            show: due > 0,
+        },
+        shown,
+        late,
+    }
 }
 
 /// What to do with a movie's decoded pictures, which wait oldest first.
@@ -1449,7 +1694,7 @@ mod tests {
             languages: vec!["eng".into()],
             ..Media::default()
         };
-        media.restore(back, StreamQuality::default());
+        media.restore(back, QualitySettings::default());
         media.listing = Some(Arc::new(listing(
             1,
             "/home/me",
@@ -1545,10 +1790,10 @@ mod tests {
                 quality
             }]
         );
-        assert_eq!(media.quality(), quality);
+        assert_eq!(media.quality().quality, quality);
         assert_eq!(media.policy(), SubtitlePolicy::Off);
         media.reset();
-        assert_eq!(media.quality(), quality, "kept over a lost link");
+        assert_eq!(media.quality().quality, quality, "kept over a lost link");
         let files: Vec<&str> = media.to_keep.iter().map(|(f, _)| *f).collect();
         assert_eq!(files, [choices::QUALITY_FILE, choices::CHOICES_FILE]);
     }
@@ -1791,6 +2036,105 @@ mod tests {
                 show: false
             }
         );
+    }
+
+    /// Plays `seconds` of a 23.976 fps movie on a display at `hz`, the movie's thread looking
+    /// `looks` times a frame; how many frames each picture was on show, in order.
+    fn played(hz: f64, seconds: f64, looks: usize) -> Vec<u32> {
+        let period = (1e9 / hz) as i64;
+        let picture_us = 1_000_000.0 * 1001.0 / 24_000.0;
+        let pictures = (seconds * 24_000.0 / 1001.0) as usize;
+        let clock = MediaClock {
+            session: 1,
+            segment: 1,
+            position_us: 0,
+            // Between two frames, so neither neighbour is nearer from the start.
+            at: ClientTime(period * 10 + period * 37 / 100),
+            paused: false,
+        };
+        let times: Vec<i64> = (0..pictures)
+            .map(|i| (i as f64 * picture_us) as i64)
+            .collect();
+        let mut cadence = Cadence::default();
+        let mut released: Option<i64> = None;
+        let mut next = 0;
+        let mut frames_of = vec![0u32; pictures];
+        let frames = (seconds * hz) as usize + 40;
+        for frame in 0..frames {
+            // The render loop takes the newest picture released for this frame.
+            if let Some(pts) = released {
+                let i = times.iter().position(|&t| t == pts).unwrap();
+                frames_of[i] += 1;
+            }
+            let grid = Grid {
+                display: ClientTime(frame as i64 * period),
+                period_ns: period,
+            };
+            for _ in 0..looks {
+                // Pictures decoded so far: up to a few ahead.
+                let decoded = (next + 3).min(pictures);
+                let waiting = &times[next..decoded];
+                let paced = pace_on(waiting, Some(&clock), grid, &cadence);
+                next += paced.pace.skip;
+                if paced.pace.show {
+                    let (pts, at, slot) = paced.shown.unwrap();
+                    cadence.shown(pts, at, slot);
+                    released = Some(pts);
+                    next += 1;
+                }
+            }
+        }
+        frames_of.truncate(pictures - 4);
+        frames_of
+    }
+
+    #[test]
+    fn a_film_keeps_an_even_cadence_and_skips_nothing() {
+        let at_72 = played(72.0, 30.0, 5);
+        assert!(at_72.iter().all(|&n| n > 0), "nothing skipped at 72 Hz");
+        let fours = at_72.iter().filter(|&&n| n == 4).count();
+        assert!(at_72.iter().all(|&n| n == 3 || n == 4), "{at_72:?}");
+        assert!(
+            (1..=3).contains(&fours),
+            "3:3 with a 4 about every 13.9 s: {fours}"
+        );
+
+        let at_90 = played(90.0, 10.0, 5);
+        assert!(at_90.iter().all(|&n| n == 3 || n == 4), "{at_90:?}");
+        for window in at_90[8..].chunks(4).filter(|w| w.len() == 4) {
+            let mut sorted = window.to_vec();
+            sorted.sort();
+            assert_eq!(sorted, [3, 4, 4, 4], "4-4-4-3: {at_90:?}");
+        }
+
+        let at_120 = played(120.0, 20.0, 7);
+        assert!(at_120.iter().all(|&n| n == 5 || n == 6), "{at_120:?}");
+        assert!(at_120.iter().filter(|&&n| n == 6).count() <= 2);
+    }
+
+    #[test]
+    fn a_picture_near_a_frames_edge_stays_in_step() {
+        let grid = Grid {
+            display: ClientTime(0),
+            period_ns: 13_888_889,
+        };
+        let mut cadence = Cadence::default();
+        // Exactly on the edge between two frames, give or take a microsecond.
+        let first = ClientTime(grid.period_ns / 2 - 1_000);
+        let slot = cadence.slot(0, first, grid);
+        cadence.shown(0, first, slot);
+        for (i, jitter) in [2_000, -2_000, 1_500, -1_500].into_iter().enumerate() {
+            let pts = (i as i64 + 1) * 41_708;
+            let at = ClientTime(first.0 + pts * 1000 + jitter);
+            let next = cadence.slot(pts, at, grid);
+            assert_eq!(
+                (next.0 - slot.0) % (3 * grid.period_ns),
+                0,
+                "three frames apart"
+            );
+            assert_eq!(next.0, slot.0 + 3 * grid.period_ns * (i as i64 + 1));
+            cadence.shown(pts, at, next);
+        }
     }
 
     #[test]

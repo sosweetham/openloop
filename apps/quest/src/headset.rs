@@ -10,25 +10,28 @@ use glam::{Quat, Vec3};
 use glow::HasContext;
 use openloop_protocol::{
     ClientTime, ControllerState, DeviceProfile, Fov, Haptics, Message, PROTOCOL_VERSION, Pose,
-    Tracking, Velocity, View, button,
+    Tracking, Velocity, View, button, hdr,
 };
 use openxr as xr;
 
 use crate::audio::{Audio, Granted};
 use crate::choices::{self, Choices};
 use crate::cinema::{Cinema, ScreenLayer, Seats};
+use crate::debug;
 use crate::decoder::Decoder;
+use crate::device;
 use crate::egl::Egl;
 use crate::gpu::Pass;
 use crate::hall;
 use crate::hold;
-use crate::media::{Assembler, Media, Playback, VISUALIZERS};
+use crate::media::{Assembler, Media, Playback, QualitySettings, VISUALIZERS};
 use crate::menu::{self, Command, Menu, Shape, Status};
 use crate::net::{Event, Net, now_ns};
 use crate::panel::Panel;
 use crate::passthrough::{self, Passthrough};
 use crate::pictures::{self, Colour};
 use crate::pointer;
+use crate::refresh;
 use crate::render::Renderer;
 use crate::route::Foreground;
 use crate::scope::{Scope, Spectrum, WINDOW};
@@ -42,7 +45,7 @@ use crate::visualizer::{Scene, Visualizer};
 const VIEW_TYPE: xr::ViewConfigurationType = xr::ViewConfigurationType::PRIMARY_STEREO;
 const GL_SRGB8_ALPHA8: u32 = 0x8C43;
 const TOUCH: &str = "/interaction_profiles/oculus/touch_controller";
-const PREFERRED_REFRESH: f32 = 90.0;
+const PREFERRED_REFRESH: f32 = refresh::PREFERRED;
 /// A visualizer comes and goes over this long.
 const FADE_S: f32 = 1.2;
 /// The visualizers' clock wraps around, so that it keeps its precision.
@@ -323,10 +326,16 @@ pub struct Headset {
     underlay: hall::Underlay,
     /// The frame under way follows one that was displayed late.
     missed: bool,
+    /// Display frames missed since the last movie health report.
+    frames_missed: u32,
     /// Writes the wearer's choice of screen to the app's storage, off the render thread.
     keeper: Option<std::sync::mpsc::Sender<String>>,
     /// The same for what the wearer chose for media, by file.
     media_keepers: Option<[(&'static str, std::sync::mpsc::Sender<String>); 2]>,
+    /// The refreshes the display offers, none where it cannot be asked for one; and the one
+    /// last asked for.
+    refresh_rates: Vec<f32>,
+    refresh: f32,
     started: Instant,
     last_frame: Option<Instant>,
     // Declared last so it is dropped after the session that uses it.
@@ -501,6 +510,11 @@ impl Headset {
         } else {
             (vec![PREFERRED_REFRESH], PREFERRED_REFRESH)
         };
+        let offered_rates = if instance.exts().fb_display_refresh_rate.is_some() {
+            refresh_rates.clone()
+        } else {
+            Vec::new()
+        };
 
         let input = Input::new(&instance, &session)?;
         let gl = egl.gl();
@@ -553,7 +567,7 @@ impl Headset {
         };
         media.restore(
             Choices::parse(&kept(choices::CHOICES_FILE)),
-            choices::parse_quality(&kept(choices::QUALITY_FILE)),
+            QualitySettings::parse(&kept(choices::QUALITY_FILE)),
         );
         let media_keepers = data.as_ref().map(|dir| {
             [choices::CHOICES_FILE, choices::QUALITY_FILE]
@@ -597,7 +611,8 @@ impl Headset {
             supports_hevc: true,
             audio_sample_rate,
             audio_channels,
-            ..DeviceProfile::default()
+            video_decoders: device::video_decoders(),
+            hdr: hdr_offered(&renderer),
         };
         Ok(Self {
             renderer,
@@ -673,7 +688,10 @@ impl Headset {
             hall: None,
             underlay: hall::Underlay::default(),
             missed: false,
+            frames_missed: 0,
             keeper,
+            refresh_rates: offered_rates,
+            refresh: refresh_rate,
             started: Instant::now(),
             last_frame: None,
             _egl: egl,
@@ -725,7 +743,29 @@ impl Headset {
         Ok(true)
     }
 
+    /// The display's refresh as the playing movie and the wearer's settings ask.
+    fn match_refresh(&mut self) {
+        if self.refresh_rates.is_empty() {
+            return;
+        }
+        let movie = self
+            .media
+            .playback()
+            .filter(|p| p.is_movie() && self.media.quality().match_rate)
+            .and_then(|p| refresh::for_movie(p.video_info.frame_rate, &self.refresh_rates));
+        let wanted = movie.unwrap_or(PREFERRED_REFRESH);
+        if wanted == self.refresh {
+            return;
+        }
+        match self.session.request_display_refresh_rate(wanted) {
+            Ok(()) => log::info!("display refresh {} Hz, from {} Hz", wanted, self.refresh),
+            Err(e) => log::warn!("display refresh {wanted} Hz: {e}"),
+        }
+        self.refresh = wanted;
+    }
+
     fn pump_network(&mut self) {
+        self.match_refresh();
         while let Ok(event) = self.net.events.try_recv() {
             match event {
                 Event::Connected(route) => {
@@ -768,6 +808,19 @@ impl Headset {
                     self.cinema.started(&started);
                     self.media.started(started, Instant::now());
                 }
+                Event::Message(Message::MediaVideo(video)) => {
+                    log::info!(
+                        "media session {} pictures from segment {}: {}x{} {:?}",
+                        video.session,
+                        video.segment,
+                        video.format.width,
+                        video.format.height,
+                        video.info.rung
+                    );
+                    if self.media.video_changed(&video) {
+                        self.cinema.video_changed(&video);
+                    }
+                }
                 Event::Message(Message::MediaFrame(frame)) => {
                     if let Some(unit) = self.assembler.piece(frame) {
                         self.cinema.submit(unit);
@@ -793,17 +846,6 @@ impl Headset {
                         tracks.chosen
                     );
                     self.media.tracked(tracks);
-                }
-                Event::Message(Message::MediaVideo(video)) => {
-                    log::info!(
-                        "media session {} segment {}: {:?} {}x{}",
-                        video.session,
-                        video.segment,
-                        video.format.codec,
-                        video.format.width,
-                        video.format.height
-                    );
-                    self.media.video(video);
                 }
                 Event::Message(Message::MediaEnded { session, note }) => {
                     log::info!("media session {session} ended");
@@ -928,12 +970,14 @@ impl Headset {
         let period_ns = state.predicted_display_period.as_nanos();
         let last_display_ns = self.last_display_ns.replace(display_ns);
         self.missed = hall::missed_frame(display_ns, last_display_ns, period_ns);
+        self.frames_missed += u32::from(self.missed);
         self.stats
             .display_frame(display_ns, period_ns, last_display_ns);
         // A movie's picture taken at the start of a frame is seen at its display time and
         // stays a frame: released half a frame before it is due, it is seen when due, give or
         // take half a frame.
-        self.cinema.set_lead(display_ns - now_ns() + period_ns / 2);
+        self.cinema
+            .set_lead(display_ns - now_ns() + period_ns / 2, period_ns);
         self.send_tracking(time)?;
         for message in self.media.outbox.drain(..) {
             self.net.post(message);
@@ -951,6 +995,16 @@ impl Headset {
             ClientTime(display_ns),
             self.status.view.theatre() || self.theatre_fade > 0.0,
         )?;
+        let position = self
+            .media
+            .playback()
+            .map(|p| p.position_us(ClientTime(display_ns)));
+        if let Some(position) = position
+            && let Some(mut health) = self.cinema.health(ClientTime(display_ns), position)
+        {
+            health.frames_missed = std::mem::take(&mut self.frames_missed);
+            self.media.report_health(health);
+        }
 
         if let Some(meant_ns) = self.latest_video() {
             self.stats.displayed(display_ns, meant_ns);
@@ -1459,6 +1513,22 @@ impl Headset {
             time.as_nanos()
         }
     }
+}
+
+/// The HDR the headset tone-maps itself: none until its picture shader builds and
+/// `debug.openloop.hdr=1` says the way it reads a 10-bit picture has been seen to be right.
+fn hdr_offered(renderer: &Renderer) -> u8 {
+    let asked = matches!(debug::property("hdr").as_str(), "1" | "on" | "true");
+    let offered = if renderer.draws_hdr() && asked {
+        hdr::PQ | hdr::HLG | hdr::HDR10PLUS
+    } else {
+        0
+    };
+    log::info!(
+        "HDR on the headset: {offered:#x} (shader {}, debug.openloop.hdr {asked})",
+        renderer.draws_hdr()
+    );
+    offered
 }
 
 /// Smoothstep: slow at both ends of a fade.

@@ -29,10 +29,9 @@ const SIDE_X: f32 = TEXT_X + 368.0;
 const TITLE_BASELINE: f32 = 198.0;
 /// The details' baseline under a title alone, as a movie's is.
 const DETAILS_UNDER_TITLE: f32 = TITLE_BASELINE + 40.0;
-
 /// To the movie's Tracks page, beside the theatre's switch.
 pub(super) const TRACKS_PILL: Rect = (TEXT_X + 316.0, DETAILS_UNDER_TITLE + 24.0, 268.0, 56.0);
-/// To the movie's Quality page, at the end of its buttons.
+/// To the movie's Quality page, where a song's visualizer switch is.
 pub(super) const QUALITY_PILL: Rect = (SIDE_X, ROW_Y + 14.0, LAYOUT.0 - MARGIN - SIDE_X, 56.0);
 
 /// A movie's screen controls: the steppers under its picture, and the theatre's switch under its
@@ -132,7 +131,7 @@ pub(super) fn hint(media: &Media, status: &Status, target: Target) -> Option<Str
         }
         Target::Screen(control) => controls::hint(control, status),
         Target::OpenTracks => "Choose the sound and the subtitles".into(),
-        Target::OpenQuality => "Choose how large a picture the Mac sends".into(),
+        Target::OpenQuality => "How the movie is streamed and shown".into(),
         _ => return None,
     };
     Some(text)
@@ -181,7 +180,7 @@ pub(super) fn draw(
     }
     if playback.is_movie() {
         strip().draw(c, status, hover, 22.0);
-        let quality = format!("Quality · {}", quality::name(media.quality().resolution));
+        let quality = quality::label(media);
         for (target, rect, label) in [
             (Target::OpenTracks, TRACKS_PILL, "Audio & subtitles"),
             (Target::OpenQuality, QUALITY_PILL, quality.as_str()),
@@ -189,7 +188,7 @@ pub(super) fn draw(
             let (x, y, w, h) = rect;
             let fill = if hover == Some(target) { HOVER } else { BUTTON };
             c.rounded_rect(x, y, w, h, h / 2.0, fill);
-            c.text_centred(x + w / 2.0, y + 36.0, 22.0, w - 24.0, label, WHITE);
+            c.text_centred(x + w / 2.0, y + h / 2.0 + 8.0, 22.0, w - 20.0, label, WHITE);
         }
     }
 }

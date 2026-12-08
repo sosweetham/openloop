@@ -200,7 +200,7 @@ enum Target {
     OpenTracks,
     OpenQuality,
     Track(tracks::Hit),
-    Quality(quality::Hit),
+    Quality(quality::Choice),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -701,6 +701,7 @@ impl Menu {
             Target::FilesNext => self.turn_page(1, media, out),
             Target::Transport(Transport::Visualizer) => out.command = Some(Command::Visualizer(1)),
             Target::Transport(transport) => out.media = playing::intent(transport, media),
+            Target::Quality(quality::Choice::Done) => self.page = Page::Playing,
             Target::Progress => {
                 if let Some((x, _)) = self.cursor {
                     out.media = Some(Intent::SeekTo(playing::share_at(x)));
@@ -722,7 +723,7 @@ impl Menu {
                     .min(last);
             }
             Target::Track(hit) => out.media = tracks::intent(hit, media),
-            Target::Quality(hit) => out.media = quality::intent(hit, media),
+            Target::Quality(choice) => out.media = quality::intent(choice, media),
         }
     }
 
@@ -828,7 +829,10 @@ impl Menu {
             }
             Page::Quality => {
                 quality::draw(c, media, self.hover);
-                self.hover.and_then(quality::hint)
+                match self.hover {
+                    Some(Target::Quality(choice)) => Some(quality::hint(choice)),
+                    _ => None,
+                }
             }
         };
         let paged = match self.page {
@@ -1999,7 +2003,7 @@ mod tests {
             }),
             track: 2,
             tracks: if movie { 0 } else { 9 },
-            video_info: Default::default(),
+            ..MediaStarted::default()
         }
     }
 
@@ -2397,8 +2401,6 @@ mod tests {
         assert!(m.redraw(status, &media, ClientTime(0)));
         m.page = Page::Quality;
         assert!(m.redraw(status, &media, ClientTime(0)));
-        let auto = quality::target_at(centre((MARGIN, CONTENT_TOP + 70.0, 100.0, 56.0)));
-        assert!(matches!(auto, Some(Target::Quality(_))));
 
         // The page goes when the movie does.
         media.ended(1, String::new());
@@ -2614,9 +2616,7 @@ mod tests {
         });
         shoot_media("quality", &film, &|m| {
             m.page = Page::Quality;
-            m.hover = Some(Target::Quality(quality::Hit::Resolution(
-                openloop_protocol::Resolution::P1080,
-            )));
+            m.hover = Some(Target::Quality(quality::Choice::Resolution(4)));
             status(true, None)
         });
         let (width, height) = crate::screen::CAPTION_PIXELS;
