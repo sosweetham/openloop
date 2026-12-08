@@ -136,8 +136,9 @@ it on the control socket (OPENLOOP_CONTROL_SOCKET, else control.sock beside the 
   --audio-state DIR  where the permission's grant and block files live (default STATE)
   --app-logs DIR     where each library app's output goes, as ID.log (default LOGS/apps)
   --gpu NAME         on Linux, the GPU that converts movies: a render node (/dev/dri/renderD129)
-                     or its maker (intel, amd, nvidia); default the saved gpu, else the one that
-                     keeps HDR, else any that encodes H.264. One that cannot convert is passed over
+                     or its maker (intel, amd, nvidia); default the saved gpu, else the first that
+                     keeps HDR, else the first that encodes H.264. One that cannot convert is
+                     passed over
 
 wifi shows this computer's Wi-Fi key and the headsets paired with it, and those refused lately
 (OPENLOOP_WIFI_STATE, else STATE, keeps the key and the list). A headset is paired as it links up

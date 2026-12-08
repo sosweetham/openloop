@@ -426,7 +426,7 @@ missing file, or a missing field, means the default:
 | `ncm_interface` | none | Listen for USB networking on this interface instead of the Quest's own; never a shared network such as Wi-Fi |
 | `wifi` | `true` | Serve paired headsets over Wi-Fi; on any `usb_port` but 47800 it is off unless `--wifi-port` is given |
 | `wifi_port` | `47801` | The UDP port headsets reach openloopd on over Wi-Fi (any free one if it is taken) |
-| `gpu` | none | On Linux, the GPU that converts movies: a render node (`/dev/dri/renderD129`) or its maker (`intel`, `amd` or `nvidia`). With none, or one that cannot convert, openloopd takes the GPU that keeps HDR (encodes HEVC Main 10), else any that encodes H.264; its log says what each GPU did. macOS converts with VideoToolbox |
+| `gpu` | none | On Linux, the GPU that converts movies: a render node (`/dev/dri/renderD129`) or its maker (`intel`, `amd` or `nvidia`). With none, or one that cannot convert, openloopd tries the GPUs in order and takes the first that keeps HDR (encodes HEVC Main 10), else the first that encodes H.264; its log says what each GPU it tried did. macOS converts with VideoToolbox |
 | `telemetry_cache_mb` | `200` | The most the telemetry cache (`~/Library/Caches/OpenLoop/telemetry`) keeps on disk, in MB; the oldest goes first, and `0` keeps only the last 10 minutes in memory. Applies at once, without a restart |
 
 openloopd reads the file when it starts. The variables below that `scripts/openloopd.sh` turns

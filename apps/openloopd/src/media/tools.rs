@@ -76,10 +76,12 @@ impl Tools {
     }
 
     /// The GPU encoder that converts. On macOS it is VideoToolbox, when it encodes two frames.
-    /// On Linux each render node is tried with VA-API: two frames as H.264, then two as HEVC
-    /// Main 10, which a conversion keeping HDR needs. The node `gpu` names is taken when it
-    /// encodes H.264; else the first that keeps HDR, else the first that encodes H.264. The log
-    /// says what each node did.
+    /// On Linux render nodes are tried with VA-API: two frames as H.264, then two as HEVC Main
+    /// 10, which a conversion keeping HDR needs. The node `gpu` names is taken when it encodes
+    /// H.264; else the nodes are tried in order until one keeps HDR, and the first that keeps
+    /// HDR, else the first that encodes H.264, converts. A node is opened only when tried, since
+    /// opening one can wake a sleeping GPU and have its driver write a cache in the home folder.
+    /// The log says what each node tried did.
     fn working_encoder(&self, gpu: Option<&str>) -> Option<Encoder> {
         if cfg!(target_os = "macos") {
             let encoder = Encoder::VideoToolbox;
@@ -98,12 +100,17 @@ impl Tools {
             }
             log!("media: {gpu:?} does not convert, so the GPU that does the most converts");
         }
-        best(
-            others
-                .into_iter()
-                .filter_map(|node| self.vaapi(node))
-                .collect(),
-        )
+        let mut found = Vec::new();
+        for node in others {
+            if let Some(encoder) = self.vaapi(node) {
+                let keeps_hdr = encoder.keeps_hdr();
+                found.push(encoder);
+                if keeps_hdr {
+                    break;
+                }
+            }
+        }
+        best(found)
     }
 
     /// VA-API on `node`, when it encodes H.264, and whether it encodes HEVC Main 10 as well.
