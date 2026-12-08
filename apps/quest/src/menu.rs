@@ -16,6 +16,8 @@
 mod controls;
 mod files;
 mod playing;
+mod quality;
+mod tracks;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -141,6 +143,20 @@ enum Page {
     /// Only while something plays.
     Playing,
     Settings,
+    /// A movie's tracks, under the Playing tab.
+    Tracks,
+    /// A movie's quality, under the Playing tab.
+    Quality,
+}
+
+impl Page {
+    /// The tab lit for the page.
+    fn tab(self) -> Page {
+        match self {
+            Page::Tracks | Page::Quality => Page::Playing,
+            page => page,
+        }
+    }
 }
 
 const PAGES: [(Page, &str); 4] = [
@@ -180,6 +196,11 @@ enum Target {
     Transport(Transport),
     Progress,
     Screen(controls::Control),
+    /// The Playing page's pills to the movie's pages.
+    OpenTracks,
+    OpenQuality,
+    Track(tracks::Hit),
+    Quality(quality::Hit),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -239,6 +260,7 @@ struct Shown {
     media: u64,
     /// The playing media's position on show, in whole seconds.
     second: i64,
+    track_pages: [usize; 2],
 }
 
 /// A thumbstick axis as steps: one when pushed, then more while it is held.
@@ -296,6 +318,8 @@ pub struct Menu {
     library: Arc<Library>,
     /// The library page shown.
     shelf: usize,
+    /// The Tracks page's page of sounds and of subtitles.
+    track_pages: [usize; 2],
     pending: Option<Pending>,
     /// Notices up to this one have been read.
     dismissed: u64,
@@ -338,6 +362,7 @@ impl Menu {
             page: Page::default(),
             library: Arc::default(),
             shelf: 0,
+            track_pages: [0; 2],
             pending: None,
             dismissed: 0,
             pointer: 1,
@@ -548,9 +573,10 @@ impl Menu {
             .and_then(|(_, at)| at)
             .map(|(u, v)| (u * LAYOUT.0, v * LAYOUT.1));
         self.beam = aim.active.then(|| beam(&aim.aim, cast, head)).flatten();
-        self.hover = self
-            .cursor
-            .and_then(|at| target_at(self.page, &self.library, self.shelf, media, at));
+        self.hover = self.cursor.and_then(|at| {
+            let shown = (self.shelf, self.track_pages);
+            target_at(self.page, &self.library, shown, media, at)
+        });
         if pulled[self.pointer]
             && let Some(target) = self.hover
         {
@@ -589,8 +615,14 @@ impl Menu {
         if started && playing.is_some_and(|p| !p.1) && !music_was && self.panel.is_some() {
             self.page = Page::Playing;
         }
-        if self.page == Page::Playing && playing.is_none() {
+        if self.page.tab() == Page::Playing && playing.is_none() {
             self.page = Page::Files;
+        }
+        if self.page.tab() == Page::Playing && playing.is_some_and(|p| !p.1) {
+            self.page = Page::Playing;
+        }
+        if started {
+            self.track_pages = [0; 2];
         }
         let screen_was = self.was_viewing || self.was_playing.is_some_and(|p| p.1);
         let screen_is = viewing || playing.is_some_and(|p| p.1);
@@ -614,7 +646,7 @@ impl Menu {
                     out.media = Some(Intent::Page(page));
                 }
             }
-            Page::Playing | Page::Settings => {}
+            Page::Playing | Page::Settings | Page::Tracks | Page::Quality => {}
         }
     }
 
@@ -674,6 +706,23 @@ impl Menu {
                     out.media = Some(Intent::SeekTo(playing::share_at(x)));
                 }
             }
+            Target::OpenTracks => self.page = Page::Tracks,
+            Target::OpenQuality => self.page = Page::Quality,
+            Target::Track(tracks::Hit::Page(column, step)) => {
+                let Some(playback) = media.playback() else {
+                    return;
+                };
+                let i = match column {
+                    tracks::Column::Sound => 0,
+                    tracks::Column::Subtitles => 1,
+                };
+                let last = tracks::pages(playback, column) - 1;
+                self.track_pages[i] = self.track_pages[i]
+                    .saturating_add_signed(step.into())
+                    .min(last);
+            }
+            Target::Track(hit) => out.media = tracks::intent(hit, media),
+            Target::Quality(hit) => out.media = quality::intent(hit, media),
         }
     }
 
@@ -701,6 +750,7 @@ impl Menu {
             notice: self.notice().map(|n| n.seq),
             media: media.revision(),
             second,
+            track_pages: self.track_pages,
         };
         if self.drawn == Some(shown) {
             return false;
@@ -735,13 +785,20 @@ impl Menu {
             let Some((x, y, bw, bh)) = tab_rect(page, playing) else {
                 continue;
             };
-            let fill = match (self.hover == Some(Target::Tab(page)), self.page == page) {
+            let fill = match (
+                self.hover == Some(Target::Tab(page)),
+                self.page.tab() == page,
+            ) {
                 (true, _) => HOVER,
                 (false, true) => [64, 72, 88, 255],
                 (false, false) => [34, 38, 46, 255],
             };
             c.rounded_rect(x, y, bw, bh, 30.0, fill);
-            let ink = if self.page == page { WHITE } else { MUTED };
+            let ink = if self.page.tab() == page {
+                WHITE
+            } else {
+                MUTED
+            };
             c.text_centred(x + bw / 2.0, y + 40.0, 26.0, bw - 24.0, label, ink);
         }
         let hint = match self.page {
@@ -765,14 +822,24 @@ impl Menu {
                 playing::draw(c, media, &status, self.hover, now);
                 self.hover.and_then(|t| playing::hint(media, &status, t))
             }
+            Page::Tracks => {
+                tracks::draw(c, media, self.track_pages, self.hover);
+                self.hover.and_then(|t| tracks::hint(media, t))
+            }
+            Page::Quality => {
+                quality::draw(c, media, self.hover);
+                self.hover.and_then(quality::hint)
+            }
         };
         let paged = match self.page {
             Page::Library => pages(library.apps.len()) > 1,
             Page::Files => media.pages() > 1,
-            Page::Playing | Page::Settings => false,
+            Page::Playing | Page::Settings | Page::Tracks | Page::Quality => false,
         };
         let room = if paged { 700.0 } else { CONTENT_W };
-        let media_note = media.note().filter(|_| self.page == Page::Files);
+        let media_note = media
+            .note()
+            .filter(|_| matches!(self.page, Page::Files | Page::Tracks));
         match (&notice, hint, media_note) {
             (Some(notice), _, _) if self.page == Page::Library => {
                 let name = library
@@ -1033,7 +1100,7 @@ fn on_page(library: &Library, shelf: usize) -> impl Iterator<Item = (usize, &App
 fn target_at(
     page: Page,
     library: &Library,
-    shelf: usize,
+    (shelf, track_pages): (usize, [usize; 2]),
     media: &Media,
     at: (f32, f32),
 ) -> Option<Target> {
@@ -1052,6 +1119,8 @@ fn target_at(
             .or_else(|| settings_strip().target_at(at)),
         Page::Files => files::target_at(media, at),
         Page::Playing => playing::target_at(media, at),
+        Page::Tracks => tracks::target_at(media, track_pages, at),
+        Page::Quality => quality::target_at(at),
         Page::Library => {
             for (slot, (index, app)) in on_page(library, shelf).enumerate() {
                 let tile = tile_rect(slot);
@@ -1351,7 +1420,7 @@ mod tests {
         assert_eq!(pages(9), 2);
         let lib = library((0..10).map(|i| app(i, "x", false, false)).collect());
         let media = Media::default();
-        let at = |shelf, point| target_at(Page::Library, &lib, shelf, &media, point);
+        let at = |shelf, point| target_at(Page::Library, &lib, (shelf, [0; 2]), &media, point);
         assert_eq!(at(1, centre(tile_rect(0))), Some(Target::Tile(8)));
         assert_eq!(at(1, centre(tile_rect(2))), None);
         assert_eq!(at(0, centre(pager_rect(true))), Some(Target::Next));
@@ -1364,7 +1433,7 @@ mod tests {
     fn a_running_app_has_a_stop_button_and_a_stopped_one_does_not() {
         let lib = library(vec![app(1, "A", true, false), app(2, "B", false, false)]);
         let media = Media::default();
-        let at = |point| target_at(Page::Library, &lib, 0, &media, point);
+        let at = |point| target_at(Page::Library, &lib, (0, [0; 2]), &media, point);
         let on_stop = |slot| centre(stop_rect(tile_rect(slot)));
         assert_eq!(at(on_stop(0)), Some(Target::Stop(0)));
         assert_eq!(at(on_stop(1)), Some(Target::Tile(1)));
@@ -1377,20 +1446,23 @@ mod tests {
         let media = Media::default();
         let settings = centre(tab_rect(Page::Settings, false).unwrap());
         assert_eq!(
-            target_at(Page::Library, &lib, 0, &media, settings),
+            target_at(Page::Library, &lib, (0, [0; 2]), &media, settings),
             Some(Target::Tab(Page::Settings))
         );
         assert_eq!(
             target_at(
                 Page::Settings,
                 &lib,
-                0,
+                (0, [0; 2]),
                 &media,
                 centre(button_rect(Item::Recenter))
             ),
             Some(Target::Setting(Item::Recenter))
         );
-        assert_eq!(target_at(Page::Library, &lib, 0, &media, (4.0, 4.0)), None);
+        assert_eq!(
+            target_at(Page::Library, &lib, (0, [0; 2]), &media, (4.0, 4.0)),
+            None
+        );
         assert_eq!(
             tab_rect(Page::Playing, false),
             None,
@@ -1927,6 +1999,7 @@ mod tests {
             }),
             track: 2,
             tracks: if movie { 0 } else { 9 },
+            video_info: Default::default(),
         }
     }
 
@@ -1966,7 +2039,7 @@ mod tests {
                 .collect(),
         );
         let lib = library(vec![]);
-        let at = |point| target_at(Page::Files, &lib, 0, &media, point);
+        let at = |point| target_at(Page::Files, &lib, (0, [0; 2]), &media, point);
         assert_eq!(at(centre(files::tile_rect(0))), Some(Target::Entry(0)));
         assert_eq!(at(centre(files::tile_rect(9))), Some(Target::Entry(9)));
         assert_eq!(at(centre(files::up_rect())), Some(Target::Up));
@@ -2188,7 +2261,7 @@ mod tests {
             if page == Page::Playing {
                 media.started(playing(1, true), at);
             }
-            let hit = |point| target_at(page, &lib, 0, &media, point);
+            let hit = |point| target_at(page, &lib, (0, [0; 2]), &media, point);
             let smaller = hit(quarter(strip.size, false)).unwrap();
             let larger = hit(quarter(strip.size, true)).unwrap();
             let curvier = hit(quarter(strip.curve, true)).unwrap();
@@ -2224,11 +2297,118 @@ mod tests {
         let song = target_at(
             Page::Playing,
             &lib,
-            0,
+            (0, [0; 2]),
             &media,
             centre(playing::strip().size),
         );
         assert_eq!(song, None, "a song has no screen");
+    }
+
+    #[test]
+    fn a_movies_tracks_are_chosen_from_their_page_under_the_playing_tab() {
+        use openloop_protocol::{NO_TRACK, TrackChoice};
+        let mut media = Media::default();
+        let at = Instant::now();
+        let lib = library(vec![]);
+        media.started(playing(1, true), at);
+        media.tracked(tracks::tests::tracks(1, 7));
+        let mut m = settled(Page::Playing, &media);
+        let hit = |page, pages, point| target_at(page, &lib, (0, pages), &media, point);
+        let pill = hit(Page::Playing, [0; 2], centre(playing::TRACKS_PILL));
+        assert_eq!(pill, Some(Target::OpenTracks));
+        assert_eq!(
+            hit(Page::Playing, [0; 2], centre(playing::QUALITY_PILL)),
+            Some(Target::OpenQuality)
+        );
+        for (_, rect) in playing::buttons(true) {
+            assert!(
+                !overlaps(rect, playing::QUALITY_PILL) && !overlaps(rect, playing::TRACKS_PILL)
+            );
+        }
+        assert!(!overlaps(playing::strip().theatre, playing::TRACKS_PILL));
+        let status = status(true, None);
+        let mut out = Outcome::default();
+        m.choose(Target::OpenTracks, &media, &status, at, &mut out);
+        assert_eq!(m.page, Page::Tracks);
+        assert_eq!(Page::Tracks.tab(), Page::Playing);
+
+        // Off, then the first subtitles; the second subtitles cannot be shown.
+        let rows: Vec<Target> = (0..tracks::ROWS)
+            .filter_map(|row| {
+                let y = CONTENT_TOP + 44.0 + row as f32 * 52.0 + 20.0;
+                hit(Page::Tracks, [0; 2], (LAYOUT.0 - MARGIN - 40.0, y))
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [NO_TRACK, 3, 4, 5, 6].map(|id| Target::Track(tracks::Hit::Subtitle(id)))
+        );
+        let sound = hit(
+            Page::Tracks,
+            [0; 2],
+            (MARGIN + 40.0, CONTENT_TOP + 44.0 + 52.0 + 20.0),
+        );
+        assert_eq!(sound, Some(Target::Track(tracks::Hit::Sound(2))));
+        let choose = |m: &mut Menu, media: &Media, target| {
+            let mut out = Outcome::default();
+            m.choose(target, media, &status, at, &mut out);
+            out.media
+        };
+        let chosen = TrackChoice {
+            audio: 1,
+            subtitle: 3,
+            forced_only: true,
+            ..TrackChoice::default()
+        };
+        assert_eq!(
+            choose(&mut m, &media, Target::Track(tracks::Hit::Sound(2))),
+            Some(Intent::Tracks(TrackChoice { audio: 2, ..chosen }))
+        );
+        assert_eq!(
+            choose(&mut m, &media, Target::Track(tracks::Hit::Subtitle(3))),
+            Some(Intent::Tracks(TrackChoice {
+                forced_only: false,
+                ..chosen
+            })),
+            "the same track by hand is shown whole"
+        );
+        assert_eq!(
+            choose(&mut m, &media, Target::Track(tracks::Hit::Subtitle(4))),
+            None
+        );
+        assert_eq!(
+            choose(
+                &mut m,
+                &media,
+                Target::Track(tracks::Hit::Subtitle(NO_TRACK))
+            ),
+            Some(Intent::Tracks(TrackChoice {
+                subtitle: NO_TRACK,
+                ..chosen
+            }))
+        );
+        // Eight rows of subtitles make two pages.
+        let next = Target::Track(tracks::Hit::Page(tracks::Column::Subtitles, 1));
+        assert_eq!(choose(&mut m, &media, next), None);
+        assert_eq!(m.track_pages, [0, 1]);
+        choose(&mut m, &media, next);
+        assert_eq!(m.track_pages, [0, 1], "no page past the last");
+
+        assert!(m.redraw(status, &media, ClientTime(0)));
+        m.page = Page::Quality;
+        assert!(m.redraw(status, &media, ClientTime(0)));
+        let auto = quality::target_at(centre((MARGIN, CONTENT_TOP + 70.0, 100.0, 56.0)));
+        assert!(matches!(auto, Some(Target::Quality(_))));
+
+        // The page goes when the movie does.
+        media.ended(1, String::new());
+        m.follow(&media, &HEAD);
+        assert_eq!(m.page, Page::Files);
+        assert!(m.redraw(status, &media, ClientTime(0)));
+    }
+
+    fn overlaps((ax, ay, aw, ah): Rect, (bx, by, bw, bh): Rect) -> bool {
+        ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
     }
 
     #[test]
@@ -2245,7 +2425,7 @@ mod tests {
                 .map(|(_, rect)| centre(rect))
                 .unwrap()
         };
-        let hit = |point| target_at(Page::Playing, &lib, 0, &media, point);
+        let hit = |point| target_at(Page::Playing, &lib, (0, [0; 2]), &media, point);
         assert_eq!(
             hit(on(Transport::PlayPause)),
             Some(Target::Transport(Transport::PlayPause))
@@ -2412,6 +2592,33 @@ mod tests {
                 ..status(true, None)
             }
         });
+        film.tracked(film_tracks(10));
+        shoot_media("tracks", &film, &|m| {
+            m.page = Page::Tracks;
+            m.hover = Some(Target::Track(tracks::Hit::Subtitle(5)));
+            status(true, None)
+        });
+        film.act(
+            Intent::Tracks(openloop_protocol::TrackChoice {
+                audio: 2,
+                ..film.playback().unwrap().choice().unwrap()
+            }),
+            ClientTime(0),
+            Instant::now(),
+        );
+        shoot_media("tracks-switching-page-2", &film, &|m| {
+            m.page = Page::Tracks;
+            m.track_pages = [0, 1];
+            m.hover = Some(Target::Track(tracks::Hit::Mix));
+            status(true, None)
+        });
+        shoot_media("quality", &film, &|m| {
+            m.page = Page::Quality;
+            m.hover = Some(Target::Quality(quality::Hit::Resolution(
+                openloop_protocol::Resolution::P1080,
+            )));
+            status(true, None)
+        });
         let (width, height) = crate::screen::CAPTION_PIXELS;
         let mut caption = Canvas::with_font(width, height, 1.0, host_font());
         crate::screen::draw_caption(
@@ -2419,6 +2626,121 @@ mod tests {
             "I have been waiting for you for a very long time,\nlonger than you would believe",
         );
         write_png(&dir.join("caption.png"), &caption);
+    }
+
+    /// The UHD film's tracks, as the Mac lists them.
+    fn film_tracks(session: u32) -> openloop_protocol::MediaTracks {
+        use openloop_protocol::{MediaTrack, TrackKind, track_flag};
+        let track =
+            |id, kind, codec: &str, language: &str, title: &str, layout: &str, flags| MediaTrack {
+                id,
+                kind,
+                codec: codec.into(),
+                language: language.into(),
+                title: title.into(),
+                channels: if layout == "7.1" {
+                    8
+                } else if layout.is_empty() {
+                    0
+                } else {
+                    6
+                },
+                layout: layout.into(),
+                flags,
+            };
+        let bitmap = track_flag::BITMAP;
+        let mut subtitles = vec![
+            track(
+                4,
+                TrackKind::Subtitle,
+                "hdmv_pgs_subtitle",
+                "eng",
+                "English",
+                "",
+                bitmap,
+            ),
+            track(
+                5,
+                TrackKind::Subtitle,
+                "hdmv_pgs_subtitle",
+                "eng",
+                "English (SDH)",
+                "",
+                bitmap | track_flag::HEARING_IMPAIRED,
+            ),
+        ];
+        for (id, language, title) in [
+            (6, "ara", "Arabic"),
+            (7, "bul", "Bulgarian"),
+            (8, "chi", "Chinese (Cantonese)"),
+            (17, "fre", "French (Canadian)"),
+            (19, "ger", "German"),
+            (44, "eng", "English (Commentary)"),
+        ] {
+            let flags = if id == 44 {
+                bitmap | track_flag::COMMENTARY
+            } else {
+                bitmap
+            };
+            subtitles.push(track(
+                id,
+                TrackKind::Subtitle,
+                "hdmv_pgs_subtitle",
+                language,
+                title,
+                "",
+                flags,
+            ));
+        }
+        subtitles.push(track(
+            1000,
+            TrackKind::Subtitle,
+            "subrip",
+            "spa",
+            "Film.es.srt",
+            "",
+            track_flag::EXTERNAL,
+        ));
+        openloop_protocol::MediaTracks {
+            session,
+            audio: vec![
+                track(
+                    1,
+                    TrackKind::Audio,
+                    "truehd",
+                    "eng",
+                    "English TrueHD Atmos 7.1 @ 3267 Kbps - Original",
+                    "7.1",
+                    track_flag::ORIGINAL,
+                ),
+                track(
+                    2,
+                    TrackKind::Audio,
+                    "ac3",
+                    "eng",
+                    "English AC3 5.1 @ 640 Kbps",
+                    "5.1(side)",
+                    0,
+                ),
+                track(
+                    3,
+                    TrackKind::Audio,
+                    "eac3",
+                    "eng",
+                    "English DDP 5.1 @ 1024 Kbps",
+                    "5.1(side)",
+                    0,
+                ),
+            ],
+            subtitles,
+            chosen: openloop_protocol::TrackChoice {
+                audio: 1,
+                subtitle: 4,
+                forced_only: true,
+                ..Default::default()
+            },
+            note: String::new(),
+        }
     }
 
     /// A gradient picture with a disc, `width` × `height`, in colours from `hue`.

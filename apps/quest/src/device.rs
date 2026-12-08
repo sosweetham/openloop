@@ -1,7 +1,7 @@
 //! The headset's battery and temperature, read through JNI for the stats the Mac charts
-//! (docs/ARCHITECTURE.md § Telemetry). Called from the stats thread only.
+//! (docs/ARCHITECTURE.md § Telemetry), and the wearer's languages for a movie's tracks.
 
-use jni::objects::JObject;
+use jni::objects::{JObject, JString};
 use jni::{Env, JValue, jni_sig, jni_str};
 use openloop_protocol::ClientStats;
 
@@ -68,4 +68,58 @@ pub fn read() -> jni::errors::Result<Device> {
         Ok(())
     })?;
     Ok(device)
+}
+
+/// The wearer's languages from the system's, most wanted first, as ISO 639-2/B codes; English
+/// when none can be read.
+pub fn languages() -> Vec<String> {
+    let mut codes = Vec::new();
+    let read = vm().attach_current_thread(|env| -> jni::errors::Result<()> {
+        let list = env
+            .call_static_method(
+                jni_str!("android/os/LocaleList"),
+                jni_str!("getDefault"),
+                jni_sig!("()Landroid/os/LocaleList;"),
+                &[],
+            )?
+            .l()?;
+        let size = env
+            .call_method(&list, jni_str!("size"), jni_sig!("()I"), &[])?
+            .i()?;
+        for i in 0..size {
+            let locale = env
+                .call_method(
+                    &list,
+                    jni_str!("get"),
+                    jni_sig!("(I)Ljava/util/Locale;"),
+                    &[JValue::Int(i)],
+                )?
+                .l()?;
+            let code = env
+                .call_method(
+                    &locale,
+                    jni_str!("getLanguage"),
+                    jni_sig!("()Ljava/lang/String;"),
+                    &[],
+                )?
+                .l()?;
+            if code.is_null() {
+                continue;
+            }
+            let code = JString::cast_local(env, code)?.try_to_string(env)?;
+            if let Some(code) = openloop_protocol::language::canonical(&code)
+                && !codes.iter().any(|c| c == code)
+            {
+                codes.push(code.to_owned());
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = read {
+        log::warn!("the system's languages: {e}");
+    }
+    if codes.is_empty() {
+        codes.push("eng".to_owned());
+    }
+    codes
 }

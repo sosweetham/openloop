@@ -519,12 +519,36 @@ playback has its own.
   units cut into 256 KB pieces so that sound and clock pings are not held up behind a keyframe.
   Sound goes as an ordinary audio stream (ids from 0x8000) that holds the headset's sound while
   it plays, the apps' waiting. `MediaClock` says which media time is shown at which client time:
-  at every start, seek, pause and resume and about once a second. Text subtitles, the movie's
-  own or a SubRip file beside it, go as `MediaCue`s. Each start and seek is a segment: a fresh
+  at every start, seek, pause and resume and about once a second. Text subtitles go as
+  `MediaCue`s, picture subtitles as `MediaImageCue`s (below). Each start and seek is a segment: a fresh
   `ffmpeg` run from that position, starting at a keyframe. Pausing only stops reading, which
   holds `ffmpeg` where it is. A song is followed by the rest of its folder's. `ControlMedia`
   pauses, resumes, seeks, skips and stops, and `MediaEnded` ends the session, with a note when it
   did not just end. A link going down stops whatever plays.
+- **Tracks** (`tracks.rs`, `sidecar.rs`, `pgs.rs`, `vobsub.rs`). A movie's sounds and subtitles,
+  and the subtitle files beside it (`<movie>*.srt`, `.ass`, `.ssa`, `.vtt`, `.sup`, `.idx` with
+  its `.sub`, and those in a `Subs` or `Subtitles` folder next to it, ids from 1 000 000), go to
+  the headset as `MediaTracks` after its first `MediaStarted`, with what plays. `PlayMedia`
+  carries the wearer's `MediaPrefs`: their languages (the headset's system languages, ISO 639-2/B;
+  B, T and two-letter codes are one language), when subtitles show by themselves (foreign speech,
+  always, forced only, never), the sound's mix, and the file's last choice. Sound is the best in
+  the earliest of those languages: the default, the original, the better codec, more channels.
+  Sound the wearer reads takes only forced captions: a forced track in its language, or else the
+  main picture track shown forced-only, since Blu-rays mark those captions inside it; other sound
+  takes whole subtitles in the wearer's first language that has them, plain before SDH and
+  commentary; sound in no known language takes the track the file marks. `ChooseTracks` changes
+  any of it: a new sound or mix starts a new segment where the movie is (pausing as it was), and
+  subtitles `ffmpeg` already sends or the Mac read from a file switch in place. A choice the
+  movie cannot play (an unknown id, DVB or XSUB subtitles, which are listed but unsupported) keeps
+  what plays and says why in the echo's note. Surround sound is mixed down to stereo as the disc
+  authored it (`-downmix stereo` for TrueHD, AC-3, E-AC-3 and DTS, with `-drc_scale 0`, 1 for the
+  Night mix); where a decoder gives other than two channels the segment is made again with a
+  fixed matrix (centre -3 dB, surrounds -6 dB, LFE -10 dB), then a limiter at -1 dBFS that never
+  raises the level. Night compresses; Clear dialogue keeps the centre whole. Picture subtitles
+  (PGS, VobSub) are copied out by `ffmpeg` and decoded on the Mac, as `ffmpeg` cannot send a
+  subtitle's picture down a pipe, into a palette of at most 256 straight-alpha colours and
+  (count, index) runs per rectangle, at most 2 MB a cue; each shows until the next. A file beside
+  the movie is read whole when the movie starts, through the places like every other read.
 - **The headset's side** (`apps/quest/src/media.rs`, `screen.rs`, `hall.rs` and the menu's Files,
   Playing and Settings pages; `cinema.rs`, `movie.rs`, `visualizer.rs` and `theatre.rs` on
   Android). The menu's Files page lists a folder
@@ -535,7 +559,13 @@ playback has its own.
   menu opens below; a photo stays up while the next one comes. The wearer picks its size, its curve
   and a theatre around it on the Playing page of a movie or on the Settings page, or sizes it with
   the thumbstick, and the headset keeps the choice in the app's storage (`screen`, by name, written
-  off the render thread). Five sizes run from Small, 1.6 m wide at 2 m, to Cinema, 10 m wide at
+  off the render thread). The Playing page's "Audio & subtitles" pill opens a movie's Tracks page
+  (sounds and subtitles side by side, five rows a page, Off, forced-only, the mix and when
+  subtitles show), and its Quality pill a page of the largest picture the Mac sends; both keep
+  the Playing tab lit. The headset keeps each file's last choice of tracks, the policy and the
+  mix in `media-choices`, and the quality in `media-quality`. A picture subtitle is a layer of
+  its own over its place on the picture (`caption_image.rs`), its canvas mapped onto the picture
+  where the canvas letterboxes it and moved 3% inside the picture when authored in the bars. Five sizes run from Small, 1.6 m wide at 2 m, to Cinema, 10 m wide at
   7 m: a larger screen also stands further away, so it grows in the eye by less than it grows (44°
   to 71° across) and the eyes converge less on it. Its middle stays just below the eyes. Four curves
   run from Flat, a quad layer, to Wrap, a cylinder layer (XR_KHR_composition_layer_cylinder)

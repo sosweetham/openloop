@@ -186,8 +186,9 @@ pub enum Change {
 /// in order. It must not call back into the [`Headset`].
 pub trait Observer: Send + Sync {
     fn changed(&self, state: &HeadsetState, change: Change);
-    /// The wearer's `BrowseMedia`, `FetchPicture`, `PlayMedia` or `ControlMedia`, told on the
-    /// link thread without the state locked (docs/ARCHITECTURE.md § Media). It must not block.
+    /// The wearer's `BrowseMedia`, `FetchPicture`, `PlayMedia`, `ControlMedia`, `ChooseTracks`,
+    /// `SetMediaQuality` or `MediaHealth`, told on the link thread without the state locked
+    /// (docs/ARCHITECTURE.md § Media). It must not block.
     /// `link` is [`HeadsetState::link`] when the request was read: every `Linked` and `Unlinked`
     /// moves that number on before it is told, so a request whose number is no longer the latest
     /// came from a link that has since gone. Answer it with [`Headset::send_on`].
@@ -422,6 +423,9 @@ impl Headset {
                 | Message::FetchPicture { .. }
                 | Message::PlayMedia { .. }
                 | Message::ControlMedia { .. }
+                | Message::ChooseTracks { .. }
+                | Message::SetMediaQuality { .. }
+                | Message::MediaHealth(_)
         );
         if request {
             // Only the current link's client, once it said hello in this protocol version.
@@ -524,7 +528,13 @@ impl Headset {
             | Message::MediaCue(_)
             | Message::MediaEnded { .. }
             | Message::PairWifi { .. }
-            | Message::WifiHost(_) => return,
+            | Message::WifiHost(_)
+            | Message::MediaTracks(_)
+            | Message::ChooseTracks { .. }
+            | Message::MediaImageCue(_)
+            | Message::MediaVideo(_)
+            | Message::SetMediaQuality { .. }
+            | Message::MediaHealth(_) => return,
         };
         self.notify(&state, change);
     }

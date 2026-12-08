@@ -3,8 +3,8 @@
 
 use openloop_protocol::{
     AudioFormat, AudioPacket, ClientTime, DeviceProfile, Haptics, LibraryApp, MediaClock, MediaCue,
-    MediaFrame, MediaListing, MediaPicture, MediaStarted, PROTOCOL_VERSION, ServerHello,
-    VideoFrame, WifiHost,
+    MediaFrame, MediaImageCue, MediaListing, MediaPicture, MediaStarted, MediaTrack, MediaTracks,
+    MediaVideo, PROTOCOL_VERSION, ServerHello, VideoFrame, WifiHost,
 };
 use serde::Serialize;
 
@@ -180,6 +180,80 @@ pub struct MediaReport {
     pub clocks: Vec<ClockEvent>,
     pub cues: Vec<CueEvent>,
     pub ended: Vec<EndedEvent>,
+    pub tracks: Vec<TracksEvent>,
+    pub image_cues: Vec<ImageCueEvent>,
+    pub videos: Vec<VideoEvent>,
+}
+
+/// A movie's audio and subtitle tracks, and those chosen.
+#[derive(Clone, Debug, Serialize)]
+pub struct TracksEvent {
+    pub at_s: f64,
+    pub session: u32,
+    pub audio: Vec<TrackEvent>,
+    pub subtitles: Vec<TrackEvent>,
+    pub audio_chosen: u32,
+    pub subtitle_chosen: u32,
+    pub forced_only: bool,
+    pub mix: u8,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TrackEvent {
+    pub id: u32,
+    pub codec: String,
+    pub language: String,
+    pub title: String,
+    pub channels: u8,
+    pub layout: String,
+    pub flags: u16,
+}
+
+impl From<MediaTrack> for TrackEvent {
+    fn from(t: MediaTrack) -> Self {
+        TrackEvent {
+            id: t.id,
+            codec: t.codec,
+            language: t.language,
+            title: t.title,
+            channels: t.channels,
+            layout: t.layout,
+            flags: t.flags,
+        }
+    }
+}
+
+/// A subtitle the Mac drew, with what its pictures hold.
+#[derive(Clone, Debug, Serialize)]
+pub struct ImageCueEvent {
+    pub at_s: f64,
+    pub session: u32,
+    pub segment: u32,
+    pub start_us: i64,
+    pub end_us: i64,
+    pub canvas: (u16, u16),
+    /// Each picture's x, y, width and height.
+    pub rects: Vec<(u16, u16, u16, u16)>,
+    /// Pixels not fully transparent, over all pictures.
+    pub opaque: usize,
+    /// The colour most of those pixels are, straight-alpha RGBA.
+    pub colour: Option<[u8; 4]>,
+    /// Runs that do not cover their pictures exactly, row by row: a broken cue.
+    pub malformed: bool,
+}
+
+/// A new format for a movie's pictures from `segment` on.
+#[derive(Clone, Debug, Serialize)]
+pub struct VideoEvent {
+    pub at_s: f64,
+    pub session: u32,
+    pub segment: u32,
+    /// Codec code, width, height.
+    pub format: (u8, u32, u32),
+    pub transcoded: bool,
+    pub rung: u8,
+    pub reason: u8,
 }
 
 /// A Mac's answer to the headset's `PairWifi`: how to reach it over Wi-Fi.
@@ -698,6 +772,78 @@ impl Recorder {
             start_us: cue.start_us,
             end_us: cue.end_us,
             text: cue.text,
+        });
+    }
+
+    pub fn media_tracks(&mut self, at: i64, tracks: MediaTracks) {
+        let at_s = self.seconds(at);
+        self.media.tracks.push(TracksEvent {
+            at_s,
+            session: tracks.session,
+            audio: tracks.audio.into_iter().map(TrackEvent::from).collect(),
+            subtitles: tracks.subtitles.into_iter().map(TrackEvent::from).collect(),
+            audio_chosen: tracks.chosen.audio,
+            subtitle_chosen: tracks.chosen.subtitle,
+            forced_only: tracks.chosen.forced_only,
+            mix: tracks.chosen.mix.code(),
+            note: tracks.note,
+        });
+    }
+
+    pub fn media_image_cue(&mut self, at: i64, cue: MediaImageCue) {
+        let at_s = self.seconds(at);
+        let mut counts = std::collections::HashMap::<[u8; 4], usize>::new();
+        let mut malformed = false;
+        for rect in &cue.rects {
+            let mut x = 0usize;
+            let mut rows = 0usize;
+            for run in rect.runs.chunks(2) {
+                let (count, index) = (usize::from(run[0]), usize::from(run[1]));
+                let colour = cue.palette.get(index).copied().unwrap_or_default();
+                if colour[3] > 0 {
+                    *counts.entry(colour).or_default() += count;
+                }
+                x += count;
+                malformed |= count == 0 || x > usize::from(rect.width);
+                if x >= usize::from(rect.width) {
+                    x = 0;
+                    rows += 1;
+                }
+            }
+            malformed |= x != 0 || rows != usize::from(rect.height);
+        }
+        self.media.image_cues.push(ImageCueEvent {
+            at_s,
+            session: cue.session,
+            segment: cue.segment,
+            start_us: cue.start_us,
+            end_us: cue.end_us,
+            canvas: (cue.canvas_width, cue.canvas_height),
+            rects: cue
+                .rects
+                .iter()
+                .map(|r| (r.x, r.y, r.width, r.height))
+                .collect(),
+            opaque: counts.values().sum(),
+            colour: counts.iter().max_by_key(|(_, n)| **n).map(|(c, _)| *c),
+            malformed,
+        });
+    }
+
+    pub fn media_video(&mut self, at: i64, video: MediaVideo) {
+        let at_s = self.seconds(at);
+        self.media.videos.push(VideoEvent {
+            at_s,
+            session: video.session,
+            segment: video.segment,
+            format: (
+                video.format.codec.code(),
+                video.format.width,
+                video.format.height,
+            ),
+            transcoded: video.info.transcoded,
+            rung: video.info.rung.code(),
+            reason: video.info.reason.code(),
         });
     }
 

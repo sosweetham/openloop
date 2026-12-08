@@ -232,7 +232,10 @@ impl Hub {
 
 impl Observer for Hub {
     fn media(&self, request: Message, link: u64) {
-        self.tell_media(media::Event::Request { request, link });
+        self.tell_media(media::Event::Request {
+            request: Box::new(request),
+            link,
+        });
     }
 
     fn pair_wifi(&self, key: [u8; 32], route: Route, reply: Reply) {

@@ -15,19 +15,25 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use openloop_protocol::{
-    AudioFormat, AudioHeader, ClientTime, MAX_AUDIO_FRAMES, MAX_MEDIA_CHUNK, MediaClock,
-    MediaControl, MediaCue, MediaFrameHeader, MediaKind, MediaStarted, MediaVideoFormat, Message,
-    VideoCodec,
+    AudioFormat, AudioHeader, AudioMix, ClientTime, EXTERNAL_TRACK_BASE, MAX_AUDIO_FRAMES,
+    MAX_MEDIA_CHUNK, MediaClock, MediaControl, MediaCue, MediaFrameHeader, MediaKind, MediaPrefs,
+    MediaStarted, MediaTracks, MediaVideoFormat, Message, NO_TRACK, StreamQuality, TrackChoice,
+    VideoCodec, VideoInfo, track_flag,
 };
 use openloop_stream::Headset;
 use openloop_stream::time::now_ns;
 
+use super::PlayerInput;
 use super::mkv::{self, Block, Item, Track, TrackKind};
 use super::nal;
+use super::pgs::{self, Picture};
 use super::places::{self, Allowed, Places, kind_of};
 use super::probe::{self, Probe, VideoStream};
+use super::sidecar::{self, Loaded, Sidecar};
 use super::srt::{self, Cue};
 use super::tools::{self, Encoder, Tools, videotoolbox_rate};
+use super::tracks::{self, TrackInfo};
+use super::vobsub;
 use crate::log;
 
 /// Sound goes this far ahead of when it is heard: room for the link, and little enough that a
@@ -159,19 +165,21 @@ impl Context {
     }
 }
 
-/// Plays `path` from `start_ms` as playback `session`, on a thread of its own; the controls go
-/// to the returned sender. Dropping it stops the playback.
+/// Plays `path` from `start_ms` as playback `session`, as the wearer's `prefs` ask, on a thread
+/// of its own; the controls and choices go to the returned sender. Dropping it stops the
+/// playback.
 pub fn start(
     ctx: Arc<Context>,
     session: u32,
     path: Allowed,
     start_ms: u64,
-) -> Sender<MediaControl> {
+    prefs: MediaPrefs,
+) -> Sender<PlayerInput> {
     let (controls, receiver) = mpsc::channel();
     let player = Arc::clone(&ctx);
     let spawned = thread::Builder::new()
         .name("openloopd-player".into())
-        .spawn(move || run(&player, session, path, start_ms, &receiver));
+        .spawn(move || run(&player, session, path, start_ms, &prefs, &receiver));
     if let Err(e) = spawned {
         log!("cannot start a media player: {e}");
         ctx.end(session, &format!("The player could not start: {e}"));
@@ -196,7 +204,8 @@ fn run(
     mut session: u32,
     first: Allowed,
     start_ms: u64,
-    controls: &Receiver<MediaControl>,
+    prefs: &MediaPrefs,
+    controls: &Receiver<PlayerInput>,
 ) {
     let kind = kind_of(&first.text());
     let songs = kind == Some(MediaKind::Audio);
@@ -216,6 +225,7 @@ fn run(
                 ctx,
                 session,
                 controls,
+                prefs,
                 number: track,
             }
             .play(&path, start_us),
@@ -291,11 +301,59 @@ fn playlist(places: &Places, first: &Allowed, kind: Option<MediaKind>) -> (Vec<S
 #[derive(Clone, Debug, PartialEq)]
 struct Plan {
     video: Option<(usize, Video)>,
-    /// Stream, and the rate and channels the headset plays.
-    audio: Option<(usize, u32, u8)>,
-    subtitle: Option<usize>,
+    audio: Option<AudioPlan>,
+    subtitle: Option<SubtitlePlan>,
     interlaced: bool,
     width: u32,
+    choice: Choice,
+    quality: QualityPlan,
+}
+
+/// The tracks the wearer chose, as the plan plays them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Choice {
+    chosen: TrackChoice,
+}
+
+/// How the wearer wants the pictures sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct QualityPlan {
+    quality: StreamQuality,
+}
+
+/// The sound stream, and the rate and channels the headset plays.
+#[derive(Clone, Debug, PartialEq)]
+struct AudioPlan {
+    index: usize,
+    rate: u32,
+    channels: u8,
+    /// The stream's own codec, channel count and layout, as `ffprobe` names them.
+    codec: String,
+    source_channels: u8,
+    layout: String,
+    mix: AudioMix,
+    downmix: Downmix,
+}
+
+/// How a stream with more channels than the headset plays is mixed down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Downmix {
+    /// By the decoder, as the stream's makers mixed it: TrueHD's own stereo, (E-)AC-3's and
+    /// DTS's mix levels.
+    Authored,
+    /// By our own matrix.
+    Matrix,
+}
+
+/// Codecs whose decoders mix down to stereo as their streams say.
+const AUTHORED_DOWNMIX: &[&str] = &["truehd", "mlp", "ac3", "eac3", "dts"];
+/// Codecs whose decoders compress the loud parts unless told not to.
+const DRC: &[&str] = &["ac3", "eac3"];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SubtitlePlan {
+    index: usize,
+    bitmap: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -318,6 +376,8 @@ const HARDWARE_WIDTH: u32 = 3840;
 impl Plan {
     fn new(
         probe: &Probe,
+        choice: &TrackChoice,
+        quality: StreamQuality,
         hevc: bool,
         output: Option<(u32, u8)>,
         encoder: Option<&Encoder>,
@@ -334,15 +394,50 @@ impl Plan {
             };
             (v.index, how)
         });
+        let movie = probe.video.is_some();
+        let embedded = |id: u32| {
+            (id < EXTERNAL_TRACK_BASE)
+                .then(|| probe.tracks.iter().find(|t| t.track.id == id))
+                .flatten()
+                .filter(|t| t.track.flags & track_flag::UNSUPPORTED == 0)
+        };
+        // A song plays the file's own sound; a movie the chosen track, else the file's.
+        let track = movie.then(|| embedded(choice.audio)).flatten().or_else(|| {
+            let index = u32::try_from(probe.audio?).ok()?;
+            probe.tracks.iter().find(|t| t.track.id == index)
+        });
+        let audio = output.and_then(|(rate, channels)| {
+            let index = match track {
+                Some(t) => t.track.id as usize,
+                None => probe.audio?,
+            };
+            Some(AudioPlan {
+                index,
+                rate,
+                channels,
+                codec: track.map_or_else(String::new, |t| t.track.codec.clone()),
+                source_channels: track.map_or(0, |t| t.track.channels),
+                layout: track.map_or_else(String::new, |t| t.track.layout.clone()),
+                mix: choice.mix,
+                downmix: Downmix::Authored,
+            })
+        });
+        let subtitle = movie
+            .then(|| embedded(choice.subtitle))
+            .flatten()
+            .filter(|t| t.track.kind == openloop_protocol::TrackKind::Subtitle)
+            .map(|t| SubtitlePlan {
+                index: t.track.id as usize,
+                bitmap: t.track.flags & track_flag::BITMAP != 0,
+            });
         Plan {
             video,
-            audio: probe
-                .audio
-                .zip(output)
-                .map(|(index, (rate, channels))| (index, rate, channels)),
-            subtitle: probe.video.as_ref().and(probe.subtitle),
+            audio,
+            subtitle,
             interlaced: probe.video.as_ref().is_some_and(|v| v.interlaced),
             width: probe.video.as_ref().map_or(0, |v| v.width),
+            choice: Choice { chosen: *choice },
+            quality: QualityPlan { quality },
         }
     }
 
@@ -371,10 +466,42 @@ impl Plan {
         format!("{source}, {how}")
     }
 
-    /// The plan to try after `ffmpeg` failed before writing anything: without subtitles, then
-    /// encoding on the CPU; `None` when nothing is left to drop.
+    /// The sound and subtitles, for the log.
+    fn describe_tracks(&self) -> String {
+        let sound = match &self.audio {
+            Some(a) if self.mixes_down() => format!(
+                "sound {} {} {}, {:?} mix {}",
+                a.index,
+                a.codec,
+                a.layout,
+                a.mix,
+                match a.downmix {
+                    Downmix::Authored => "as authored",
+                    Downmix::Matrix => "by matrix",
+                }
+            ),
+            Some(a) => format!("sound {} {} {}", a.index, a.codec, a.layout),
+            None => "no sound".to_owned(),
+        };
+        let subtitles = match self.subtitle {
+            Some(s) if s.bitmap => format!("picture subtitles {}", s.index),
+            Some(s) => format!("text subtitles {}", s.index),
+            None => "no subtitles in the file's output".to_owned(),
+        };
+        format!("{sound}; {subtitles}")
+    }
+
+    /// The plan to try after `ffmpeg` failed before writing anything, or wrote sound it was not
+    /// meant to: the matrix for a mixdown, then without subtitles, then encoding on the CPU;
+    /// `None` when nothing is left to drop.
     fn fallback(&self) -> Option<Plan> {
         let mut next = self.clone();
+        if let Some(audio) = next.audio.as_mut()
+            && self.authored()
+        {
+            audio.downmix = Downmix::Matrix;
+            return Some(next);
+        }
         if next.subtitle.take().is_some() {
             return Some(next);
         }
@@ -387,16 +514,30 @@ impl Plan {
         Some(next)
     }
 
+    /// The sound has more channels than the headset plays.
+    fn mixes_down(&self) -> bool {
+        self.audio
+            .as_ref()
+            .is_some_and(|a| a.source_channels > a.channels)
+    }
+
+    /// The decoder mixes the sound down to stereo itself.
+    fn authored(&self) -> bool {
+        self.mixes_down()
+            && self.audio.as_ref().is_some_and(|a| {
+                a.downmix == Downmix::Authored
+                    && a.mix == AudioMix::Standard
+                    && a.channels == 2
+                    && AUTHORED_DOWNMIX.contains(&a.codec.as_str())
+            })
+    }
+
     fn command(&self, tools: &Tools, position_us: i64) -> Command {
         let mut command = tools.ffmpeg();
-        match &self.video {
-            Some((_, Video::Hardware(encoder))) => encoder.device_args(&mut command),
-            Some((_, Video::ToneMapped { .. })) => {
-                command.args(["-hwaccel", "videotoolbox"]);
-                command.args(["-hwaccel_output_format", "videotoolbox_vld"]);
-            }
-            _ => {}
-        }
+        let (video_input, video_output) = self.video_args();
+        let (audio_input, audio_output) = self.audio_args();
+        command.args(video_input);
+        command.args(audio_input);
         if position_us > 0 {
             command.args(["-ss", &seconds(position_us)]);
         }
@@ -404,61 +545,15 @@ impl Plan {
         command.args(["-copyts", "-protocol_whitelist", "fd", "-i", "fd:"]);
         let streams = [
             self.video.as_ref().map(|(i, _)| *i),
-            self.audio.map(|(i, _, _)| i),
-            self.subtitle,
+            self.audio.as_ref().map(|a| a.index),
+            self.subtitle.map(|s| s.index),
         ];
         for index in streams.into_iter().flatten() {
             command.args(["-map", &format!("0:{index}")]);
         }
-        match &self.video {
-            Some((_, Video::Copy)) => {
-                command.args(["-c:v", "copy"]);
-            }
-            Some((_, Video::Hardware(encoder))) => {
-                let width = self.width.min(HARDWARE_WIDTH);
-                command.args(encoder.encode_args(&self.filters(HARDWARE_WIDTH), width));
-                command.args(["-g", "48"]);
-            }
-            Some((_, Video::ToneMapped { .. })) => {
-                // The frames stay on the GPU: deinterlaced and converted there, then encoded.
-                let width = self.width.min(HARDWARE_WIDTH);
-                let mut filters = Vec::new();
-                if self.interlaced {
-                    filters.push("yadif_videotoolbox=mode=send_frame".to_owned());
-                }
-                let size = if self.width > width {
-                    format!("w={width}:h=-2:")
-                } else {
-                    String::new()
-                };
-                filters.push(format!(
-                    "scale_vt={size}color_matrix=bt709:color_primaries=bt709:color_transfer=bt709"
-                ));
-                command.args(["-vf", &filters.join(","), "-c:v", "h264_videotoolbox"]);
-                command.args(videotoolbox_rate(width));
-                command.args(["-realtime", "1", "-g", "48"]);
-            }
-            Some((_, Video::Software)) => {
-                let filters = self.filters(SOFTWARE_WIDTH);
-                let filters = if filters.is_empty() {
-                    "format=yuv420p".to_owned()
-                } else {
-                    format!("{filters},format=yuv420p")
-                };
-                command.args(["-vf", &filters]);
-                command.args([
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-g", "48",
-                ]);
-            }
-            None => {}
-        }
-        if let Some((_, rate, channels)) = self.audio {
-            command.args(["-c:a", "pcm_s16le", "-ar", &rate.to_string()]);
-            command.args(["-ac", &channels.to_string()]);
-        }
-        if self.subtitle.is_some() {
-            command.args(["-c:s", "srt"]);
-        }
+        command.args(video_output);
+        command.args(audio_output);
+        command.args(self.subtitle_args());
         command.args([
             "-max_interleave_delta",
             INTERLEAVE_US,
@@ -473,6 +568,135 @@ impl Plan {
         command
     }
 
+    /// The video's options before the input and after it.
+    fn video_args(&self) -> (Vec<String>, Vec<String>) {
+        let mut input = Vec::new();
+        let mut output: Vec<String> = Vec::new();
+        let mut out = |args: &[&str]| output.extend(args.iter().map(|a| (*a).to_owned()));
+        match &self.video {
+            Some((_, Video::Copy)) => out(&["-c:v", "copy"]),
+            Some((_, Video::Hardware(encoder))) => {
+                let mut device = Command::new("");
+                encoder.device_args(&mut device);
+                input.extend(device.get_args().map(|a| a.to_string_lossy().into_owned()));
+                let width = self.width.min(HARDWARE_WIDTH);
+                output.extend(encoder.encode_args(&self.filters(HARDWARE_WIDTH), width));
+                output.extend(["-g".to_owned(), "48".to_owned()]);
+            }
+            Some((_, Video::ToneMapped { .. })) => {
+                input.extend(
+                    [
+                        "-hwaccel",
+                        "videotoolbox",
+                        "-hwaccel_output_format",
+                        "videotoolbox_vld",
+                    ]
+                    .map(String::from),
+                );
+                // The frames stay on the GPU: deinterlaced and converted there, then encoded.
+                let width = self.width.min(HARDWARE_WIDTH);
+                let mut filters = Vec::new();
+                if self.interlaced {
+                    filters.push("yadif_videotoolbox=mode=send_frame".to_owned());
+                }
+                let size = if self.width > width {
+                    format!("w={width}:h=-2:")
+                } else {
+                    String::new()
+                };
+                filters.push(format!(
+                    "scale_vt={size}color_matrix=bt709:color_primaries=bt709:color_transfer=bt709"
+                ));
+                out(&["-vf", &filters.join(","), "-c:v", "h264_videotoolbox"]);
+                out(&videotoolbox_rate(width));
+                out(&["-realtime", "1", "-g", "48"]);
+            }
+            Some((_, Video::Software)) => {
+                let filters = self.filters(SOFTWARE_WIDTH);
+                let filters = if filters.is_empty() {
+                    "format=yuv420p".to_owned()
+                } else {
+                    format!("{filters},format=yuv420p")
+                };
+                out(&["-vf", &filters]);
+                out(&[
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-g", "48",
+                ]);
+            }
+            None => {}
+        }
+        (input, output)
+    }
+
+    /// The sound's decoder options and its conversion to what the headset plays: mixed down,
+    /// as its makers did where the stream carries that and the wearer wants the standard mix,
+    /// else by a matrix that keeps speech at its level, and never with the decoder's
+    /// compression or a level of its own: every track of a film comes out alike.
+    fn audio_args(&self) -> (Vec<String>, Vec<String>) {
+        let Some(a) = &self.audio else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut input = Vec::new();
+        let specifier = |option: &str| format!("-{option}:{}", a.index);
+        if DRC.contains(&a.codec.as_str()) {
+            let scale = if a.mix == AudioMix::Night { "1" } else { "0" };
+            input.extend([specifier("drc_scale"), scale.to_owned()]);
+        }
+        let pcm = ["-c:a".to_owned(), "pcm_s16le".to_owned()];
+        let rate = a.rate.to_string();
+        if !self.mixes_down() {
+            let mut output = pcm.to_vec();
+            output.extend([
+                "-ar".to_owned(),
+                rate,
+                "-ac".to_owned(),
+                a.channels.to_string(),
+            ]);
+            return (input, output);
+        }
+        if self.authored() {
+            input.extend([specifier("downmix"), "stereo".to_owned()]);
+            let mut output = pcm.to_vec();
+            output.extend(["-ar".to_owned(), rate]);
+            return (input, output);
+        }
+        let limiter = "alimiter=limit=0.891:attack=5:release=50:level=0";
+        let Some(pan) = matrix(&a.layout, a.mix) else {
+            // A layout the matrix does not know: ffmpeg's own mixdown.
+            let mut output = vec![
+                "-af".to_owned(),
+                format!("{limiter},aresample={}", a.rate),
+                "-ac".to_owned(),
+                a.channels.to_string(),
+            ];
+            output.extend(pcm);
+            return (input, output);
+        };
+        let mut filters = vec!["aformat=sample_fmts=flt".to_owned(), pan];
+        if a.channels == 1 {
+            filters.push("pan=mono|FC=0.5*FL+0.5*FR".to_owned());
+        }
+        if a.mix == AudioMix::Night {
+            filters.push(
+                "acompressor=threshold=-24dB:ratio=3:attack=20:release=250:makeup=6dB".to_owned(),
+            );
+        }
+        filters.push(limiter.to_owned());
+        filters.push(format!("aresample={}", a.rate));
+        let mut output = vec!["-af".to_owned(), filters.join(",")];
+        output.extend(pcm);
+        (input, output)
+    }
+
+    /// The subtitles' conversion: text to SubRip, pictures as they are for the Mac to decode.
+    fn subtitle_args(&self) -> Vec<String> {
+        match self.subtitle {
+            Some(SubtitlePlan { bitmap: true, .. }) => vec!["-c:s".into(), "copy".into()],
+            Some(_) => vec!["-c:s".into(), "srt".into()],
+            None => Vec::new(),
+        }
+    }
+
     /// The CPU filters before an encoder: deinterlacing, and narrowing to `widest`.
     fn filters(&self, widest: u32) -> String {
         let mut filters = Vec::new();
@@ -484,6 +708,38 @@ impl Plan {
         }
         filters.join(",")
     }
+}
+
+/// The stereo mix of a layout: the centre at -3 dB to each side, a 5.1 surround at -3 dB, each
+/// of 7.1's split surrounds at -6 dB (together the power of one at -3 dB), the LFE at -10 dB;
+/// nothing normalised, so speech keeps its level and the limiter after it takes the rare peak.
+/// For dialogue the centre goes in whole and the surrounds 3 dB lower. `None` for a layout
+/// without a matrix here.
+fn matrix(layout: &str, mix: AudioMix) -> Option<String> {
+    let dialogue = mix == AudioMix::Dialogue;
+    let centre = if dialogue { "1.0" } else { "0.7071" };
+    let lfe = "0.3162";
+    let side = |surrounds: &[&str], gain: &str, right: bool| {
+        surrounds
+            .iter()
+            .map(|s| format!("+{gain}*{s}{}", if right { "R" } else { "L" }))
+            .collect::<String>()
+    };
+    let pan = |surrounds: &[&str], gain: &str| {
+        format!(
+            "pan=stereo|FL=FL+{centre}*FC{}+{lfe}*LFE|FR=FR+{centre}*FC{}+{lfe}*LFE",
+            side(surrounds, gain, false),
+            side(surrounds, gain, true)
+        )
+    };
+    Some(match layout {
+        "7.1" => pan(&["S", "B"], if dialogue { "0.3536" } else { "0.5" }),
+        "5.1(side)" => pan(&["S"], if dialogue { "0.5" } else { "0.7071" }),
+        "5.1" => pan(&["B"], if dialogue { "0.5" } else { "0.7071" }),
+        "mono" => "pan=stereo|FL=FC|FR=FC".to_owned(),
+        "stereo" => "anull".to_owned(),
+        _ => return None,
+    })
 }
 
 fn seconds(us: i64) -> String {
@@ -598,7 +854,8 @@ fn read(stdout: ChildStdout, items: &SyncSender<Read>) {
 struct Playback<'a> {
     ctx: &'a Context,
     session: u32,
-    controls: &'a Receiver<MediaControl>,
+    controls: &'a Receiver<PlayerInput>,
+    prefs: &'a MediaPrefs,
     /// Which of the folder's songs, from 1, and of how many; 0 for a movie.
     number: (u16, u16),
 }
@@ -609,9 +866,65 @@ enum Then {
         position_us: i64,
         paused: bool,
     },
-    /// `ffmpeg` failed before it wrote a block.
+    /// The tracks or the quality changed: the next segment plays them from here.
+    Replan {
+        position_us: i64,
+        paused: bool,
+    },
+    /// `ffmpeg` failed before it wrote a block, or wrote sound the plan did not expect.
     Retry(String),
     End(End),
+}
+
+/// A movie's tracks: the file's own and those beside it, with the external ones read.
+#[derive(Default)]
+struct Lists {
+    audio: Vec<TrackInfo>,
+    subtitles: Vec<TrackInfo>,
+    external: Vec<(u32, Arc<Loaded>)>,
+}
+
+impl Lists {
+    fn new(ctx: &Context, probe: &Probe, sidecars: &[Sidecar]) -> Lists {
+        let mut lists = Lists {
+            audio: probe.audio_tracks(),
+            subtitles: probe.subtitle_tracks(),
+            external: Vec::new(),
+        };
+        for sidecar in sidecars {
+            let mut track = sidecar.track.clone();
+            match sidecar::load(&ctx.tools, &ctx.places, sidecar) {
+                Ok(loaded) => lists.external.push((track.id, Arc::new(loaded))),
+                Err(e) => {
+                    log!("media: {}: {e}", sidecar.path.text());
+                    track.flags |= track_flag::UNSUPPORTED;
+                }
+            }
+            lists.subtitles.push(TrackInfo {
+                track,
+                profile: String::new(),
+            });
+        }
+        lists
+    }
+
+    fn message(&self, session: u32, chosen: TrackChoice, note: String) -> Message {
+        let tracks = |list: &[TrackInfo]| list.iter().map(|t| t.track.clone()).collect();
+        Message::MediaTracks(MediaTracks {
+            session,
+            audio: tracks(&self.audio),
+            subtitles: tracks(&self.subtitles),
+            chosen,
+            note,
+        })
+    }
+
+    fn external(&self, id: u32) -> Option<Arc<Loaded>> {
+        self.external
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, loaded)| loaded.clone())
+    }
 }
 
 impl Playback<'_> {
@@ -627,7 +940,40 @@ impl Playback<'_> {
         let Some(profile) = self.wait_for_clock() else {
             return End::Failed("the headset's clock is not mapped yet".into());
         };
-        let mut plan = Plan::new(&probe, profile.0, profile.1, tools.encoder.as_ref());
+        let movie = probe.video.is_some();
+        let lists = if movie {
+            Lists::new(self.ctx, &probe, &sidecar::find(&self.ctx.places, path))
+        } else {
+            Lists::default()
+        };
+        let mut choice = if movie {
+            tracks::choose(&lists.audio, &lists.subtitles, self.prefs)
+        } else {
+            TrackChoice {
+                mix: self.prefs.mix,
+                ..TrackChoice::default()
+            }
+        };
+        let mut quality = self.prefs.quality;
+        let make_plan = |choice: &TrackChoice, quality: StreamQuality, matrix: Option<usize>| {
+            let mut plan = Plan::new(
+                &probe,
+                choice,
+                quality,
+                profile.0,
+                profile.1,
+                tools.encoder.as_ref(),
+            );
+            if let Some(audio) = plan.audio.as_mut()
+                && matrix == Some(audio.index)
+            {
+                audio.downmix = Downmix::Matrix;
+            }
+            plan
+        };
+        // The sound whose own mixdown failed, which takes the matrix from then on.
+        let mut matrix = None;
+        let mut plan = make_plan(&choice, quality, matrix);
         if plan.video.is_none() && plan.audio.is_none() {
             return End::Failed(if probe.audio.is_some() {
                 "the headset plays no sound".into()
@@ -637,12 +983,8 @@ impl Playback<'_> {
         }
         if let Some(video) = &probe.video {
             log!("media: playing {}: {}", path.text(), plan.describe(video));
+            log!("media: {}", plan.describe_tracks());
         }
-        let sidecar = if plan.video.is_some() && plan.subtitle.is_none() {
-            srt::beside(&self.ctx.places, path)
-        } else {
-            Vec::new()
-        };
         let duration = probe.duration_us.max(0);
         let mut position_us = start_us.clamp(0, duration);
         let mut paused = false;
@@ -658,11 +1000,14 @@ impl Playback<'_> {
                 Ok(run) => run,
                 Err(e) => return End::Failed(e),
             };
-            let mut pacer = Pacer::new(self, &probe, &plan, &sidecar, segment, position_us);
+            let mut pacer = Pacer::new(self, &probe, &plan, &lists, choice, segment, position_us);
+            pacer.quality = quality;
             if paused {
                 pacer.pause(now_ns());
             }
             let then = pacer.run(&mut run, path, &mut announced);
+            (choice, quality) = (pacer.choice, pacer.quality);
+            drop(pacer);
             drop(run);
             match then {
                 Then::Seek {
@@ -672,9 +1017,25 @@ impl Playback<'_> {
                     position_us = to.clamp(0, duration);
                     paused = still;
                 }
+                Then::Replan {
+                    position_us: to,
+                    paused: still,
+                } => {
+                    position_us = to.clamp(0, duration);
+                    paused = still;
+                    plan = make_plan(&choice, quality, matrix);
+                    log!(
+                        "media: from {:.3} s, {}",
+                        to as f64 / 1e6,
+                        plan.describe_tracks()
+                    );
+                }
                 Then::Retry(why) => match plan.fallback() {
                     Some(next) => {
                         log!("media: {why}; trying again with less");
+                        if plan.authored() && !next.authored() {
+                            matrix = next.audio.as_ref().map(|a| a.index);
+                        }
                         plan = next;
                     }
                     None => return End::Failed(why),
@@ -755,6 +1116,17 @@ struct Tracks {
     hevc: bool,
     rate: f64,
     channels: usize,
+    subtitles: Subtitles,
+}
+
+/// What the segment's subtitle track carries.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Subtitles {
+    #[default]
+    Text,
+    Pgs,
+    /// With the `.idx` header from the track's private data.
+    VobSub(vobsub::Header),
 }
 
 /// One segment's pacing: reads ahead of the media clock and sends each thing when it is due.
@@ -762,8 +1134,13 @@ struct Pacer<'a> {
     playback: &'a Playback<'a>,
     probe: &'a Probe,
     plan: &'a Plan,
-    sidecar: &'a [Cue],
-    sidecar_at: usize,
+    lists: &'a Lists,
+    /// The tracks playing; a change of subtitles alone is taken in place.
+    choice: TrackChoice,
+    quality: StreamQuality,
+    /// The external subtitles chosen, and the next of them to send.
+    external: Option<Arc<Loaded>>,
+    external_at: usize,
     segment: u32,
     start_us: i64,
     clock: Clock,
@@ -773,6 +1150,8 @@ struct Pacer<'a> {
     video: VecDeque<VideoUnit>,
     audio: VecDeque<AudioUnit>,
     cues: VecDeque<Cue>,
+    pictures: VecDeque<Picture>,
+    pgs: pgs::Decoder,
     /// Media time of the newest block read.
     newest_us: i64,
     /// Where the last thing read ends.
@@ -804,16 +1183,20 @@ impl<'a> Pacer<'a> {
         playback: &'a Playback<'a>,
         probe: &'a Probe,
         plan: &'a Plan,
-        sidecar: &'a [Cue],
+        lists: &'a Lists,
+        choice: TrackChoice,
         segment: u32,
         start_us: i64,
     ) -> Self {
-        Pacer {
+        let mut pacer = Pacer {
             playback,
             probe,
             plan,
-            sidecar,
-            sidecar_at: sidecar.partition_point(|c| c.end_us <= start_us),
+            lists,
+            choice,
+            quality: StreamQuality::default(),
+            external: None,
+            external_at: 0,
             segment,
             start_us,
             clock: Clock::Unset,
@@ -822,6 +1205,8 @@ impl<'a> Pacer<'a> {
             video: VecDeque::new(),
             audio: VecDeque::new(),
             cues: VecDeque::new(),
+            pictures: VecDeque::new(),
+            pgs: pgs::Decoder::default(),
             newest_us: i64::MIN,
             end_us: start_us,
             first_video_us: None,
@@ -838,7 +1223,28 @@ impl<'a> Pacer<'a> {
             picture_after: None,
             not_random_access: 0,
             keys: Keys::default(),
-        }
+        };
+        pacer.take_external(start_us);
+        pacer
+    }
+
+    /// Sends the chosen external subtitles from what shows at `at_us` on.
+    fn take_external(&mut self, at_us: i64) {
+        self.external = self.lists.external(self.choice.subtitle);
+        self.external_at = match self.external.as_deref() {
+            Some(Loaded::Text(cues)) => cues.partition_point(|c| c.end_us <= at_us),
+            Some(Loaded::Pictures(pictures)) => pictures
+                .partition_point(|p| p.start_us <= at_us)
+                .saturating_sub(1),
+            None => 0,
+        };
+    }
+
+    /// The segment's own subtitle track is the one chosen.
+    fn own_subtitles(&self) -> bool {
+        self.plan
+            .subtitle
+            .is_some_and(|s| s.index as u32 == self.choice.subtitle)
     }
 
     fn ctx(&self) -> &Context {
@@ -882,8 +1288,8 @@ impl<'a> Pacer<'a> {
             }
             loop {
                 match self.playback.controls.try_recv() {
-                    Ok(control) => {
-                        if let Some(then) = self.control(control) {
+                    Ok(input) => {
+                        if let Some(then) = self.input(input) {
                             return then;
                         }
                     }
@@ -910,8 +1316,8 @@ impl<'a> Pacer<'a> {
                 });
             }
             match self.playback.controls.recv_timeout(self.wait(now)) {
-                Ok(control) => {
-                    if let Some(then) = self.control(control) {
+                Ok(input) => {
+                    if let Some(then) = self.input(input) {
                         return then;
                     }
                 }
@@ -941,8 +1347,8 @@ impl<'a> Pacer<'a> {
             };
             match read {
                 Read::Tracks(tracks) => {
-                    if let Err(why) = self.tracks(&tracks, path, announced) {
-                        return Some(Then::End(End::Failed(why)));
+                    if let Err(then) = self.tracks(&tracks, path, announced) {
+                        return Some(then);
                     }
                 }
                 Read::Block(block) => {
@@ -1016,7 +1422,7 @@ impl<'a> Pacer<'a> {
         tracks: &[Track],
         path: &Allowed,
         announced: &mut Option<MediaStarted>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Then> {
         let of = |kind| tracks.iter().find(|t| t.kind == kind);
         let mut found = Tracks {
             video: None,
@@ -1029,7 +1435,11 @@ impl<'a> Pacer<'a> {
             let (codec, parsed) = match video.codec.as_str() {
                 "V_MPEG4/ISO/AVC" => (VideoCodec::H264, nal::avc_config(&video.private)),
                 "V_MPEGH/ISO/HEVC" => (VideoCodec::Hevc, nal::hevc_config(&video.private)),
-                other => return Err(format!("ffmpeg wrote {other} pictures")),
+                other => {
+                    return Err(Then::End(End::Failed(format!(
+                        "ffmpeg wrote {other} pictures"
+                    ))));
+                }
             };
             let (config, prefix) = parsed.unwrap_or((Vec::new(), 4));
             found.video = Some(video.number);
@@ -1046,6 +1456,21 @@ impl<'a> Pacer<'a> {
         if let Some(audio) = of(TrackKind::Audio) {
             found.rate = audio.sample_rate.max(1.0);
             found.channels = audio.channels.max(1) as usize;
+            if self.plan.authored() && found.channels != 2 {
+                return Err(Then::Retry(format!(
+                    "the sound has no stereo mix of its own ({} channels)",
+                    found.channels
+                )));
+            }
+        }
+        if let Some(subtitle) = of(TrackKind::Subtitle) {
+            found.subtitles = match subtitle.codec.as_str() {
+                "S_HDMV/PGS" => Subtitles::Pgs,
+                "S_VOBSUB" => {
+                    Subtitles::VobSub(vobsub::header(&String::from_utf8_lossy(&subtitle.private)))
+                }
+                _ => Subtitles::Text,
+            };
         }
         let started = MediaStarted {
             session: self.session(),
@@ -1063,10 +1488,22 @@ impl<'a> Pacer<'a> {
             video: format,
             track: self.playback.number.0,
             tracks: self.playback.number.1,
+            video_info: VideoInfo {
+                frame_rate: self.probe.video.as_ref().map_or((0, 1), |v| v.frame_rate),
+                ..VideoInfo::default()
+            },
         };
         if announced.as_ref() != Some(&started) {
+            let movie = started.video.is_some();
             self.headset().send(&Message::MediaStarted(started.clone()));
             *announced = Some(started);
+            if movie {
+                self.headset().send(&self.lists.message(
+                    self.session(),
+                    self.choice,
+                    String::new(),
+                ));
+            }
         }
         self.tracks = Some(found);
         self.tracks_after.get_or_insert(self.spawned.elapsed());
@@ -1128,18 +1565,32 @@ impl<'a> Pacer<'a> {
                     samples,
                 });
             }
-        } else if Some(block.track) == tracks.subtitle {
-            let end_us = block
-                .duration_ns
-                .map_or(media_us + CUE_US, |d| media_us + d / 1000);
+        } else if Some(block.track) == tracks.subtitle && self.own_subtitles() {
+            let duration_us = block.duration_ns.map(|d| d / 1000);
             for frame in &block.frames {
-                let text = srt::clean(&String::from_utf8_lossy(frame));
-                if !text.is_empty() {
-                    self.cues.push_back(Cue {
-                        start_us: media_us,
-                        end_us,
-                        text,
-                    });
+                match &tracks.subtitles {
+                    Subtitles::Text => {
+                        let text = srt::clean(&String::from_utf8_lossy(frame));
+                        if !text.is_empty() {
+                            self.cues.push_back(Cue {
+                                start_us: media_us,
+                                end_us: media_us + duration_us.unwrap_or(CUE_US),
+                                text,
+                            });
+                        }
+                    }
+                    Subtitles::Pgs => {
+                        let pictures = self.pgs.segments(frame, media_us);
+                        self.pictures.extend(pictures);
+                    }
+                    Subtitles::VobSub(header) => {
+                        if let Some(mut picture) = vobsub::decode(frame, media_us, header) {
+                            if picture.end_us.is_none() {
+                                picture.end_us = duration_us.map(|d| media_us + d);
+                            }
+                            self.pictures.push_back(picture);
+                        }
+                    }
                 }
             }
         }
@@ -1164,13 +1615,26 @@ impl<'a> Pacer<'a> {
         }
         while self.cues.front().is_some_and(|c| c.start_us <= horizon) {
             let cue = self.cues.pop_front().expect("checked");
-            self.send_cue(&cue);
+            if self.own_subtitles() {
+                self.send_cue(&cue);
+            }
         }
-        while let Some(cue) = self.sidecar.get(self.sidecar_at)
-            && cue.start_us <= horizon
+        while self.pictures.front().is_some_and(|p| p.start_us <= horizon) {
+            let picture = self.pictures.pop_front().expect("checked");
+            if self.own_subtitles() {
+                self.send_picture_cue(&picture);
+            }
+        }
+        while let Some(external) = self.external.clone()
+            && self
+                .external_start(&external)
+                .is_some_and(|start| start <= horizon)
         {
-            self.sidecar_at += 1;
-            self.send_cue(cue);
+            match &*external {
+                Loaded::Text(cues) => self.send_cue(&cues[self.external_at]),
+                Loaded::Pictures(pictures) => self.send_picture_cue(&pictures[self.external_at]),
+            }
+            self.external_at += 1;
         }
         if let Clock::Running { .. } = self.clock {
             let sound_horizon = self.media_now(now).unwrap_or(0) as f64 + AUDIO_LEAD_US as f64;
@@ -1205,6 +1669,19 @@ impl<'a> Pacer<'a> {
         }
     }
 
+    /// When the next external subtitle starts.
+    fn external_start(&self, external: &Loaded) -> Option<i64> {
+        match external {
+            Loaded::Text(cues) => cues.get(self.external_at).map(|c| c.start_us),
+            Loaded::Pictures(pictures) => pictures.get(self.external_at).map(|p| p.start_us),
+        }
+    }
+
+    fn send_picture_cue(&self, picture: &Picture) {
+        let cue = picture.cue(self.session(), self.segment, self.choice.forced_only);
+        self.headset().send(&Message::MediaImageCue(cue));
+    }
+
     fn send_cue(&self, cue: &Cue) {
         self.headset().send(&Message::MediaCue(MediaCue {
             session: self.session(),
@@ -1220,7 +1697,9 @@ impl<'a> Pacer<'a> {
             return;
         };
         let (rate, channels) = (tracks.rate, tracks.channels);
-        let Some((_, wire_rate, wire_channels)) = self.plan.audio else {
+        let Some((wire_rate, wire_channels)) =
+            self.plan.audio.as_ref().map(|a| (a.rate, a.channels))
+        else {
             return;
         };
         if self.stream.is_none() {
@@ -1326,6 +1805,57 @@ impl<'a> Pacer<'a> {
         self.send_clock(now);
     }
 
+    fn input(&mut self, input: PlayerInput) -> Option<Then> {
+        match input {
+            PlayerInput::Control(control) => self.control(control),
+            PlayerInput::Tracks(wanted) => self.choose(wanted),
+            PlayerInput::Quality(quality) => {
+                self.quality = quality;
+                None
+            }
+            PlayerInput::Health(_) => None,
+        }
+    }
+
+    /// Takes the wearer's choice of tracks and tells the headset at once what plays. A change of
+    /// subtitles that needs nothing new from `ffmpeg` is made in place; anything else starts a
+    /// segment from where the movie is.
+    fn choose(&mut self, wanted: TrackChoice) -> Option<Then> {
+        let lists = self.lists;
+        let (choice, note) =
+            tracks::validate(&lists.audio, &lists.subtitles, &self.choice, &wanted);
+        let before = self.choice;
+        self.choice = choice;
+        self.headset()
+            .send(&lists.message(self.session(), choice, note));
+        if choice == before {
+            return None;
+        }
+        let sound_changed = choice.audio != before.audio || choice.mix != before.mix;
+        let own = |id: u32| self.plan.subtitle.is_some_and(|s| s.index as u32 == id);
+        let needs_ffmpeg = choice.subtitle != NO_TRACK
+            && choice.subtitle < EXTERNAL_TRACK_BASE
+            && !own(choice.subtitle);
+        let now = now_ns();
+        if sound_changed || needs_ffmpeg {
+            self.end_sound();
+            let position_us = match self.clock {
+                Clock::Paused { position_us } => position_us,
+                _ => self.media_now(now).unwrap_or(self.start_us),
+            };
+            return Some(Then::Replan {
+                position_us,
+                paused: matches!(self.clock, Clock::Paused { .. }),
+            });
+        }
+        if choice.subtitle != before.subtitle {
+            let at_us = self.media_now(now).unwrap_or(self.start_us);
+            self.cues.retain(|c| c.end_us > at_us);
+            self.take_external(at_us);
+        }
+        None
+    }
+
     fn control(&mut self, control: MediaControl) -> Option<Then> {
         let now = now_ns();
         let paused = matches!(self.clock, Clock::Paused { .. });
@@ -1391,8 +1921,15 @@ impl<'a> Pacer<'a> {
         if let Some(c) = self.cues.front() {
             due(c.start_us - VIDEO_LEAD_US);
         }
-        if let Some(c) = self.sidecar.get(self.sidecar_at) {
-            due(c.start_us - VIDEO_LEAD_US);
+        if let Some(p) = self.pictures.front() {
+            due(p.start_us - VIDEO_LEAD_US);
+        }
+        if let Some(start) = self
+            .external
+            .as_deref()
+            .and_then(|e| self.external_start(e))
+        {
+            due(start - VIDEO_LEAD_US);
         }
         if let Clock::Running { .. } = self.clock {
             if let Some(a) = self.audio.front() {
@@ -1474,24 +2011,74 @@ mod tests {
                 width,
                 height: width * 9 / 16,
                 interlaced: false,
-                transfer: String::new(),
+                ..VideoStream::default()
             }),
             audio: Some(1),
-            subtitle: Some(2),
+            tracks: vec![
+                track(1, openloop_protocol::TrackKind::Audio, "aac", 2, "stereo"),
+                track(2, openloop_protocol::TrackKind::Subtitle, "subrip", 0, ""),
+            ],
             ..Probe::default()
         }
+    }
+
+    fn track(
+        id: u32,
+        kind: openloop_protocol::TrackKind,
+        codec: &str,
+        channels: u8,
+        layout: &str,
+    ) -> TrackInfo {
+        TrackInfo {
+            track: openloop_protocol::MediaTrack {
+                id,
+                kind,
+                codec: codec.into(),
+                channels,
+                layout: layout.into(),
+                flags: if kind == openloop_protocol::TrackKind::Subtitle {
+                    tracks::codec_flags(codec)
+                } else {
+                    0
+                },
+                ..openloop_protocol::MediaTrack::default()
+            },
+            profile: String::new(),
+        }
+    }
+
+    /// The plan for the movie's sound 1 and subtitles 2.
+    fn plan_of(
+        probe: &Probe,
+        hevc: bool,
+        output: Option<(u32, u8)>,
+        encoder: Option<&Encoder>,
+    ) -> Plan {
+        let choice = TrackChoice {
+            audio: 1,
+            subtitle: 2,
+            ..TrackChoice::default()
+        };
+        Plan::new(
+            probe,
+            &choice,
+            StreamQuality::default(),
+            hevc,
+            output,
+            encoder,
+        )
     }
 
     #[test]
     fn the_log_says_whether_the_headset_decodes_the_files_own_pictures() {
         let copied = movie("h264", "High", "yuv420p", 1280);
-        let plan = Plan::new(&copied, true, Some((48_000, 2)), None);
+        let plan = plan_of(&copied, true, Some((48_000, 2)), None);
         assert_eq!(
             plan.describe(copied.video.as_ref().unwrap()),
             "h264 High yuv420p 1280x720, sent as it is"
         );
         let converted = movie("mpeg4", "Simple", "yuv420p", 1920);
-        let plan = Plan::new(&converted, true, None, Some(&Encoder::VideoToolbox));
+        let plan = plan_of(&converted, true, None, Some(&Encoder::VideoToolbox));
         assert_eq!(
             plan.describe(converted.video.as_ref().unwrap()),
             "mpeg4 Simple yuv420p 1920x1080, converted to H.264 with VideoToolbox"
@@ -1515,7 +2102,7 @@ mod tests {
 
     #[test]
     fn a_movie_the_headset_decodes_is_copied_from_its_position() {
-        let plan = Plan::new(
+        let plan = plan_of(
             &movie("hevc", "Main 10", "yuv420p10le", 3840),
             true,
             Some((48_000, 2)),
@@ -1536,7 +2123,7 @@ mod tests {
     fn what_the_headset_cannot_decode_is_converted_on_the_gpu_then_the_cpu() {
         let probe = movie("hevc", "Main", "yuv420p", 7680);
         let encoder = Encoder::Vaapi("/dev/dri/renderD128".into());
-        let plan = Plan::new(&probe, false, None, Some(&encoder));
+        let plan = plan_of(&probe, false, None, Some(&encoder));
         assert_eq!(plan.video, Some((0, Video::Hardware(encoder))));
         let gpu = args(&plan.command(&tools(), 0)).join(" ");
         assert!(
@@ -1571,7 +2158,7 @@ mod tests {
             encoder: Some(Encoder::VideoToolbox),
             ..tools()
         };
-        let hd = Plan::new(
+        let hd = plan_of(
             &movie("mpeg4", "Simple", "yuv420p", 1920),
             true,
             None,
@@ -1584,7 +2171,7 @@ mod tests {
             ),
             "{hd}"
         );
-        let big = Plan::new(
+        let big = plan_of(
             &movie("hevc", "Rext", "yuv444p", 7680),
             true,
             None,
@@ -1609,7 +2196,7 @@ mod tests {
             encoder: Some(Encoder::VideoToolbox),
             ..tools()
         };
-        let plan = Plan::new(&probe, true, None, mac.encoder.as_ref());
+        let plan = plan_of(&probe, true, None, mac.encoder.as_ref());
         assert_eq!(plan.video, Some((0, Video::ToneMapped { copyable: true })));
         assert_eq!(
             plan.describe(probe.video.as_ref().unwrap()),
@@ -1633,12 +2220,12 @@ mod tests {
             Some((0, Video::Copy))
         );
         // Where VA-API encodes, nothing tone-maps: the headset is sent the file's own pictures.
-        let linux = Plan::new(&probe, true, None, tools().encoder.as_ref());
+        let linux = plan_of(&probe, true, None, tools().encoder.as_ref());
         assert_eq!(linux.video, Some((0, Video::Copy)));
         // An HDR picture too wide to copy is scaled on the GPU, and falls back to the CPU.
         let mut wide = movie("hevc", "Main 10", "yuv420p10le", 7680);
         wide.video.as_mut().unwrap().transfer = "arib-std-b67".into();
-        let plan = Plan::new(&wide, false, None, mac.encoder.as_ref());
+        let plan = plan_of(&wide, false, None, mac.encoder.as_ref());
         assert_eq!(plan.video, Some((0, Video::ToneMapped { copyable: false })));
         let wide_args = args_of(&plan.command(&mac, 0));
         assert!(
@@ -1660,13 +2247,316 @@ mod tests {
             cover: Some(1),
             ..Probe::default()
         };
-        let plan = Plan::new(&song, true, Some((44_100, 1)), None);
+        let plan = plan_of(&song, true, Some((44_100, 1)), None);
         let args = args(&plan.command(&tools(), 0)).join(" ");
         assert!(
             args.contains("-map 0:0 -c:a pcm_s16le -ar 44100 -ac 1 -max"),
             "{args}"
         );
         assert!(!args.contains("-ss"), "{args}");
+    }
+
+    /// The amplitude of `hz` in one channel of interleaved stereo `pcm`, over whole seconds.
+    fn tone(pcm: &[i16], channel: usize, hz: f64) -> f64 {
+        let samples: Vec<f64> = pcm
+            .iter()
+            .skip(channel)
+            .step_by(2)
+            .skip(24_000)
+            .take(48_000)
+            .map(|s| f64::from(*s) / 32768.0)
+            .collect();
+        let w = 2.0 * std::f64::consts::PI * hz / 48_000.0;
+        let (re, im) = samples
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(re, im), (i, s)| {
+                (re + s * (w * i as f64).cos(), im - s * (w * i as f64).sin())
+            });
+        2.0 * (re * re + im * im).sqrt() / samples.len() as f64
+    }
+
+    fn db(ratio: f64) -> f64 {
+        20.0 * ratio.log10()
+    }
+
+    /// Runs `plan`'s sound conversion on `file` and returns the 48 kHz stereo it makes.
+    fn mixed(plan: &Plan, file: &std::path::Path) -> Vec<i16> {
+        let (input, output) = plan.audio_args();
+        let out = Command::new("ffmpeg")
+            .args(["-hide_banner", "-v", "error", "-nostdin"])
+            .args(input)
+            .arg("-i")
+            .arg(file)
+            .args(["-map", "0:0"])
+            .args(output)
+            .args(["-f", "s16le", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
+            .collect()
+    }
+
+    fn sound_of(codec: &str, channels: u8, layout: &str, mix: AudioMix) -> Plan {
+        let probe = Probe {
+            duration_us: 2_000_000,
+            video: Some(VideoStream::default()),
+            audio: Some(0),
+            tracks: vec![track(
+                0,
+                openloop_protocol::TrackKind::Audio,
+                codec,
+                channels,
+                layout,
+            )],
+            ..Probe::default()
+        };
+        let choice = TrackChoice {
+            audio: 0,
+            mix,
+            ..TrackChoice::default()
+        };
+        Plan::new(
+            &probe,
+            &choice,
+            StreamQuality::default(),
+            true,
+            Some((48_000, 2)),
+            None,
+        )
+    }
+
+    /// FL 300, FR 400, FC 1000, LFE 60, BL 500, BR 600, SL 700 and SR 800 Hz, each at `level`.
+    fn seven_one(
+        dir: &std::path::Path,
+        level: f64,
+        codec: &[&str],
+        name: &str,
+    ) -> std::path::PathBuf {
+        let tones: Vec<String> = [300, 400, 1000, 60, 500, 600, 700, 800]
+            .iter()
+            .map(|hz| format!("{level}*sin(2*PI*{hz}*t)"))
+            .collect();
+        let file = dir.join(name);
+        let status = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg(format!("aevalsrc={}:s=48000:c=7.1:d=2", tones.join("|")))
+            .args(codec)
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        file
+    }
+
+    fn has_ffmpeg() -> bool {
+        Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    #[test]
+    fn the_matrix_mixes_each_channel_to_its_side_at_its_level() {
+        if !has_ffmpeg() {
+            eprintln!("skipped: no ffmpeg");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("openloopd-mix-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = seven_one(&dir, 0.25, &["-c:a", "pcm_s16le"], "71.wav");
+        let plan = sound_of("pcm_s16le", 8, "7.1", AudioMix::Standard);
+        assert!(!plan.authored(), "PCM has no mix of its own");
+        let pcm = mixed(&plan, &file);
+        let level = |channel, hz| db(tone(&pcm, channel, hz) / 0.25);
+        for (hz, left, right) in [
+            (300.0, 0.0, None),
+            (400.0, -99.0, Some(0.0)),
+            (1000.0, -3.0, Some(-3.0)),
+            (60.0, -10.0, Some(-10.0)),
+            (500.0, -6.0, None),
+            (600.0, -99.0, Some(-6.0)),
+            (700.0, -6.0, None),
+            (800.0, -99.0, Some(-6.0)),
+        ] {
+            let right = right.unwrap_or(-99.0);
+            for (channel, want) in [(0, left), (1, right)] {
+                let got = level(channel, hz);
+                if want < -90.0 {
+                    assert!(got < -40.0, "{hz} Hz on channel {channel}: {got:.1} dB");
+                } else {
+                    assert!(
+                        (got - want).abs() < 1.0,
+                        "{hz} Hz on channel {channel}: {got:.1} dB"
+                    );
+                }
+            }
+        }
+        let dialogue = mixed(&sound_of("pcm_s16le", 8, "7.1", AudioMix::Dialogue), &file);
+        let centre = db(tone(&dialogue, 0, 1000.0) / 0.25);
+        assert!(
+            centre.abs() < 1.0,
+            "the centre whole for dialogue: {centre:.1} dB"
+        );
+
+        let loud = seven_one(&dir, 0.891, &["-c:a", "pcm_s16le"], "loud.wav");
+        let pcm = mixed(&plan, &loud);
+        let peak = pcm.iter().map(|s| i32::from(*s).abs()).max().unwrap();
+        assert!(
+            peak <= (0.9 * 32768.0) as i32,
+            "the limiter holds the peaks: {peak}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ac3_and_truehd_mix_down_as_authored_with_the_centre_on_both_sides() {
+        if !has_ffmpeg() {
+            eprintln!("skipped: no ffmpeg");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("openloopd-authored-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (codec, args, name) in [
+            (
+                "ac3",
+                &[
+                    "-af",
+                    "pan=5.1(side)|FL=FL|FR=FR|FC=FC|LFE=LFE|SL=SL|SR=SR",
+                    "-c:a",
+                    "ac3",
+                    "-b:a",
+                    "640k",
+                ][..],
+                "a.ac3",
+            ),
+            (
+                "eac3",
+                &[
+                    "-af",
+                    "pan=5.1(side)|FL=FL|FR=FR|FC=FC|LFE=LFE|SL=SL|SR=SR",
+                    "-c:a",
+                    "eac3",
+                    "-b:a",
+                    "640k",
+                ][..],
+                "e.eac3",
+            ),
+            (
+                "truehd",
+                &[
+                    "-af",
+                    "pan=5.1(side)|FL=FL|FR=FR|FC=FC|LFE=LFE|SL=SL|SR=SR",
+                    "-c:a",
+                    "truehd",
+                    "-strict",
+                    "-2",
+                ][..],
+                "t.mka",
+            ),
+        ] {
+            let file = seven_one(&dir, 0.25, args, name);
+            let plan = sound_of(codec, 6, "5.1(side)", AudioMix::Standard);
+            assert!(plan.authored(), "{codec}");
+            let (input, _) = plan.audio_args();
+            assert!(input.contains(&"stereo".to_owned()), "{input:?}");
+            assert_eq!(
+                input.contains(&"-drc_scale:0".to_owned()),
+                codec != "truehd",
+                "no compression for (E-)AC-3: {input:?}"
+            );
+            let pcm = mixed(&plan, &file);
+            assert!(tone(&pcm, 0, 300.0) > 0.05, "{codec}: the left on the left");
+            assert!(
+                tone(&pcm, 1, 300.0) < 0.01,
+                "{codec}: the left only on the left"
+            );
+            // ffmpeg's own TrueHD encoder leaves the centre out of the stereo it carries; a
+            // disc's does not, which the real-file check confirms.
+            if codec != "truehd" {
+                let (left, right) = (tone(&pcm, 0, 1000.0), tone(&pcm, 1, 1000.0));
+                assert!(
+                    left > 0.05 && right > 0.05,
+                    "{codec}: the centre on both sides: {left} {right}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_choice_maps_its_tracks_and_picture_subtitles_are_copied() {
+        let mut probe = movie("h264", "High", "yuv420p", 1920);
+        probe.tracks.push(track(
+            3,
+            openloop_protocol::TrackKind::Audio,
+            "eac3",
+            6,
+            "5.1(side)",
+        ));
+        probe.tracks.push(track(
+            4,
+            openloop_protocol::TrackKind::Subtitle,
+            "hdmv_pgs_subtitle",
+            0,
+            "",
+        ));
+        let choice = TrackChoice {
+            audio: 3,
+            subtitle: 4,
+            forced_only: true,
+            mix: AudioMix::Night,
+        };
+        let plan = Plan::new(
+            &probe,
+            &choice,
+            StreamQuality::default(),
+            true,
+            Some((48_000, 2)),
+            None,
+        );
+        let args = args_of(&plan.command(&tools(), 0));
+        assert!(args.contains("-drc_scale:3 1 -copyts"), "{args}");
+        assert!(
+            args.contains("-map 0:0 -map 0:3 -map 0:4 -c:v copy -af aformat"),
+            "{args}"
+        );
+        assert!(args.contains("acompressor=threshold=-24dB"), "{args}");
+        assert!(args.contains("-c:s copy -max_interleave_delta"), "{args}");
+        let external = TrackChoice {
+            subtitle: EXTERNAL_TRACK_BASE,
+            ..choice
+        };
+        let plan = Plan::new(
+            &probe,
+            &external,
+            StreamQuality::default(),
+            true,
+            Some((48_000, 2)),
+            None,
+        );
+        assert_eq!(
+            plan.subtitle, None,
+            "a file beside the movie is not ffmpeg's"
+        );
     }
 
     #[test]

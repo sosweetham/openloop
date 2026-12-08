@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use openloop_fake_headset::{Config, FakeHeadset, Report};
-use openloop_protocol::{MediaControl, MediaKind, Message};
+use openloop_protocol::{MediaControl, MediaKind, MediaPrefs, Message};
 
 struct Instance {
     child: Child,
@@ -401,6 +401,7 @@ fn the_wearers_media_is_browsed_pictured_and_played_and_never_changed() {
     assert!(headset.send(&Message::PlayMedia {
         path: clip.clone(),
         start_ms: 0,
+        prefs: MediaPrefs::default(),
     }));
     let report = waited(&headset, "the movie never ended", |r| {
         !r.media.ended.is_empty()
@@ -465,6 +466,7 @@ fn the_wearers_media_is_browsed_pictured_and_played_and_never_changed() {
     assert!(headset.send(&Message::PlayMedia {
         path: clip.clone(),
         start_ms: 0,
+        prefs: MediaPrefs::default(),
     }));
     let report = waited(&headset, "no second playback", |r| {
         r.media.clocks.iter().any(|c| c.session > session)
@@ -540,6 +542,7 @@ fn the_wearers_media_is_browsed_pictured_and_played_and_never_changed() {
     assert!(headset.send(&Message::PlayMedia {
         path: first_song.clone(),
         start_ms: 0,
+        prefs: MediaPrefs::default(),
     }));
     let report = waited(&headset, "the album never ended", |r| {
         r.media.ended.iter().any(|e| e.session > second)
@@ -577,6 +580,7 @@ fn the_wearers_media_is_browsed_pictured_and_played_and_never_changed() {
     assert!(headset.send(&Message::PlayMedia {
         path: home.join("Videos/Old.avi").to_string_lossy().into_owned(),
         start_ms: 0,
+        prefs: MediaPrefs::default(),
     }));
     let last = songs[1].session;
     let report = waited(&headset, "the converted movie never ended", |r| {
@@ -607,6 +611,7 @@ fn the_wearers_media_is_browsed_pictured_and_played_and_never_changed() {
                 .to_string_lossy()
                 .into_owned(),
             start_ms: 0,
+            prefs: MediaPrefs::default(),
         })
     );
     waited(&headset, "a photo was played", |r| {
@@ -623,6 +628,7 @@ fn the_wearers_media_is_browsed_pictured_and_played_and_never_changed() {
         assert!(headset.send(&Message::PlayMedia {
             path: path.clone(),
             start_ms: 0,
+            prefs: MediaPrefs::default(),
         }));
         waited(&headset, "a movie outside the places was played", |r| {
             r.media.ended.last().is_some_and(|e| {
@@ -650,4 +656,424 @@ fn the_wearers_media_is_browsed_pictured_and_played_and_never_changed() {
         "the media was read and never changed"
     );
     assert_eq!(walk(&home), paths, "nothing was added beside the media");
+}
+
+/// A `.sup` of PGS display sets: a white 200x40 box at (860, 900) of a 1920x1080 frame shown at
+/// each odd second up to `seconds`, cleared at each even one; the box at 3 s is marked forced.
+fn sup(seconds: u32) -> Vec<u8> {
+    fn segment(out: &mut Vec<u8>, pts: u32, kind: u8, body: &[u8]) {
+        out.extend_from_slice(b"PG");
+        out.extend_from_slice(&pts.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.push(kind);
+        out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        out.extend_from_slice(body);
+    }
+    fn composition(number: u16, objects: &[(u16, bool)]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&1920u16.to_be_bytes());
+        b.extend_from_slice(&1080u16.to_be_bytes());
+        b.push(0x10);
+        b.extend_from_slice(&number.to_be_bytes());
+        b.push(0x80);
+        b.extend_from_slice(&[0, 0, objects.len() as u8]);
+        for (id, forced) in objects {
+            b.extend_from_slice(&id.to_be_bytes());
+            b.push(0);
+            b.push(if *forced { 0x40 } else { 0 });
+            b.extend_from_slice(&860u16.to_be_bytes());
+            b.extend_from_slice(&900u16.to_be_bytes());
+        }
+        b
+    }
+    let mut rle = Vec::new();
+    for _ in 0..40 {
+        rle.extend_from_slice(&[0, 0xC0, 200, 1, 0, 0]);
+    }
+    let mut out = Vec::new();
+    for second in 1..=seconds {
+        let pts = second * 90_000;
+        let show = second % 2 == 1;
+        let objects: &[(u16, bool)] = if show { &[(0, second == 3)] } else { &[] };
+        segment(&mut out, pts, 0x16, &composition(second as u16, objects));
+        if show {
+            // Index 1 white, opaque; Y Cr Cb A.
+            segment(&mut out, pts, 0x14, &[0, 0, 1, 235, 128, 128, 255]);
+            let mut ods = vec![0, 0, 0, 0xC0];
+            ods.extend_from_slice(&((rle.len() + 4) as u32).to_be_bytes()[1..]);
+            ods.extend_from_slice(&200u16.to_be_bytes());
+            ods.extend_from_slice(&40u16.to_be_bytes());
+            ods.extend_from_slice(&rle);
+            segment(&mut out, pts, 0x15, &ods);
+        }
+        segment(&mut out, pts, 0x80, &[]);
+    }
+    out
+}
+
+/// A movie with English and Spanish sound, English text and picture subtitles, and a SubRip and
+/// a picture file beside it.
+#[rustfmt::skip]
+fn make_tracks_movie(home: &Path, scratch: &Path) -> PathBuf {
+    fs::create_dir_all(home.join("Videos")).unwrap();
+    fs::create_dir_all(scratch).unwrap();
+    let srt = scratch.join("own.srt");
+    let mut text = String::new();
+    for second in 0..12 {
+        text += &format!("{}\n00:00:{second:02},100 --> 00:00:{second:02},900\nOwn {second}\n\n", second + 1);
+    }
+    fs::write(&srt, text).unwrap();
+    let sup_file = scratch.join("own.sup");
+    fs::write(&sup_file, sup(12)).unwrap();
+    let movie = home.join("Videos/Tracks.mkv");
+    ffmpeg(&[
+        "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+        "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000",
+        "-i", srt.to_str().unwrap(),
+        "-i", sup_file.to_str().unwrap(),
+        "-t", "12", "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:s", "-map", "4:s",
+        "-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ac", "2", "-c:s:0", "srt", "-c:s:1", "copy",
+        "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=spa",
+        "-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=eng",
+        "-metadata:s:s:1", "title=English pictures",
+        movie.to_str().unwrap(),
+    ]);
+    let mut beside = String::new();
+    for second in 0..12 {
+        beside += &format!("{}\n00:00:{second:02},000 --> 00:00:{second:02},800\nBeside {second}\n\n", second + 1);
+    }
+    fs::write(home.join("Videos/Tracks.en.srt"), beside).unwrap();
+    fs::write(home.join("Videos/Tracks.fr.sup"), sup(12)).unwrap();
+    movie
+}
+
+#[test]
+fn a_movies_tracks_are_listed_and_chosen_from_where_it_plays() {
+    use openloop_protocol::{
+        EXTERNAL_TRACK_BASE, NO_TRACK, SubtitlePolicy, TrackChoice, track_flag,
+    };
+
+    if !has_ffmpeg() {
+        eprintln!("skipped: ffmpeg and ffprobe are not installed");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("openloopd-tracks-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let home = dir.join("home");
+    let _folders = Folders {
+        dir: dir.clone(),
+        home: home.clone(),
+    };
+    let movie = make_tracks_movie(&home, &dir.join("scratch"));
+    fs::create_dir_all(dir.join("mounts")).unwrap();
+    let movie = movie.canonicalize().unwrap();
+    let _instance = start(&dir, &home.canonicalize().unwrap());
+    let headset = FakeHeadset::connect(Config::new(headset_port(&dir))).unwrap();
+
+    assert!(headset.send(&Message::PlayMedia {
+        path: movie.to_string_lossy().into_owned(),
+        start_ms: 0,
+        prefs: MediaPrefs {
+            languages: vec!["eng".into()],
+            subtitles: SubtitlePolicy::Always,
+            ..MediaPrefs::default()
+        },
+    }));
+    let report = waited(&headset, "no tracks", |r| !r.media.tracks.is_empty());
+    let session = report.media.started[0].session;
+    let listed = &report.media.tracks[0];
+    assert_eq!(listed.session, session);
+    assert!(
+        report.media.tracks[0].at_s >= report.media.started[0].at_s,
+        "the tracks follow the start"
+    );
+    let ids = |list: &[openloop_fake_headset::report::TrackEvent]| {
+        list.iter().map(|t| t.id).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&listed.audio), [1, 2]);
+    assert_eq!(
+        ids(&listed.subtitles),
+        [3, 4, EXTERNAL_TRACK_BASE, EXTERNAL_TRACK_BASE + 1],
+        "{listed:#?}"
+    );
+    assert_eq!(listed.audio[1].language, "spa");
+    assert_ne!(listed.subtitles[1].flags & track_flag::BITMAP, 0);
+    assert_eq!(listed.subtitles[2].language, "eng");
+    assert_eq!(listed.subtitles[3].language, "fre");
+    assert_ne!(
+        listed.subtitles[3].flags & (track_flag::EXTERNAL | track_flag::BITMAP),
+        0
+    );
+    assert_eq!(
+        (listed.audio_chosen, listed.subtitle_chosen),
+        (1, 3),
+        "English sound, and the file's text subtitles over pictures"
+    );
+    waited(&headset, "no text cue", |r| {
+        r.media.cues.iter().any(|c| c.text.starts_with("Own"))
+    });
+
+    let choose = |choice: TrackChoice| {
+        assert!(headset.send(&Message::ChooseTracks { session, choice }));
+    };
+    let chosen = |audio, subtitle| TrackChoice {
+        audio,
+        subtitle,
+        ..TrackChoice::default()
+    };
+    let segments = |r: &Report| {
+        r.media
+            .clocks
+            .iter()
+            .filter(|c| c.session == session)
+            .map(|c| c.segment)
+            .max()
+            .unwrap_or(0)
+    };
+    thread::sleep(Duration::from_millis(1500));
+    let before = headset.report();
+    let asked = Instant::now();
+    let at = before.media.clocks.last().unwrap();
+    choose(chosen(2, 3));
+    let report = waited(&headset, "no new segment for the Spanish sound", |r| {
+        segments(r) == 2
+    });
+    assert!(
+        asked.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        asked.elapsed()
+    );
+    let echo = report.media.tracks.last().unwrap();
+    assert_eq!((echo.audio_chosen, echo.subtitle_chosen), (2, 3));
+    let resumed = report
+        .media
+        .clocks
+        .iter()
+        .find(|c| c.session == session && c.segment == 2)
+        .unwrap();
+    let was = at.position_us + ((resumed.at_s - at.at_s) * 1e6) as i64
+        - (resumed.presented_at_ns - resumed.at_client_ns) / 1000;
+    assert!(
+        (resumed.position_us - was).abs() < 500_000,
+        "the sound changes where the movie was: {} µs, about {was} µs",
+        resumed.position_us
+    );
+    thread::sleep(Duration::from_millis(1500));
+    let spanish = headset.report().audio.streams.last().unwrap().frequency_hz;
+    assert!((spanish - 880.0).abs() < 5.0, "the Spanish tone: {spanish}");
+
+    choose(chosen(2, 4));
+    let report = waited(&headset, "no picture subtitles from the file", |r| {
+        r.media
+            .image_cues
+            .iter()
+            .any(|c| c.segment == 3 && !c.rects.is_empty())
+    });
+    let cue = report
+        .media
+        .image_cues
+        .iter()
+        .find(|c| c.segment == 3 && !c.rects.is_empty())
+        .unwrap();
+    assert_eq!(cue.canvas, (1920, 1080));
+    assert_eq!(cue.rects, [(860, 900, 200, 40)]);
+    assert_eq!((cue.opaque, cue.colour), (8000, Some([255, 255, 255, 255])));
+    assert!(!cue.malformed && cue.end_us == i64::MAX, "{cue:?}");
+
+    // Files beside the movie are switched without a new segment.
+    let segment = segments(&headset.report());
+    choose(chosen(2, EXTERNAL_TRACK_BASE));
+    let report = waited(&headset, "no cue from the file beside the movie", |r| {
+        r.media.cues.iter().any(|c| c.text.starts_with("Beside"))
+    });
+    let cue = report
+        .media
+        .cues
+        .iter()
+        .find(|c| c.text.starts_with("Beside"))
+        .unwrap();
+    assert_eq!(cue.segment, segment);
+    choose(chosen(2, EXTERNAL_TRACK_BASE + 1));
+    let images_then = report.media.image_cues.len();
+    let report = waited(&headset, "no picture from the .sup beside the movie", |r| {
+        r.media.image_cues.len() > images_then
+    });
+    assert!(
+        report.media.image_cues[images_then..]
+            .iter()
+            .all(|c| c.segment == segment)
+    );
+    choose(chosen(2, NO_TRACK));
+    let report = waited(&headset, "subtitles never went off", |r| {
+        r.media
+            .tracks
+            .last()
+            .is_some_and(|t| t.subtitle_chosen == NO_TRACK)
+    });
+    assert_eq!(segments(&report), segment, "off needs no new segment");
+
+    // An id the movie does not have keeps what plays, and says so.
+    choose(chosen(77, NO_TRACK));
+    let report = waited(&headset, "no note", |r| {
+        r.media.tracks.last().is_some_and(|t| !t.note.is_empty())
+    });
+    let last = report.media.tracks.last().unwrap();
+    assert_eq!((last.audio_chosen, last.subtitle_chosen), (2, NO_TRACK));
+    assert_eq!(segments(&report), segment);
+    assert!(report.passed, "{:#?}", report.errors);
+}
+
+/// The film named by `OPENLOOP_TEST_FILM` on a mounted drive, played from ten minutes in with
+/// its tracks switched: run by hand with `--ignored`, as the film is no fixture.
+#[test]
+#[ignore]
+fn a_real_films_tracks_switch_where_it_plays() {
+    use openloop_protocol::{NO_TRACK, SubtitlePolicy, TrackChoice};
+
+    let Some(film) = std::env::var_os("OPENLOOP_TEST_FILM") else {
+        eprintln!("skipped: OPENLOOP_TEST_FILM is not set");
+        return;
+    };
+    let film = PathBuf::from(film).canonicalize().unwrap();
+    let dir = std::env::temp_dir().join(format!("openloopd-film-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let _folders = Folders {
+        dir: dir.clone(),
+        home: home.clone(),
+    };
+    let mounts = film
+        .ancestors()
+        .nth(film.ancestors().count() - 2)
+        .unwrap()
+        .to_owned();
+    fs::create_dir_all(dir.join("mounts")).unwrap();
+    let log = fs::File::create(dir.join("openloopd.log")).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_openloopd"))
+        .arg("--service")
+        .arg(format!("dev.openloop.test.film.{}", std::process::id()))
+        .args(["--usb-port", "0", "--no-adb", "--no-ncm", "--audio", "off"])
+        .arg("--reports")
+        .arg(dir.join("sessions"))
+        .arg("--audio-state")
+        .arg(dir.join("audio-state"))
+        .arg("--app-logs")
+        .arg(dir.join("app-logs"))
+        .env("HOME", home.canonicalize().unwrap())
+        .env("OPENLOOP_MEDIA_CACHE", dir.join("cache"))
+        .env("OPENLOOP_MEDIA_MOUNTS", &mounts)
+        .env("OPENLOOP_CONTROL_SOCKET", dir.join("control.sock"))
+        .env("OPENLOOP_SETTINGS", dir.join("settings.json"))
+        .env("OPENLOOP_APPS", dir.join("apps.json"))
+        .env("OPENLOOP_TELEMETRY", dir.join("telemetry"))
+        .env_remove("OPENLOOP_USB_PORT")
+        .env_remove("OPENLOOP_AUDIO")
+        .env_remove("OPENLOOP_NCM")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    let _instance = Instance { child };
+    let headset = FakeHeadset::connect(Config::new(headset_port(&dir))).unwrap();
+    assert!(headset.send(&Message::PlayMedia {
+        path: film.to_string_lossy().into_owned(),
+        start_ms: 600_000,
+        prefs: MediaPrefs {
+            languages: vec!["eng".into()],
+            subtitles: SubtitlePolicy::Foreign,
+            ..MediaPrefs::default()
+        },
+    }));
+    let report = waited(&headset, "no tracks", |r| !r.media.tracks.is_empty());
+    let session = report.media.started[0].session;
+    let listed = report.media.tracks[0].clone();
+    eprintln!(
+        "listed {} sounds, {} subtitles; chosen sound {} subtitles {} forced only {}",
+        listed.audio.len(),
+        listed.subtitles.len(),
+        listed.audio_chosen,
+        listed.subtitle_chosen,
+        listed.forced_only
+    );
+    let choose = |audio, subtitle| {
+        let choice = TrackChoice {
+            audio,
+            subtitle,
+            ..TrackChoice::default()
+        };
+        assert!(headset.send(&Message::ChooseTracks { session, choice }));
+    };
+    let segment_of = |r: &Report| {
+        r.media
+            .clocks
+            .iter()
+            .filter(|c| c.session == session)
+            .map(|c| (c.segment, c.position_us))
+            .max()
+            .unwrap_or_default()
+    };
+    let wait_segment = |n: u32, what: &str| {
+        let asked = Instant::now();
+        let r = waited(&headset, what, |r| segment_of(r).0 >= n);
+        let (segment, position) = segment_of(&r);
+        eprintln!(
+            "{what}: segment {segment} from {:.3} s after {:?}",
+            position as f64 / 1e6,
+            asked.elapsed()
+        );
+    };
+    wait_segment(1, "started");
+    thread::sleep(Duration::from_secs(4));
+    // The same track in full changes only what is shown, without a new segment.
+    choose(1, 4);
+    thread::sleep(Duration::from_secs(10));
+    let report = headset.report();
+    assert_eq!(segment_of(&report).0, 1);
+    for cue in report
+        .media
+        .image_cues
+        .iter()
+        .filter(|c| !c.rects.is_empty())
+        .take(4)
+    {
+        eprintln!(
+            "picture at {:.3} s on {:?}: {:?}, {} pixels, mostly {:?}",
+            cue.start_us as f64 / 1e6,
+            cue.canvas,
+            cue.rects,
+            cue.opaque,
+            cue.colour
+        );
+    }
+    let pictures = report
+        .media
+        .image_cues
+        .iter()
+        .filter(|c| !c.rects.is_empty())
+        .count();
+    assert!(pictures > 0, "no subtitle pictures in 10 s");
+    assert!(report.media.image_cues.iter().all(|c| !c.malformed));
+    for audio in [3, 2, 1] {
+        let n = segment_of(&headset.report()).0 + 1;
+        choose(audio, NO_TRACK);
+        wait_segment(n, &format!("sound {audio}"));
+        thread::sleep(Duration::from_secs(5));
+        let stream = headset.report().audio.streams.last().unwrap().clone();
+        eprintln!(
+            "sound {audio}: {} channels, rms {:.4} ({:.1} dBFS)",
+            stream.channels,
+            stream.rms,
+            20.0 * stream.rms.log10()
+        );
+    }
+    let log = fs::read_to_string(dir.join("openloopd.log")).unwrap_or_default();
+    for line in log.lines().filter(|l| l.contains("media")) {
+        eprintln!("log: {line}");
+    }
+    let report = headset.report();
+    assert!(report.passed, "{:#?}", report.errors);
 }

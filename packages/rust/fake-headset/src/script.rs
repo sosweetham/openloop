@@ -4,7 +4,9 @@
 use std::f32::consts::{PI, TAU};
 use std::time::Duration;
 
-use openloop_protocol::{ControllerState, Fov, Pose, Velocity, View, button};
+use openloop_protocol::{
+    ControllerState, Fov, MediaHealth, Pose, StreamQuality, TrackChoice, Velocity, View, button,
+};
 
 /// Quest 3-like eyes: 63 mm apart, each field of view wider towards the temple.
 const IPD_M: f32 = 0.063;
@@ -60,6 +62,18 @@ pub enum Action {
     Launch(u32),
     /// Asks the Mac to stop library app `0`.
     Stop(u32),
+    /// Asks the Mac to play these tracks of movie `session`.
+    ChooseTracks {
+        session: u32,
+        choice: TrackChoice,
+    },
+    /// Asks the Mac to send movie `session` this way.
+    SetMediaQuality {
+        session: u32,
+        quality: StreamQuality,
+    },
+    /// Tells the Mac how the movie plays, as the headset does once a second.
+    MediaHealth(MediaHealth),
 }
 
 #[derive(Clone, Debug, PartialEq)]

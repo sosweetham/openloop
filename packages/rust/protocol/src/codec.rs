@@ -47,7 +47,22 @@ mod kind {
     pub const MEDIA_ENDED: u8 = 31;
     pub const PAIR_WIFI: u8 = 32;
     pub const WIFI_HOST: u8 = 33;
+    pub const MEDIA_TRACKS: u8 = 34;
+    pub const CHOOSE_TRACKS: u8 = 35;
+    pub const MEDIA_IMAGE_CUE: u8 = 36;
+    pub const MEDIA_VIDEO: u8 = 37;
+    pub const SET_MEDIA_QUALITY: u8 = 38;
+    pub const MEDIA_HEALTH: u8 = 39;
 }
+
+/// The most languages one [`MediaPrefs`] carries.
+const MAX_LANGUAGES: usize = 32;
+/// The most decoders one [`DeviceProfile`] lists.
+const MAX_VIDEO_DECODERS: usize = 32;
+/// The most colours one [`MediaImageCue`] has.
+const MAX_CUE_PALETTE: usize = 256;
+/// The most pictures one [`MediaImageCue`] has.
+const MAX_CUE_RECTS: usize = 64;
 
 mod control {
     pub const PAUSE: u8 = 1;
@@ -125,6 +140,8 @@ pub fn decode(bytes: &[u8]) -> Result<Option<Message>, DecodeError> {
                     supports_hevc: r.bool()?,
                     audio_sample_rate: r.appended(Reader::u32)?,
                     audio_channels: r.appended(Reader::u8)?,
+                    video_decoders: r.appended(Reader::video_decoders)?,
+                    hdr: r.appended(Reader::u8)?,
                 },
             })
         }
@@ -214,6 +231,7 @@ pub fn decode(bytes: &[u8]) -> Result<Option<Message>, DecodeError> {
         kind::PLAY_MEDIA => Message::PlayMedia {
             path: r.str()?,
             start_ms: r.u64()?,
+            prefs: r.appended(Reader::media_prefs)?,
         },
         kind::CONTROL_MEDIA => {
             let session = r.u32()?;
@@ -272,6 +290,23 @@ pub fn decode(bytes: &[u8]) -> Result<Option<Message>, DecodeError> {
         },
         kind::PAIR_WIFI => Message::PairWifi { key: r.array()? },
         kind::WIFI_HOST => Message::WifiHost(r.wifi_host()?),
+        kind::MEDIA_TRACKS => Message::MediaTracks(r.media_tracks()?),
+        kind::CHOOSE_TRACKS => Message::ChooseTracks {
+            session: r.u32()?,
+            choice: r.track_choice()?,
+        },
+        kind::MEDIA_IMAGE_CUE => Message::MediaImageCue(r.media_image_cue()?),
+        kind::MEDIA_VIDEO => Message::MediaVideo(MediaVideo {
+            session: r.u32()?,
+            segment: r.u32()?,
+            format: r.video_format()?,
+            info: r.video_info()?,
+        }),
+        kind::SET_MEDIA_QUALITY => Message::SetMediaQuality {
+            session: r.u32()?,
+            quality: r.stream_quality()?,
+        },
+        kind::MEDIA_HEALTH => Message::MediaHealth(r.media_health()?),
         _ => return Ok(None),
     }))
 }
@@ -414,6 +449,10 @@ impl Writer<'_> {
                 self.bool(p.supports_hevc);
                 self.u32(p.audio_sample_rate);
                 self.u8(p.audio_channels);
+                let decoders = &p.video_decoders[..p.video_decoders.len().min(MAX_VIDEO_DECODERS)];
+                self.u32(decoders.len() as u32);
+                decoders.iter().for_each(|d| self.video_decoder(d));
+                self.u8(p.hdr);
             }
             Message::ServerHello(h) => {
                 self.u8(kind::SERVER_HELLO);
@@ -595,10 +634,15 @@ impl Writer<'_> {
                 self.0.extend_from_slice(jpeg);
                 self.str(&p.note);
             }
-            Message::PlayMedia { path, start_ms } => {
+            Message::PlayMedia {
+                path,
+                start_ms,
+                prefs,
+            } => {
                 self.u8(kind::PLAY_MEDIA);
                 self.str(path);
                 self.u64(*start_ms);
+                self.media_prefs(prefs);
             }
             Message::ControlMedia { session, control } => {
                 self.u8(kind::CONTROL_MEDIA);
@@ -624,14 +668,11 @@ impl Writer<'_> {
                 self.u64(m.duration_ms);
                 self.bool(m.video.is_some());
                 if let Some(v) = &m.video {
-                    self.u8(v.codec.code());
-                    self.u32(v.width);
-                    self.u32(v.height);
-                    self.u32(v.config.len() as u32);
-                    self.0.extend_from_slice(&v.config);
+                    self.video_format(v);
                 }
                 self.u16(m.track);
                 self.u16(m.tracks);
+                self.video_info(&m.video_info);
             }
             Message::MediaFrame(f) => self.media_frame(
                 MediaFrameHeader {
@@ -677,7 +718,169 @@ impl Writer<'_> {
                 self.u16(addresses.len() as u16);
                 addresses.iter().for_each(|a| self.str(a));
             }
+            Message::MediaTracks(t) => {
+                self.u8(kind::MEDIA_TRACKS);
+                self.u32(t.session);
+                for list in [&t.audio, &t.subtitles] {
+                    let list = &list[..list.len().min(MAX_MEDIA_TRACKS)];
+                    self.u32(list.len() as u32);
+                    list.iter().for_each(|track| self.media_track(track));
+                }
+                self.track_choice(&t.chosen);
+                self.str(&t.note);
+            }
+            Message::ChooseTracks { session, choice } => {
+                self.u8(kind::CHOOSE_TRACKS);
+                self.u32(*session);
+                self.track_choice(choice);
+            }
+            Message::MediaImageCue(c) => {
+                self.u8(kind::MEDIA_IMAGE_CUE);
+                self.u32(c.session);
+                self.u32(c.segment);
+                self.i64(c.start_us);
+                self.i64(c.end_us);
+                self.u16(c.canvas_width);
+                self.u16(c.canvas_height);
+                let palette = &c.palette[..c.palette.len().min(MAX_CUE_PALETTE)];
+                self.u32(palette.len() as u32);
+                palette.iter().for_each(|p| self.0.extend_from_slice(p));
+                // A cue past the limits goes as a clear one rather than one the client refuses.
+                let bytes: usize = c.rects.iter().map(|r| r.runs.len()).sum();
+                let rects = if c.rects.len() > MAX_CUE_RECTS || bytes > MAX_IMAGE_CUE_BYTES {
+                    &[]
+                } else {
+                    &c.rects[..]
+                };
+                self.u32(rects.len() as u32);
+                for rect in rects {
+                    self.u16(rect.x);
+                    self.u16(rect.y);
+                    self.u16(rect.width);
+                    self.u16(rect.height);
+                    self.u32(rect.runs.len() as u32);
+                    self.0.extend_from_slice(&rect.runs);
+                }
+            }
+            Message::MediaVideo(v) => {
+                self.u8(kind::MEDIA_VIDEO);
+                self.u32(v.session);
+                self.u32(v.segment);
+                self.video_format(&v.format);
+                self.video_info(&v.info);
+            }
+            Message::SetMediaQuality { session, quality } => {
+                self.u8(kind::SET_MEDIA_QUALITY);
+                self.u32(*session);
+                self.stream_quality(quality);
+            }
+            Message::MediaHealth(h) => {
+                self.u8(kind::MEDIA_HEALTH);
+                self.u32(h.session);
+                self.u32(h.segment);
+                self.i64(h.at.0);
+                self.i64(h.interval_ns);
+                for count in [
+                    h.received,
+                    h.fed,
+                    h.decoded,
+                    h.shown,
+                    h.passed,
+                    h.late,
+                    h.late_out,
+                    h.starved,
+                    h.waiting_max,
+                    h.ahead_max,
+                ] {
+                    self.u32(count);
+                }
+                self.i32(h.buffered_ms);
+                self.f32(h.decode_ms_mean);
+                self.f32(h.decode_ms_max);
+                self.u64(h.bytes);
+                self.f32(h.display_period_ms);
+                self.u32(h.frames_missed);
+                self.u8(h.thermal_status);
+            }
         }
+    }
+    fn video_format(&mut self, v: &MediaVideoFormat) {
+        self.u8(v.codec.code());
+        self.u32(v.width);
+        self.u32(v.height);
+        self.u32(v.config.len() as u32);
+        self.0.extend_from_slice(&v.config);
+    }
+    fn video_info(&mut self, i: &VideoInfo) {
+        self.u32(i.frame_rate.0);
+        self.u32(i.frame_rate.1);
+        let c = &i.color;
+        self.u8(c.primaries);
+        self.u8(c.transfer);
+        self.u8(c.matrix);
+        self.bool(c.full_range);
+        self.u8(c.bit_depth);
+        self.bool(i.mastering.is_some());
+        if let Some(m) = &i.mastering {
+            m.primaries.iter().flatten().for_each(|v| self.u16(*v));
+            self.u32(m.max_luminance);
+            self.u32(m.min_luminance);
+        }
+        self.u16(i.max_cll);
+        self.u16(i.max_fall);
+        self.bool(i.hdr10plus);
+        self.bool(i.transcoded);
+        self.u8(i.rung.code());
+        self.u32(i.kbps);
+        self.u8(i.reason.code());
+    }
+    fn video_decoder(&mut self, d: &VideoDecoder) {
+        self.u8(d.codec.code());
+        self.bool(d.ten_bit);
+        self.u32(d.max_width);
+        self.u32(d.max_height);
+        self.u64(d.max_pixel_rate);
+        self.u32(d.max_kbps);
+    }
+    fn stream_quality(&mut self, q: &StreamQuality) {
+        self.u8(q.resolution.code());
+        self.u32(q.max_kbps);
+    }
+    fn media_track(&mut self, t: &MediaTrack) {
+        self.u32(t.id);
+        self.u8(t.kind.code());
+        self.str(&t.codec);
+        self.str(&t.language);
+        self.str(&t.title);
+        self.u8(t.channels);
+        self.str(&t.layout);
+        self.u16(t.flags);
+    }
+    fn track_choice(&mut self, c: &TrackChoice) {
+        self.u32(c.audio);
+        self.u32(c.subtitle);
+        self.bool(c.forced_only);
+        self.u8(c.mix.code());
+    }
+    fn track_key(&mut self, k: &TrackKey) {
+        self.u32(k.id);
+        self.str(&k.codec);
+        self.str(&k.language);
+        self.str(&k.title);
+    }
+    fn media_prefs(&mut self, p: &MediaPrefs) {
+        let languages = &p.languages[..p.languages.len().min(MAX_LANGUAGES)];
+        self.u32(languages.len() as u32);
+        languages.iter().for_each(|l| self.str(l));
+        self.u8(p.subtitles.code());
+        self.bool(p.remembered.is_some());
+        if let Some(m) = &p.remembered {
+            self.track_key(&m.audio);
+            self.track_key(&m.subtitle);
+            self.bool(m.forced_only);
+        }
+        self.u8(p.mix.code());
+        self.stream_quality(&p.quality);
     }
     fn media_frame(&mut self, h: MediaFrameHeader, data: &[u8]) {
         self.u8(kind::MEDIA_FRAME);
@@ -709,6 +912,9 @@ impl Writer<'_> {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
     fn i64(&mut self, v: i64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i32(&mut self, v: i32) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
     fn f32(&mut self, v: f32) {
@@ -816,6 +1022,9 @@ impl<'a> Reader<'a> {
     fn i64(&mut self) -> Result<i64, DecodeError> {
         Ok(i64::from_le_bytes(self.array()?))
     }
+    fn i32(&mut self) -> Result<i32, DecodeError> {
+        Ok(i32::from_le_bytes(self.array()?))
+    }
     fn f32(&mut self) -> Result<f32, DecodeError> {
         Ok(f32::from_le_bytes(self.array()?))
     }
@@ -890,16 +1099,7 @@ impl<'a> Reader<'a> {
         let album = self.str()?;
         let duration_ms = self.u64()?;
         let video = if self.bool()? {
-            let codec = VideoCodec::from_code(self.u8()?);
-            let width = self.u32()?;
-            let height = self.u32()?;
-            let len = self.u32()? as usize;
-            Some(MediaVideoFormat {
-                codec,
-                width,
-                height,
-                config: self.take(len)?.to_vec(),
-            })
+            Some(self.video_format()?)
         } else {
             None
         };
@@ -913,6 +1113,222 @@ impl<'a> Reader<'a> {
             video,
             track: self.u16()?,
             tracks: self.u16()?,
+            video_info: self.appended(Reader::video_info)?,
+        })
+    }
+    fn video_format(&mut self) -> Result<MediaVideoFormat, DecodeError> {
+        let codec = VideoCodec::from_code(self.u8()?);
+        let width = self.u32()?;
+        let height = self.u32()?;
+        let len = self.u32()? as usize;
+        Ok(MediaVideoFormat {
+            codec,
+            width,
+            height,
+            config: self.take(len)?.to_vec(),
+        })
+    }
+    fn video_info(&mut self) -> Result<VideoInfo, DecodeError> {
+        let frame_rate = (self.u32()?, self.u32()?);
+        let color = VideoColor {
+            primaries: self.u8()?,
+            transfer: self.u8()?,
+            matrix: self.u8()?,
+            full_range: self.bool()?,
+            bit_depth: self.u8()?,
+        };
+        let mastering = if self.bool()? {
+            let mut primaries = [[0u16; 2]; 4];
+            for point in &mut primaries {
+                *point = [self.u16()?, self.u16()?];
+            }
+            Some(Mastering {
+                primaries,
+                max_luminance: self.u32()?,
+                min_luminance: self.u32()?,
+            })
+        } else {
+            None
+        };
+        Ok(VideoInfo {
+            frame_rate,
+            color,
+            mastering,
+            max_cll: self.u16()?,
+            max_fall: self.u16()?,
+            hdr10plus: self.bool()?,
+            transcoded: self.bool()?,
+            rung: Resolution::from_code(self.u8()?),
+            kbps: self.u32()?,
+            reason: QualityReason::from_code(self.u8()?),
+        })
+    }
+    fn video_decoders(&mut self) -> Result<Vec<VideoDecoder>, DecodeError> {
+        let count = self.u32()? as usize;
+        if count > MAX_VIDEO_DECODERS {
+            return Err(DecodeError::Malformed);
+        }
+        (0..count)
+            .map(|_| {
+                Ok(VideoDecoder {
+                    codec: VideoCodec::from_code(self.u8()?),
+                    ten_bit: self.bool()?,
+                    max_width: self.u32()?,
+                    max_height: self.u32()?,
+                    max_pixel_rate: self.u64()?,
+                    max_kbps: self.u32()?,
+                })
+            })
+            .collect()
+    }
+    fn stream_quality(&mut self) -> Result<StreamQuality, DecodeError> {
+        Ok(StreamQuality {
+            resolution: Resolution::from_code(self.u8()?),
+            max_kbps: self.u32()?,
+        })
+    }
+    fn media_track(&mut self) -> Result<MediaTrack, DecodeError> {
+        Ok(MediaTrack {
+            id: self.u32()?,
+            kind: TrackKind::from_code(self.u8()?),
+            codec: self.str()?,
+            language: self.str()?,
+            title: self.str()?,
+            channels: self.u8()?,
+            layout: self.str()?,
+            flags: self.u16()?,
+        })
+    }
+    fn track_choice(&mut self) -> Result<TrackChoice, DecodeError> {
+        Ok(TrackChoice {
+            audio: self.u32()?,
+            subtitle: self.u32()?,
+            forced_only: self.bool()?,
+            mix: AudioMix::from_code(self.u8()?),
+        })
+    }
+    fn media_tracks(&mut self) -> Result<MediaTracks, DecodeError> {
+        let session = self.u32()?;
+        let mut lists = [Vec::new(), Vec::new()];
+        for list in &mut lists {
+            let count = self.u32()? as usize;
+            if count > MAX_MEDIA_TRACKS {
+                return Err(DecodeError::Malformed);
+            }
+            *list = (0..count)
+                .map(|_| self.media_track())
+                .collect::<Result<_, _>>()?;
+        }
+        let [audio, subtitles] = lists;
+        Ok(MediaTracks {
+            session,
+            audio,
+            subtitles,
+            chosen: self.track_choice()?,
+            note: self.str()?,
+        })
+    }
+    fn track_key(&mut self) -> Result<TrackKey, DecodeError> {
+        Ok(TrackKey {
+            id: self.u32()?,
+            codec: self.str()?,
+            language: self.str()?,
+            title: self.str()?,
+        })
+    }
+    fn media_prefs(&mut self) -> Result<MediaPrefs, DecodeError> {
+        let count = self.u32()? as usize;
+        if count > MAX_LANGUAGES {
+            return Err(DecodeError::Malformed);
+        }
+        let languages = (0..count).map(|_| self.str()).collect::<Result<_, _>>()?;
+        let subtitles = SubtitlePolicy::from_code(self.u8()?);
+        let remembered = if self.bool()? {
+            Some(TrackMemory {
+                audio: self.track_key()?,
+                subtitle: self.track_key()?,
+                forced_only: self.bool()?,
+            })
+        } else {
+            None
+        };
+        Ok(MediaPrefs {
+            languages,
+            subtitles,
+            remembered,
+            mix: AudioMix::from_code(self.u8()?),
+            quality: self.stream_quality()?,
+        })
+    }
+    fn media_image_cue(&mut self) -> Result<MediaImageCue, DecodeError> {
+        let session = self.u32()?;
+        let segment = self.u32()?;
+        let start_us = self.i64()?;
+        let end_us = self.i64()?;
+        let canvas_width = self.u16()?;
+        let canvas_height = self.u16()?;
+        let colours = self.u32()? as usize;
+        if colours > MAX_CUE_PALETTE {
+            return Err(DecodeError::Malformed);
+        }
+        let palette = (0..colours)
+            .map(|_| self.array::<4>())
+            .collect::<Result<_, _>>()?;
+        let count = self.u32()? as usize;
+        if count > MAX_CUE_RECTS {
+            return Err(DecodeError::Malformed);
+        }
+        let mut rects = Vec::with_capacity(count);
+        let mut bytes = 0usize;
+        for _ in 0..count {
+            let (x, y, width, height) = (self.u16()?, self.u16()?, self.u16()?, self.u16()?);
+            let len = self.u32()? as usize;
+            bytes = bytes.saturating_add(len);
+            if bytes > MAX_IMAGE_CUE_BYTES || !len.is_multiple_of(2) {
+                return Err(DecodeError::Malformed);
+            }
+            rects.push(CueRect {
+                x,
+                y,
+                width,
+                height,
+                runs: self.take(len)?.to_vec(),
+            });
+        }
+        Ok(MediaImageCue {
+            session,
+            segment,
+            start_us,
+            end_us,
+            canvas_width,
+            canvas_height,
+            palette,
+            rects,
+        })
+    }
+    fn media_health(&mut self) -> Result<MediaHealth, DecodeError> {
+        Ok(MediaHealth {
+            session: self.u32()?,
+            segment: self.u32()?,
+            at: ClientTime(self.i64()?),
+            interval_ns: self.i64()?,
+            received: self.u32()?,
+            fed: self.u32()?,
+            decoded: self.u32()?,
+            shown: self.u32()?,
+            passed: self.u32()?,
+            late: self.u32()?,
+            late_out: self.u32()?,
+            starved: self.u32()?,
+            waiting_max: self.u32()?,
+            ahead_max: self.u32()?,
+            buffered_ms: self.i32()?,
+            decode_ms_mean: self.f32()?,
+            decode_ms_max: self.f32()?,
+            bytes: self.u64()?,
+            display_period_ms: self.f32()?,
+            frames_missed: self.u32()?,
+            thermal_status: self.u8()?,
         })
     }
     fn f32s<const N: usize>(&mut self) -> Result<[f32; N], DecodeError> {
@@ -1037,6 +1453,106 @@ mod tests {
             supports_hevc: true,
             audio_sample_rate: 48_000,
             audio_channels: 2,
+            video_decoders: vec![VideoDecoder {
+                codec: VideoCodec::Hevc,
+                ten_bit: true,
+                max_width: 8192,
+                max_height: 4320,
+                max_pixel_rate: 1_000_000_000,
+                max_kbps: 100_000,
+            }],
+            hdr: hdr::PQ | hdr::HLG,
+        }
+    }
+
+    fn prefs() -> MediaPrefs {
+        MediaPrefs {
+            languages: vec!["eng".into(), "fre".into()],
+            subtitles: SubtitlePolicy::ForcedOnly,
+            remembered: Some(TrackMemory {
+                audio: TrackKey {
+                    id: 1,
+                    codec: "truehd".into(),
+                    language: "eng".into(),
+                    title: "English TrueHD Atmos 7.1".into(),
+                },
+                subtitle: TrackKey {
+                    id: NO_TRACK,
+                    ..TrackKey::default()
+                },
+                forced_only: true,
+            }),
+            mix: AudioMix::Night,
+            quality: StreamQuality {
+                resolution: Resolution::P1080,
+                max_kbps: 20_000,
+            },
+        }
+    }
+
+    fn video_info() -> VideoInfo {
+        VideoInfo {
+            frame_rate: (24_000, 1001),
+            color: VideoColor {
+                primaries: 9,
+                transfer: 16,
+                matrix: 9,
+                full_range: false,
+                bit_depth: 10,
+            },
+            mastering: Some(Mastering {
+                primaries: [
+                    [34_000, 16_000],
+                    [13_250, 34_500],
+                    [7500, 3000],
+                    [15_635, 16_450],
+                ],
+                max_luminance: 40_000_000,
+                min_luminance: 50,
+            }),
+            max_cll: 9877,
+            max_fall: 934,
+            hdr10plus: true,
+            transcoded: false,
+            rung: Resolution::Original,
+            kbps: 24_000,
+            reason: QualityReason::Chosen,
+        }
+    }
+
+    fn track(id: u32, kind: TrackKind, codec: &str, flags: u16) -> MediaTrack {
+        MediaTrack {
+            id,
+            kind,
+            codec: codec.into(),
+            language: "eng".into(),
+            title: format!("Track {id}"),
+            channels: if kind == TrackKind::Audio { 8 } else { 0 },
+            layout: if kind == TrackKind::Audio {
+                "7.1".into()
+            } else {
+                String::new()
+            },
+            flags,
+        }
+    }
+
+    fn image_cue() -> MediaImageCue {
+        MediaImageCue {
+            session: 3,
+            segment: 2,
+            start_us: 62_000_000,
+            end_us: i64::MAX,
+            canvas_width: 1920,
+            canvas_height: 1080,
+            palette: vec![[0, 0, 0, 0], [255, 255, 255, 255]],
+            rects: vec![CueRect {
+                x: 700,
+                y: 900,
+                width: 4,
+                height: 2,
+                runs: vec![4, 1, 2, 0, 2, 1],
+            }],
         }
     }
 
@@ -1169,6 +1685,7 @@ mod tests {
             Message::PlayMedia {
                 path: "/run/media/wearer/Drive/film.mkv".into(),
                 start_ms: 90_000,
+                prefs: prefs(),
             },
             Message::ControlMedia {
                 session: 3,
@@ -1191,6 +1708,7 @@ mod tests {
                 }),
                 track: 0,
                 tracks: 0,
+                video_info: video_info(),
             }),
             Message::MediaFrame(MediaFrame {
                 session: 3,
@@ -1224,6 +1742,83 @@ mod tests {
                 key: [9; 32],
                 name: "studio".into(),
                 addresses: vec!["192.168.1.24:47801".into(), "[2001:db8::5]:47801".into()],
+            }),
+            Message::MediaTracks(MediaTracks {
+                session: 3,
+                audio: vec![
+                    track(1, TrackKind::Audio, "truehd", track_flag::ORIGINAL),
+                    track(2, TrackKind::from_code(9), "ac3", 0),
+                ],
+                subtitles: vec![track(
+                    EXTERNAL_TRACK_BASE,
+                    TrackKind::Subtitle,
+                    "hdmv_pgs_subtitle",
+                    track_flag::BITMAP | track_flag::EXTERNAL,
+                )],
+                chosen: TrackChoice {
+                    audio: 1,
+                    subtitle: EXTERNAL_TRACK_BASE,
+                    forced_only: true,
+                    mix: AudioMix::Dialogue,
+                },
+                note: "DVB subtitles cannot be shown yet".into(),
+            }),
+            Message::ChooseTracks {
+                session: 3,
+                choice: TrackChoice {
+                    audio: 2,
+                    subtitle: NO_TRACK,
+                    forced_only: false,
+                    mix: AudioMix::from_code(42),
+                },
+            },
+            Message::MediaImageCue(image_cue()),
+            Message::MediaVideo(MediaVideo {
+                session: 3,
+                segment: 4,
+                format: MediaVideoFormat {
+                    codec: VideoCodec::H264,
+                    width: 1920,
+                    height: 804,
+                    config: vec![0, 0, 0, 1, 0x67],
+                },
+                info: VideoInfo {
+                    mastering: None,
+                    transcoded: true,
+                    rung: Resolution::P1080,
+                    reason: QualityReason::HeadsetBehind,
+                    ..video_info()
+                },
+            }),
+            Message::SetMediaQuality {
+                session: 3,
+                quality: StreamQuality {
+                    resolution: Resolution::P720,
+                    max_kbps: 0,
+                },
+            },
+            Message::MediaHealth(MediaHealth {
+                session: 3,
+                segment: 4,
+                at: ClientTime(-5),
+                interval_ns: 1_000_000_000,
+                received: 24,
+                fed: 24,
+                decoded: 23,
+                shown: 22,
+                passed: 1,
+                late: 2,
+                late_out: 3,
+                starved: 4,
+                waiting_max: 5,
+                ahead_max: 13,
+                buffered_ms: -40,
+                decode_ms_mean: 9.5,
+                decode_ms_max: 31.0,
+                bytes: 3_000_000,
+                display_period_ms: 11.111,
+                frames_missed: 1,
+                thermal_status: 2,
             }),
         ]
     }
@@ -1330,7 +1925,7 @@ mod tests {
     #[test]
     fn every_kind_keeps_its_number() {
         let kinds: Vec<u8> = samples().iter().map(|m| encoded(m)[0]).collect();
-        assert_eq!(kinds, (1..=33).collect::<Vec<u8>>());
+        assert_eq!(kinds, (1..=39).collect::<Vec<u8>>());
     }
 
     #[test]
@@ -1390,11 +1985,18 @@ mod tests {
         for (message, bytes) in messages.iter().zip(expected) {
             assert_eq!(encoded(message), bytes, "{message:?}");
         }
-        let hello = encoded(&samples()[0]);
+        let hello = encoded(&Message::ClientHello(ClientHello {
+            version: 2,
+            profile: DeviceProfile {
+                video_decoders: Vec::new(),
+                hdr: 0,
+                ..quest_3()
+            },
+        }));
         assert_eq!(
-            hello[hello.len() - 5..],
-            [0x80, 0xbb, 0, 0, 2],
-            "rate and channels last"
+            hello[hello.len() - 10..],
+            [0x80, 0xbb, 0, 0, 2, 0, 0, 0, 0, 0],
+            "rate and channels, then no decoders and no HDR"
         );
     }
 
@@ -1567,8 +2169,109 @@ mod tests {
             video: None,
             track: 2,
             tracks: 11,
+            video_info: VideoInfo::default(),
         });
         assert_eq!(decode(&encoded(&song)), Ok(Some(song)));
+    }
+
+    /// Each message a field was appended to, as a peer from before it sends it: `cut` bytes
+    /// shorter, read with the field's default.
+    #[test]
+    fn payloads_from_before_the_media_fields_decode_to_defaults() {
+        let play = Message::PlayMedia {
+            path: "/a.mkv".into(),
+            start_ms: 5,
+            prefs: prefs(),
+        };
+        let mut bytes = encoded(&play);
+        let mut prefs_bytes = Vec::new();
+        Writer(&mut prefs_bytes).media_prefs(&prefs());
+        bytes.truncate(bytes.len() - prefs_bytes.len());
+        assert_eq!(
+            decode(&bytes),
+            Ok(Some(Message::PlayMedia {
+                path: "/a.mkv".into(),
+                start_ms: 5,
+                prefs: MediaPrefs::default(),
+            }))
+        );
+        let Some(Message::MediaStarted(mut started)) = samples()
+            .into_iter()
+            .find(|m| matches!(m, Message::MediaStarted(_)))
+        else {
+            panic!("a MediaStarted sample");
+        };
+        let mut bytes = encoded(&Message::MediaStarted(started.clone()));
+        let mut info = Vec::new();
+        Writer(&mut info).video_info(&started.video_info);
+        bytes.truncate(bytes.len() - info.len());
+        started.video_info = VideoInfo::default();
+        assert_eq!(decode(&bytes), Ok(Some(Message::MediaStarted(started))));
+        let mut hello = encoded(&Message::ClientHello(ClientHello {
+            version: 2,
+            profile: quest_3(),
+        }));
+        hello.pop();
+        let Ok(Some(Message::ClientHello(hello))) = decode(&hello) else {
+            panic!("a hello without its HDR flags");
+        };
+        assert_eq!(
+            (hello.profile.video_decoders.len(), hello.profile.hdr),
+            (1, 0)
+        );
+        assert_eq!(TrackChoice::default().subtitle, NO_TRACK);
+    }
+
+    #[test]
+    fn a_decoder_from_before_the_media_kinds_skips_them() {
+        // A build that predates 34..=39 treats them as it treats any kind it does not know.
+        for message in samples().iter().skip(33) {
+            let mut bytes = encoded(message);
+            bytes[0] = 99;
+            assert_eq!(decode(&bytes), Ok(None), "{message:?}");
+        }
+    }
+
+    #[test]
+    fn media_lists_past_their_limits_are_malformed() {
+        let many = |n: usize| MediaTracks {
+            audio: (0..n as u32)
+                .map(|i| track(i, TrackKind::Audio, "ac3", 0))
+                .collect(),
+            ..MediaTracks::default()
+        };
+        let mut bytes = encoded(&Message::MediaTracks(many(MAX_MEDIA_TRACKS + 3)));
+        let Ok(Some(Message::MediaTracks(cut))) = decode(&bytes) else {
+            panic!("cut to the limit when sent");
+        };
+        assert_eq!(cut.audio.len(), MAX_MEDIA_TRACKS);
+        bytes[5..9].copy_from_slice(&(MAX_MEDIA_TRACKS as u32 + 1).to_le_bytes());
+        assert_eq!(decode(&bytes), Err(DecodeError::Malformed));
+
+        let mut cue = image_cue();
+        cue.palette = vec![[1, 2, 3, 4]; 300];
+        let Ok(Some(Message::MediaImageCue(sent))) = decode(&encoded(&Message::MediaImageCue(cue)))
+        else {
+            panic!("a palette cut to the limit");
+        };
+        assert_eq!(sent.palette.len(), 256);
+        let mut bytes = encoded(&Message::MediaImageCue(image_cue()));
+        // The palette's count follows 4 + 4 + 8 + 8 + 2 + 2 bytes after the kind.
+        bytes[29..33].copy_from_slice(&257u32.to_le_bytes());
+        assert_eq!(decode(&bytes), Err(DecodeError::Malformed));
+
+        let mut big = image_cue();
+        big.rects[0].runs = vec![1; MAX_IMAGE_CUE_BYTES + 2];
+        let Ok(Some(Message::MediaImageCue(cleared))) =
+            decode(&encoded(&Message::MediaImageCue(big.clone())))
+        else {
+            panic!("an oversized cue goes as a clear one");
+        };
+        assert!(cleared.rects.is_empty());
+        let mut forged = encoded(&Message::MediaImageCue(image_cue()));
+        let at = forged.len() - 6 - 4;
+        forged[at..at + 4].copy_from_slice(&((MAX_IMAGE_CUE_BYTES + 2) as u32).to_le_bytes());
+        assert_eq!(decode(&forged), Err(DecodeError::Malformed));
     }
 
     #[test]
@@ -1663,7 +2366,8 @@ mod tests {
             version: 1,
             profile: quest_3(),
         }));
-        bytes.truncate(bytes.len() - 5);
+        let decoders = 4 + quest_3().video_decoders.len() * (1 + 1 + 4 + 4 + 8 + 4);
+        bytes.truncate(bytes.len() - 5 - decoders - 1);
         let Ok(Some(Message::ClientHello(hello))) = decode(&bytes) else {
             panic!("an older hello must decode");
         };
