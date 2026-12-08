@@ -16,6 +16,7 @@
 mod controls;
 mod files;
 mod playing;
+mod quality;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -141,6 +142,8 @@ enum Page {
     /// Only while something plays.
     Playing,
     Settings,
+    /// From a movie's Playing page; it has no tab.
+    Quality,
 }
 
 const PAGES: [(Page, &str); 4] = [
@@ -180,6 +183,9 @@ enum Target {
     Transport(Transport),
     Progress,
     Screen(controls::Control),
+    /// The Playing page's way to the Quality page.
+    QualityPill,
+    Quality(quality::Choice),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -589,7 +595,7 @@ impl Menu {
         if started && playing.is_some_and(|p| !p.1) && !music_was && self.panel.is_some() {
             self.page = Page::Playing;
         }
-        if self.page == Page::Playing && playing.is_none() {
+        if matches!(self.page, Page::Playing | Page::Quality) && playing.is_none() {
             self.page = Page::Files;
         }
         let screen_was = self.was_viewing || self.was_playing.is_some_and(|p| p.1);
@@ -614,7 +620,7 @@ impl Menu {
                     out.media = Some(Intent::Page(page));
                 }
             }
-            Page::Playing | Page::Settings => {}
+            Page::Playing | Page::Settings | Page::Quality => {}
         }
     }
 
@@ -669,6 +675,9 @@ impl Menu {
             Target::FilesNext => self.turn_page(1, media, out),
             Target::Transport(Transport::Visualizer) => out.command = Some(Command::Visualizer(1)),
             Target::Transport(transport) => out.media = playing::intent(transport, media),
+            Target::QualityPill => self.page = Page::Quality,
+            Target::Quality(quality::Choice::Done) => self.page = Page::Playing,
+            Target::Quality(choice) => out.media = quality::intent(choice, media),
             Target::Progress => {
                 if let Some((x, _)) = self.cursor {
                     out.media = Some(Intent::SeekTo(playing::share_at(x)));
@@ -735,13 +744,14 @@ impl Menu {
             let Some((x, y, bw, bh)) = tab_rect(page, playing) else {
                 continue;
             };
-            let fill = match (self.hover == Some(Target::Tab(page)), self.page == page) {
+            let on = self.page == page || (self.page == Page::Quality && page == Page::Playing);
+            let fill = match (self.hover == Some(Target::Tab(page)), on) {
                 (true, _) => HOVER,
                 (false, true) => [64, 72, 88, 255],
                 (false, false) => [34, 38, 46, 255],
             };
             c.rounded_rect(x, y, bw, bh, 30.0, fill);
-            let ink = if self.page == page { WHITE } else { MUTED };
+            let ink = if on { WHITE } else { MUTED };
             c.text_centred(x + bw / 2.0, y + 40.0, 26.0, bw - 24.0, label, ink);
         }
         let hint = match self.page {
@@ -765,11 +775,18 @@ impl Menu {
                 playing::draw(c, media, &status, self.hover, now);
                 self.hover.and_then(|t| playing::hint(media, &status, t))
             }
+            Page::Quality => {
+                quality::draw(c, media, self.hover);
+                match self.hover {
+                    Some(Target::Quality(choice)) => Some(quality::hint(choice)),
+                    _ => None,
+                }
+            }
         };
         let paged = match self.page {
             Page::Library => pages(library.apps.len()) > 1,
             Page::Files => media.pages() > 1,
-            Page::Playing | Page::Settings => false,
+            Page::Playing | Page::Settings | Page::Quality => false,
         };
         let room = if paged { 700.0 } else { CONTENT_W };
         let media_note = media.note().filter(|_| self.page == Page::Files);
@@ -1052,6 +1069,7 @@ fn target_at(
             .or_else(|| settings_strip().target_at(at)),
         Page::Files => files::target_at(media, at),
         Page::Playing => playing::target_at(media, at),
+        Page::Quality => quality::target_at(at),
         Page::Library => {
             for (slot, (index, app)) in on_page(library, shelf).enumerate() {
                 let tile = tile_rect(slot);
@@ -1927,6 +1945,7 @@ mod tests {
             }),
             track: 2,
             tracks: if movie { 0 } else { 9 },
+            ..MediaStarted::default()
         }
     }
 

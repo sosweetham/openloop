@@ -5,6 +5,7 @@ use openloop_protocol::{ClientTime, MediaControl, VideoCodec};
 
 use super::controls::{self, Strip};
 use super::files::{draw_picture, film_icon, note_icon, play_triangle};
+use super::quality;
 use super::{
     BUTTON, HOVER, LAYOUT, MARGIN, MUTED, NOTICE, STOP, STOP_HOVER, Status, Target, Transport,
     WHITE, contains,
@@ -28,6 +29,8 @@ const SIDE_X: f32 = TEXT_X + 368.0;
 const TITLE_BASELINE: f32 = 198.0;
 /// The details' baseline under a title alone, as a movie's is.
 const DETAILS_UNDER_TITLE: f32 = TITLE_BASELINE + 40.0;
+/// A movie's way to the Quality page, where a song's visualizer switch is.
+pub(super) const QUALITY_PILL: Rect = (SIDE_X, ROW_Y + 14.0, LAYOUT.0 - MARGIN - SIDE_X, 56.0);
 
 /// A movie's screen controls: the steppers under its picture, and the theatre's switch under its
 /// title, well away from Stop.
@@ -96,6 +99,9 @@ pub(super) fn target_at(media: &Media, at: (f32, f32)) -> Option<Target> {
     {
         return Some(target);
     }
+    if playback.is_movie() && contains(QUALITY_PILL, at) {
+        return Some(Target::QualityPill);
+    }
     buttons(playback.is_movie())
         .into_iter()
         .find(|(_, rect)| contains(*rect, at))
@@ -119,6 +125,7 @@ pub(super) fn hint(media: &Media, status: &Status, target: Target) -> Option<Str
             format!("Switch the visualizer to {next}")
         }
         Target::Screen(control) => controls::hint(control, status),
+        Target::QualityPill => "How the movie is streamed and shown".into(),
         _ => return None,
     };
     Some(text)
@@ -167,6 +174,22 @@ pub(super) fn draw(
     }
     if playback.is_movie() {
         strip().draw(c, status, hover, 22.0);
+        let (x, y, w, h) = QUALITY_PILL;
+        let fill = if hover == Some(Target::QualityPill) {
+            HOVER
+        } else {
+            BUTTON
+        };
+        c.rounded_rect(x, y, w, h, h / 2.0, fill);
+        let label = quality::label(media);
+        c.text_centred(
+            x + w / 2.0,
+            y + h / 2.0 + 8.0,
+            22.0,
+            w - 20.0,
+            &label,
+            WHITE,
+        );
     }
 }
 

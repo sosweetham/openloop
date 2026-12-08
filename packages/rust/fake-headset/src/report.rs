@@ -3,8 +3,8 @@
 
 use openloop_protocol::{
     AudioFormat, AudioPacket, ClientTime, DeviceProfile, Haptics, LibraryApp, MediaClock, MediaCue,
-    MediaFrame, MediaListing, MediaPicture, MediaStarted, PROTOCOL_VERSION, ServerHello,
-    VideoFrame, WifiHost,
+    MediaFrame, MediaListing, MediaPicture, MediaStarted, MediaVideo, PROTOCOL_VERSION,
+    ServerHello, VideoFrame, VideoInfo, WifiHost,
 };
 use serde::Serialize;
 
@@ -180,6 +180,57 @@ pub struct MediaReport {
     pub clocks: Vec<ClockEvent>,
     pub cues: Vec<CueEvent>,
     pub ended: Vec<EndedEvent>,
+    /// `MediaVideo`: a movie's pictures change at a segment.
+    pub videos: Vec<VideoEvent>,
+}
+
+/// A movie's [`VideoInfo`], flattened.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct InfoEvent {
+    pub frame_rate: (u32, u32),
+    /// H.273 primaries, transfer and matrix, and the bit depth.
+    pub color: (u8, u8, u8, u8),
+    /// The mastering display's most and least luminance, 0.0001 cd/m².
+    pub mastering: Option<(u32, u32)>,
+    pub max_cll: u16,
+    pub max_fall: u16,
+    pub hdr10plus: bool,
+    pub transcoded: bool,
+    pub rung: u8,
+    pub kbps: u32,
+    pub reason: u8,
+}
+
+impl From<VideoInfo> for InfoEvent {
+    fn from(i: VideoInfo) -> Self {
+        Self {
+            frame_rate: i.frame_rate,
+            color: (
+                i.color.primaries,
+                i.color.transfer,
+                i.color.matrix,
+                i.color.bit_depth,
+            ),
+            mastering: i.mastering.map(|m| (m.max_luminance, m.min_luminance)),
+            max_cll: i.max_cll,
+            max_fall: i.max_fall,
+            hdr10plus: i.hdr10plus,
+            transcoded: i.transcoded,
+            rung: i.rung.code(),
+            kbps: i.kbps,
+            reason: i.reason.code(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct VideoEvent {
+    pub at_s: f64,
+    pub session: u32,
+    pub segment: u32,
+    /// `(codec code, width, height, parameter set bytes)`.
+    pub format: (u8, u32, u32, usize),
+    pub info: InfoEvent,
 }
 
 /// A Mac's answer to the headset's `PairWifi`: how to reach it over Wi-Fi.
@@ -227,6 +278,7 @@ pub struct StartedEvent {
     pub video: Option<(u8, u32, u32, usize)>,
     pub track: u16,
     pub tracks: u16,
+    pub video_info: InfoEvent,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -617,6 +669,19 @@ impl Recorder {
                 .map(|v| (v.codec.code(), v.width, v.height, v.config.len())),
             track: started.track,
             tracks: started.tracks,
+            video_info: started.video_info.into(),
+        });
+    }
+
+    pub fn media_video(&mut self, at: i64, video: MediaVideo) {
+        let at_s = self.seconds(at);
+        let f = &video.format;
+        self.media.videos.push(VideoEvent {
+            at_s,
+            session: video.session,
+            segment: video.segment,
+            format: (f.codec.code(), f.width, f.height, f.config.len()),
+            info: video.info.into(),
         });
     }
 

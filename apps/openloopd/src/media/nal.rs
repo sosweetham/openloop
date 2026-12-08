@@ -108,6 +108,26 @@ fn units(unit: &[u8]) -> impl Iterator<Item = &[u8]> {
         .map(move |(s, e)| &unit[s..e])
 }
 
+/// HEVC NAL unit types Dolby Vision adds: its RPU (62) and enhancement layer (63). A decoder
+/// that is no Dolby Vision decoder may take them for the base layer's (both are "unspecified").
+const DOLBY_VISION: [u8; 2] = [62, 63];
+
+/// Takes Dolby Vision's NAL units out of `annex_b`, an HEVC access unit, leaving its HDR10 base
+/// layer; `true` when there were any.
+pub fn strip_dolby_vision(annex_b: &mut Vec<u8>) -> bool {
+    let dolby = |nal: &[u8]| DOLBY_VISION.contains(&((nal[0] >> 1) & 0x3f));
+    if !units(annex_b).any(dolby) {
+        return false;
+    }
+    let mut kept = Vec::with_capacity(annex_b.len());
+    for nal in units(annex_b).filter(|nal| !dolby(nal)) {
+        kept.extend_from_slice(&START);
+        kept.extend_from_slice(nal);
+    }
+    *annex_b = kept;
+    true
+}
+
 /// Whether a decoder can start at `unit`, an Annex-B access unit of H.264, or HEVC when `hevc`,
 /// and show what follows it without referring to anything before it, its leading pictures aside
 /// (the headset shows none earlier than the unit it starts at, and drops an HEVC CRA's RASL
@@ -211,6 +231,26 @@ impl Bits<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dolby_visions_units_are_taken_out_of_hevc() {
+        let slice = [0x02, 0x01, 0xd0];
+        let rpu = [62 << 1, 0x01, 0x19, 0x08];
+        let el = [63 << 1, 0x01, 0xaa];
+        let mut unit = Vec::new();
+        for nal in [&[0x40, 0x01, 0x0c][..], &slice, &rpu, &el] {
+            unit.extend_from_slice(&START);
+            unit.extend_from_slice(nal);
+        }
+        assert!(strip_dolby_vision(&mut unit));
+        let mut want = START.to_vec();
+        want.extend_from_slice(&[0x40, 0x01, 0x0c]);
+        want.extend_from_slice(&START);
+        want.extend_from_slice(&slice);
+        assert_eq!(unit, want);
+        assert!(!strip_dolby_vision(&mut unit), "nothing left to take");
+        assert_eq!(unit, want);
+    }
 
     #[test]
     fn an_avc_record_gives_its_sps_and_pps() {

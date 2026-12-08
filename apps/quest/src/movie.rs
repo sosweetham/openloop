@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,9 +16,11 @@ use ndk::media::media_codec::{
     MediaFormat, OutputBuffer,
 };
 use ndk::native_window::NativeWindow;
-use openloop_protocol::{ClientTime, MediaClock, MediaVideoFormat, VideoCodec};
+use openloop_protocol::{ClientTime, MediaClock, MediaVideoFormat, VideoCodec, VideoInfo};
 
-use crate::media::{Pace, Unit, pace, shown_at};
+use crate::debug;
+use crate::hdr10plus;
+use crate::media::{Cadence, Grid, Pace, Unit, pace, pace_on, shown_at};
 use crate::nal;
 use crate::net::now_ns;
 use crate::screen::Rect;
@@ -28,7 +30,7 @@ use crate::screen::Rect;
 const MAX_WAITING: usize = 600;
 /// Decoded pictures held for their time: the one due next, and the one after it, by which the
 /// first is known to be late. Each is one of the decoder's own buffers, which it cannot decode
-/// into while it is held.
+/// into while it is held. `debug.openloop.movie_ready` overrides it.
 const MAX_READY: usize = 2;
 const POLL: Duration = Duration::from_millis(2);
 /// The reader's images acquired at once: the one bound to the render thread's texture, which the
@@ -36,16 +38,24 @@ const POLL: Duration = Duration::from_millis(2);
 /// more for those let go whose GPU fence (`AImage_deleteAsync`) has not yet signalled. Pictures
 /// the pacer released and the reader has not acquired stay queued in the reader's queue, as do
 /// the decoder's own buffers, its DPB and the pictures it holds out, which MediaCodec sizes.
+/// `debug.openloop.movie_images` overrides it.
 const IMAGES: i32 = 1 + 1 + 2;
-/// Units in the decoder, fed and not yet come out, at first. A decoder that buffers more to put
-/// pictures in order (B-pyramids, a stream with no `max_dec_frame_buffering`) shows it by giving
-/// nothing while this many are in and the first of them is due within [`DUE_SOON`]; it is then
-/// given one more each [`STARVED`], up to [`MOST_AHEAD`]. A picture merely not due yet asks for
-/// no more. Feeding all the movie sent, as far as half a second ahead, would let it decode
-/// that far ahead into every buffer it has, and starve itself (`queueOutputs: Allocation failed`).
+/// Units in the decoder, fed and not yet come out, at first and at least. A decoder that buffers
+/// more to put pictures in order (B-pyramids, a stream with no `max_dec_frame_buffering`) shows
+/// it by giving nothing while this many are in and the first of them is due within [`DUE_SOON`]
+/// and the reader has room; it is then given one more each [`STARVED`], up to its reordering
+/// and [`ROOM_AHEAD`] more, and one fewer after each [`CALM`] it has not starved, down to its
+/// reordering and two. A picture merely not due yet asks for no more. Feeding all the movie
+/// sent, as far as half a second ahead, would let it decode that far ahead into every buffer it
+/// has, and starve itself (`queueOutputs: Allocation failed`). `debug.openloop.movie_ahead_max`
+/// overrides [`MOST_AHEAD`].
 const FIRST_AHEAD: usize = 6;
 const MOST_AHEAD: usize = 32;
+const ROOM_AHEAD: usize = 8;
+const CALM: Duration = Duration::from_secs(2);
 const STARVED: Duration = Duration::from_millis(40);
+/// HDR10+ scene peaks kept for the pictures in the decoder and ready.
+const PEAKS: usize = 64;
 const DUE_SOON_NS: i64 = 20_000_000;
 /// Until the render thread has measured its own.
 const FIRST_LEAD_NS: i64 = 30_000_000;
@@ -62,30 +72,121 @@ enum Input {
     Clock(MediaClock),
 }
 
+/// Between the render thread and the movie's.
+struct Shared {
+    /// How long after its release a picture is seen, nanoseconds, as the render thread found it.
+    lead: AtomicI64,
+    /// The display frame the render thread last took a picture for, and the display's period;
+    /// a period of 0 until it has.
+    display_ns: AtomicI64,
+    period_ns: AtomicI64,
+    /// The decoder's crop, [`pack`]ed, or [`NO_CROP`].
+    crop: AtomicU64,
+    /// The render thread holds every image the reader has: no picture released now can be taken.
+    reader_full: AtomicBool,
+    /// The HDR10+ peak of the picture last released to be shown, cd/m², as `f32` bits; 0 for
+    /// none.
+    scene_peak: AtomicU32,
+    counts: Counts,
+}
+
+/// What became of the movie's pictures since [`Movie::health`] last took them.
+#[derive(Default)]
+struct Counts {
+    fed: AtomicU32,
+    decoded: AtomicU32,
+    shown: AtomicU32,
+    passed: AtomicU32,
+    late: AtomicU32,
+    late_out: AtomicU32,
+    starved: AtomicU32,
+    waiting_max: AtomicU32,
+    ahead_max: AtomicU32,
+    decode_us: AtomicU64,
+    decode_us_max: AtomicU32,
+}
+
+/// [`Counts`] taken.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Health {
+    pub fed: u32,
+    pub decoded: u32,
+    pub shown: u32,
+    pub passed: u32,
+    pub late: u32,
+    pub late_out: u32,
+    pub starved: u32,
+    pub waiting_max: u32,
+    pub ahead_max: u32,
+    pub decode_ms_mean: f32,
+    pub decode_ms_max: f32,
+}
+
+/// What a movie's decoder may hold, by default or as `debug.openloop.movie_*` say.
+#[derive(Clone, Copy)]
+struct Room {
+    ready: usize,
+    images: i32,
+    most_ahead: usize,
+}
+
+impl Room {
+    fn now() -> Self {
+        let number = |name: &str, default: usize, least: usize| {
+            debug::property(name)
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| (least..=64).contains(&n))
+                .unwrap_or(default)
+        };
+        let room = Self {
+            ready: number("movie_ready", MAX_READY, 1),
+            images: number("movie_images", IMAGES as usize, 2) as i32,
+            most_ahead: number("movie_ahead_max", MOST_AHEAD, FIRST_AHEAD),
+        };
+        if (room.ready, room.images, room.most_ahead) != (MAX_READY, IMAGES, MOST_AHEAD) {
+            log::info!(
+                "movie room: {} ready, {} images, {} ahead at most",
+                room.ready,
+                room.images,
+                room.most_ahead
+            );
+        }
+        room
+    }
+}
+
 pub struct Movie {
     input: Sender<Input>,
-    /// How long after its release a picture is seen, nanoseconds, as the render thread found it.
-    lead: Arc<AtomicI64>,
-    /// The decoder's crop, [`pack`]ed, or [`NO_CROP`].
-    crop: Arc<AtomicU64>,
+    shared: Arc<Shared>,
     reader: ImageReader,
+    /// Units of earlier segments are another decoder's.
+    from_segment: u32,
 }
 
 impl Movie {
-    /// A decoder for `format`, the movie of a `MediaStarted` that came at `started`.
-    pub fn new(format: &MediaVideoFormat, started: Instant) -> Result<Self, String> {
+    /// A decoder for `format`, about which `info` says more, from `segment` on: the movie of a
+    /// `MediaStarted` or a `MediaVideo` that came at `started`, whose clock was last `clock`.
+    pub fn new(
+        format: &MediaVideoFormat,
+        info: &VideoInfo,
+        segment: u32,
+        clock: Option<MediaClock>,
+        started: Instant,
+    ) -> Result<Self, String> {
         let (mime, hevc) = match format.codec {
             VideoCodec::H264 => ("video/avc", false),
             VideoCodec::Hevc => ("video/hevc", true),
             VideoCodec::Other(code) => return Err(format!("no decoder for video codec {code}")),
         };
+        let room = Room::now();
         let (width, height) = (format.width as i32, format.height as i32);
         let reader = ImageReader::new_with_usage(
             width,
             height,
             ImageFormat::PRIVATE,
             HardwareBufferUsage::GPU_SAMPLED_IMAGE,
-            IMAGES,
+            room.images,
         )
         .map_err(|e| format!("image reader: {e:?}"))?;
         let window = reader
@@ -93,39 +194,61 @@ impl Movie {
             .map_err(|e| format!("image reader window: {e:?}"))?;
         let (input, rx) = mpsc::channel();
         let (opened, first) = mpsc::channel();
-        let lead = Arc::new(AtomicI64::new(FIRST_LEAD_NS));
-        let crop = Arc::new(AtomicU64::new(NO_CROP));
-        let shared = (lead.clone(), crop.clone());
+        let shared = Arc::new(Shared {
+            lead: AtomicI64::new(FIRST_LEAD_NS),
+            display_ns: AtomicI64::new(0),
+            period_ns: AtomicI64::new(0),
+            crop: AtomicU64::new(NO_CROP),
+            reader_full: AtomicBool::new(false),
+            scene_peak: AtomicU32::new(0),
+            counts: Counts::default(),
+        });
+        let theirs = shared.clone();
         let config = format.config.clone();
+        let fps = match info.frame_rate {
+            (num, den) if num > 0 && den > 0 => Some(num as f32 / den as f32),
+            _ => None,
+        };
+        let hdr10plus = info.hdr10plus && hevc;
+        let opening = Opening {
+            mime,
+            width,
+            height,
+            config: config.len(),
+            fps,
+        };
         // MediaCodec is not Send, so it is created and owned by its thread.
         thread::Builder::new()
             .name("openloop-movie".into())
-            .spawn(
-                move || match open(&window, mime, width, height, config.len()) {
-                    Ok(codec) => {
-                        let _ = opened.send(Ok(()));
-                        let (lead, crop) = shared;
-                        Pacer::new(config, hevc, started).run(&codec, &rx, &lead, &crop);
-                    }
-                    Err(e) => {
-                        let _ = opened.send(Err(e));
-                    }
-                },
-            )
+            .spawn(move || match open(&window, &opening) {
+                Ok(codec) => {
+                    let _ = opened.send(Ok(()));
+                    let mut pacer = Pacer::new(config, hevc, started, room);
+                    pacer.clock = clock;
+                    pacer.from_segment = segment;
+                    pacer.hdr10plus = hdr10plus;
+                    pacer.run(&codec, &rx, &theirs);
+                }
+                Err(e) => {
+                    let _ = opened.send(Err(e));
+                }
+            })
             .map_err(|e| format!("movie thread: {e}"))?;
         first
             .recv()
             .map_err(|_| "movie thread exited".to_owned())??;
         Ok(Self {
             input,
-            lead,
-            crop,
+            shared,
             reader,
+            from_segment: segment,
         })
     }
 
     pub fn submit(&self, unit: Unit) {
-        let _ = self.input.send(Input::Unit(unit));
+        if unit.segment >= self.from_segment {
+            let _ = self.input.send(Input::Unit(unit));
+        }
     }
 
     pub fn clock(&self, clock: MediaClock) {
@@ -135,30 +258,75 @@ impl Movie {
     /// A picture taken by [`Movie::latest`] now is seen `ns` from now, give or take half a
     /// display frame.
     pub fn set_lead(&self, ns: i64) {
-        self.lead.store(ns, Ordering::Relaxed);
+        self.shared.lead.store(ns, Ordering::Relaxed);
+    }
+
+    /// [`Movie::latest`] was just called for the display frame at `display`, of `period_ns`.
+    pub fn took_for(&self, display: ClientTime, period_ns: i64) {
+        self.shared.display_ns.store(display.0, Ordering::Relaxed);
+        self.shared.period_ns.store(period_ns, Ordering::Release);
     }
 
     /// The visible part of the decoder's pictures, as its output format last said.
     pub fn crop(&self) -> Option<Rect> {
-        unpack(self.crop.load(Ordering::Relaxed))
+        unpack(self.shared.crop.load(Ordering::Relaxed))
     }
 
     /// The picture to show, when there is a new one.
     pub fn latest(&self) -> Option<Image> {
-        match self.reader.acquire_latest_image() {
-            Ok(AcquireResult::Image(image)) => Some(image),
-            _ => None,
+        let (image, full) = match self.reader.acquire_latest_image() {
+            Ok(AcquireResult::Image(image)) => (Some(image), false),
+            Ok(AcquireResult::MaxImagesAcquired) => (None, true),
+            _ => (None, false),
+        };
+        self.shared.reader_full.store(full, Ordering::Relaxed);
+        image
+    }
+
+    /// The HDR10+ peak of the newest picture released to be shown, cd/m².
+    pub fn scene_peak(&self) -> Option<f32> {
+        let bits = self.shared.scene_peak.load(Ordering::Relaxed);
+        (bits != 0).then(|| f32::from_bits(bits))
+    }
+
+    /// What became of the pictures since the last call.
+    pub fn health(&self) -> Health {
+        let c = &self.shared.counts;
+        let take = |n: &AtomicU32| n.swap(0, Ordering::Relaxed);
+        let decoded = take(&c.decoded);
+        let decode_us = c.decode_us.swap(0, Ordering::Relaxed);
+        Health {
+            fed: take(&c.fed),
+            decoded,
+            shown: take(&c.shown),
+            passed: take(&c.passed),
+            late: take(&c.late),
+            late_out: take(&c.late_out),
+            starved: take(&c.starved),
+            waiting_max: take(&c.waiting_max),
+            ahead_max: take(&c.ahead_max),
+            decode_ms_mean: decode_us as f32 / 1000.0 / decoded.max(1) as f32,
+            decode_ms_max: take(&c.decode_us_max) as f32 / 1000.0,
         }
     }
 }
 
-fn open(
-    window: &NativeWindow,
-    mime: &str,
+struct Opening {
+    mime: &'static str,
     width: i32,
     height: i32,
     config: usize,
-) -> Result<MediaCodec, String> {
+    fps: Option<f32>,
+}
+
+fn open(window: &NativeWindow, opening: &Opening) -> Result<MediaCodec, String> {
+    let &Opening {
+        mime,
+        width,
+        height,
+        config,
+        fps,
+    } = opening;
     let codec =
         MediaCodec::from_decoder_type(mime).ok_or_else(|| format!("no decoder for {mime}"))?;
     let mut format = MediaFormat::new();
@@ -174,6 +342,9 @@ fn open(
     // decoder in low latency gives pictures in decoding order, which shows a film's B-frames out
     // of order.
     format.set_i32("operating-rate", i16::MAX as i32);
+    if let Some(fps) = fps {
+        format.set_f32("frame-rate", fps);
+    }
     codec
         .configure(&format, Some(window), MediaCodecDirection::Decoder)
         .map_err(|e| format!("configure {mime} {width}x{height}: {e:?}"))?;
@@ -251,12 +422,30 @@ struct Pacer {
     entry_us: Option<i64>,
     /// Decoding started at an HEVC CRA: its RASL pictures are dropped until the next IRAP.
     skip_rasl: bool,
-    /// The times of the units in the decoder, fed and not yet come out. A decoder gives pictures
-    /// in order of their times, so one that comes out at `t` leaves none behind at or before `t`.
-    in_codec: Vec<i64>,
+    /// The times of the units in the decoder, fed and not yet come out, and when each was fed. A
+    /// decoder gives pictures in order of their times, so one that comes out at `t` leaves none
+    /// behind at or before `t`.
+    in_codec: Vec<(i64, Instant)>,
     ahead: usize,
+    /// The most units the decoder held behind a picture it gave while starving: how far it
+    /// reorders.
+    reorder: usize,
     /// When a picture last came out, or the decoder was last given more room.
     last_out: Instant,
+    /// When the decoder last starved, or was last given less room.
+    calm_since: Instant,
+    /// Nothing was ready and the first in the decoder was due, on the last turn.
+    starving: bool,
+    room: Room,
+    /// Units of segments before this are another decoder's.
+    from_segment: u32,
+    /// The units carry HDR10+ metadata.
+    hdr10plus: bool,
+    /// HDR10+ scene peaks by time, oldest overwritten.
+    peaks: [(i64, f32); PEAKS],
+    next_peak: usize,
+    /// The display frames pictures are given to.
+    cadence: Cadence,
     started: Instant,
     told: Told,
     tally: Tally,
@@ -285,14 +474,22 @@ struct Tally {
     shown: u64,
     /// Decoded but let go unseen: run-up from a keyframe, or late.
     passed: u64,
+    /// Shown more than half a display frame after their time.
+    late: u64,
+    /// Came out of the decoder after their time.
+    late_out: u64,
+    /// Stretches of [`STARVED`] with nothing ready, the first in the decoder due and the reader
+    /// with room.
+    starved: u64,
     /// Leading pictures of the keyframe decoding started at, let go unseen.
     leading: u64,
-    /// The most units the decoder has been given at once.
-    ahead: usize,
+    /// The fewest and the most units the decoder has been let hold at once.
+    ahead_min: usize,
+    ahead_max: usize,
 }
 
 impl Pacer {
-    fn new(config: Vec<u8>, hevc: bool, started: Instant) -> Self {
+    fn new(config: Vec<u8>, hevc: bool, started: Instant, room: Room) -> Self {
         Self {
             config,
             hevc,
@@ -303,26 +500,61 @@ impl Pacer {
             with_config: true,
             entry_us: None,
             skip_rasl: false,
-            in_codec: Vec::with_capacity(MOST_AHEAD + 1),
+            in_codec: Vec::with_capacity(room.most_ahead + 1),
             ahead: FIRST_AHEAD,
+            reorder: 0,
             last_out: Instant::now(),
+            calm_since: Instant::now(),
+            starving: false,
+            room,
+            from_segment: 0,
+            hdr10plus: false,
+            peaks: [(i64::MIN, 0.0); PEAKS],
+            next_peak: 0,
+            cadence: Cadence::default(),
             started,
             told: Told::default(),
             tally: Tally {
-                ahead: FIRST_AHEAD,
+                ahead_min: FIRST_AHEAD,
+                ahead_max: FIRST_AHEAD,
                 ..Tally::default()
             },
         }
+    }
+
+    /// The least the decoder is let hold: what it reorders and two, and never under
+    /// [`FIRST_AHEAD`].
+    fn least_ahead(&self) -> usize {
+        FIRST_AHEAD.max(self.reorder + 2).min(self.room.most_ahead)
+    }
+
+    fn most_ahead(&self) -> usize {
+        (self.reorder + ROOM_AHEAD)
+            .min(self.room.most_ahead)
+            .max(self.least_ahead())
+    }
+
+    fn peak_of(&self, pts: i64) -> Option<f32> {
+        self.peaks
+            .iter()
+            .find(|(t, _)| *t == pts)
+            .map(|(_, peak)| *peak)
     }
 
     fn since_start(&self) -> u128 {
         self.started.elapsed().as_millis()
     }
 
-    fn run(mut self, codec: &MediaCodec, rx: &Receiver<Input>, lead: &AtomicI64, crop: &AtomicU64) {
-        let mut ready: VecDeque<(OutputBuffer<'_>, i64)> = VecDeque::with_capacity(MAX_READY);
-        let mut times = Vec::with_capacity(MAX_READY);
+    fn run(mut self, codec: &MediaCodec, rx: &Receiver<Input>, shared: &Shared) {
+        let max_ready = self.room.ready;
+        let mut ready: VecDeque<(OutputBuffer<'_>, i64)> = VecDeque::with_capacity(max_ready);
+        let mut times = Vec::with_capacity(max_ready);
         let mut tallied = (Instant::now(), Tally::default());
+        let counts = &shared.counts;
+        let mut starved_at: Option<Instant> = None;
+        let count = |n: &AtomicU32, by: u64| {
+            n.fetch_add(by as u32, Ordering::Relaxed);
+        };
         loop {
             match rx.recv_timeout(POLL) {
                 Ok(input) => self.take(input, codec, &mut ready),
@@ -336,14 +568,49 @@ impl Pacer {
                 self.take(input, codec, &mut ready);
             }
             let clock = self.clock.filter(|c| Some(c.segment) == self.segment);
-            let due_by = ClientTime(now_ns() + lead.load(Ordering::Relaxed));
-            let starving = ready.is_empty() && self.first_due(clock.as_ref(), due_by);
-            self.feed(codec, starving);
-            while ready.len() < MAX_READY {
+            let now = now_ns();
+            let due_by = ClientTime(now + shared.lead.load(Ordering::Relaxed));
+            self.starving = ready.is_empty()
+                && self.first_due(clock.as_ref(), due_by)
+                && !shared.reader_full.load(Ordering::Relaxed);
+            // Counted once a stretch, and again each STARVED it lasts, while the clock runs.
+            if self.starving && clock.is_some() {
+                let again = starved_at.is_none_or(|at: Instant| at.elapsed() >= STARVED);
+                if again {
+                    self.tally.starved += 1;
+                    count(&counts.starved, 1);
+                    starved_at = Some(Instant::now());
+                }
+            } else {
+                starved_at = None;
+            }
+            let (fed, starved) = (self.tally.fed, self.starving);
+            self.feed(codec, starved);
+            count(&counts.fed, self.tally.fed - fed);
+            counts
+                .waiting_max
+                .fetch_max(self.waiting.len() as u32, Ordering::Relaxed);
+            counts
+                .ahead_max
+                .fetch_max(self.in_codec.len() as u32, Ordering::Relaxed);
+            while ready.len() < max_ready {
                 match codec.dequeue_output_buffer(Duration::ZERO) {
                     Ok(DequeuedOutputBufferInfoResult::Buffer(buffer)) => {
                         let pts = buffer.info().presentation_time_us();
-                        self.came_out(pts);
+                        if let Some(took) = self.came_out(pts) {
+                            let us = took.as_micros() as u64;
+                            counts.decode_us.fetch_add(us, Ordering::Relaxed);
+                            counts.decode_us_max.fetch_max(us as u32, Ordering::Relaxed);
+                        }
+                        count(&counts.decoded, 1);
+                        if clock
+                            .as_ref()
+                            .and_then(|c| shown_at(c, pts))
+                            .is_some_and(|at| at.0 < now)
+                        {
+                            self.tally.late_out += 1;
+                            count(&counts.late_out, 1);
+                        }
                         if self.entry_us.is_some_and(|entry| pts < entry) {
                             self.tally.leading += 1;
                             let _ = codec.release_output_buffer(buffer, false);
@@ -354,7 +621,9 @@ impl Pacer {
                     Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => break,
                     Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {
                         let format = codec.output_format();
-                        crop.store(pack(self::crop(&format)), Ordering::Relaxed);
+                        shared
+                            .crop
+                            .store(pack(self::crop(&format)), Ordering::Relaxed);
                         if !std::mem::replace(&mut self.told.format, true) {
                             log::info!("movie start: output format {} ms in", self.since_start());
                         }
@@ -369,14 +638,35 @@ impl Pacer {
             }
             times.clear();
             times.extend(ready.iter().map(|(_, pts)| *pts));
-            let Pace { skip, show } = pace(&times, clock.as_ref(), due_by);
+            let period_ns = shared.period_ns.load(Ordering::Acquire);
+            let (Pace { skip, show }, shown, late) = if period_ns > 0 {
+                let grid = Grid {
+                    display: ClientTime(shared.display_ns.load(Ordering::Relaxed)),
+                    period_ns,
+                };
+                let paced = pace_on(&times, clock.as_ref(), grid, &self.cadence);
+                (paced.pace, paced.shown, paced.late)
+            } else {
+                (pace(&times, clock.as_ref(), due_by), None, false)
+            };
             self.tally.passed += skip as u64;
+            count(&counts.passed, skip as u64);
             for (buffer, _) in ready.drain(..skip) {
                 let _ = codec.release_output_buffer(buffer, false);
             }
-            if show && let Some((buffer, _)) = ready.pop_front() {
+            if show && let Some((buffer, pts)) = ready.pop_front() {
                 self.tally.shown += 1;
+                count(&counts.shown, 1);
+                if late {
+                    self.tally.late += 1;
+                    count(&counts.late, 1);
+                }
+                if let Some((pts, at, slot)) = shown {
+                    self.cadence.shown(pts, at, slot);
+                }
+                let peak = self.peak_of(pts).map_or(0, f32::to_bits);
                 let _ = codec.release_output_buffer(buffer, true);
+                shared.scene_peak.store(peak, Ordering::Relaxed);
             }
             if tallied.0.elapsed() >= TALLY_EVERY {
                 if self.tally != tallied.1 {
@@ -397,15 +687,24 @@ impl Pacer {
         let soon = ClientTime(due_by.0.saturating_add(DUE_SOON_NS));
         self.in_codec
             .iter()
+            .map(|(pts, _)| *pts)
             .min()
-            .and_then(|&pts| shown_at(clock, pts))
+            .and_then(|pts| shown_at(clock, pts))
             .is_some_and(|at| at <= soon)
     }
 
-    /// A picture of time `pts` has come out of the decoder.
-    fn came_out(&mut self, pts: i64) {
+    /// A picture of time `pts` has come out of the decoder; how long after it went in.
+    fn came_out(&mut self, pts: i64) -> Option<Duration> {
         self.tally.decoded += 1;
-        self.in_codec.retain(|&t| t > pts);
+        let took = self
+            .in_codec
+            .iter()
+            .find(|(t, _)| *t == pts)
+            .map(|(_, at)| at.elapsed());
+        self.in_codec.retain(|&(t, _)| t > pts);
+        if self.starving {
+            self.reorder = self.reorder.max(self.in_codec.len());
+        }
         self.last_out = Instant::now();
         if !std::mem::replace(&mut self.told.decoded, true) {
             log::info!(
@@ -413,6 +712,7 @@ impl Pacer {
                 self.since_start()
             );
         }
+        took
     }
 
     fn take<'a>(
@@ -428,8 +728,15 @@ impl Pacer {
             }
             Input::Unit(unit) => unit,
         };
-        if self.clock.is_some_and(|c| unit.segment < c.segment) {
+        if unit.segment < self.from_segment || self.clock.is_some_and(|c| unit.segment < c.segment)
+        {
             return;
+        }
+        if self.hdr10plus
+            && let Some(peak) = hdr10plus::scene_peak(&unit.data)
+        {
+            self.peaks[self.next_peak] = (unit.pts_us, peak);
+            self.next_peak = (self.next_peak + 1) % PEAKS;
         }
         if self.segment != Some(unit.segment) {
             if self.segment.is_some() {
@@ -440,6 +747,7 @@ impl Pacer {
                 ready.clear();
                 self.in_codec.clear();
             }
+            self.cadence.reset();
             self.segment = Some(unit.segment);
             self.waiting.clear();
             self.want_key = true;
@@ -481,16 +789,23 @@ impl Pacer {
     /// Gives the decoder the units waiting, as many as it has room for; `starving` when no
     /// picture waits to be shown and the first in the decoder is due.
     fn feed(&mut self, codec: &MediaCodec, starving: bool) {
-        if starving
-            && !self.waiting.is_empty()
-            && self.in_codec.len() >= self.ahead
-            && self.ahead < MOST_AHEAD
-            && self.last_out.elapsed() >= STARVED
-        {
-            self.ahead += 1;
-            self.tally.ahead = self.tally.ahead.max(self.ahead);
-            self.last_out = Instant::now();
+        if starving {
+            self.calm_since = Instant::now();
+            if !self.waiting.is_empty()
+                && self.in_codec.len() >= self.ahead
+                && self.ahead < self.most_ahead()
+                && self.last_out.elapsed() >= STARVED
+            {
+                self.ahead += 1;
+                self.last_out = Instant::now();
+            }
+        } else if self.calm_since.elapsed() >= CALM {
+            self.calm_since = Instant::now();
+            self.ahead = self.ahead.saturating_sub(1).max(self.least_ahead());
         }
+        self.ahead = self.ahead.max(self.least_ahead());
+        self.tally.ahead_max = self.tally.ahead_max.max(self.ahead);
+        self.tally.ahead_min = self.tally.ahead_min.min(self.ahead);
         while let Some(unit) = self.waiting.front() {
             let config = self.with_config && !self.config.is_empty();
             if !config && self.in_codec.len() >= self.ahead {
@@ -540,7 +855,7 @@ impl Pacer {
                 self.with_config = false;
                 continue;
             }
-            self.in_codec.push(unit.pts_us);
+            self.in_codec.push((unit.pts_us, Instant::now()));
             self.tally.fed += 1;
             self.tally.keyframes += u64::from(unit.keyframe);
             if !std::mem::replace(&mut self.told.fed, true) {

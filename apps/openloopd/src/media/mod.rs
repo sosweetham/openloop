@@ -11,6 +11,7 @@ pub mod picture;
 pub mod places;
 pub mod player;
 pub mod probe;
+pub mod quality;
 pub mod srt;
 pub mod tools;
 
@@ -21,7 +22,8 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 
 use openloop_protocol::{
-    MAX_PICTURE_BYTES, MediaControl, MediaKind, MediaListing, MediaPicture, Message,
+    MAX_PICTURE_BYTES, MediaControl, MediaHealth, MediaKind, MediaListing, MediaPicture, Message,
+    StreamQuality, TrackChoice,
 };
 use openloop_stream::Headset;
 
@@ -35,12 +37,21 @@ use crate::log;
 const MAX_PICTURE_JOBS: usize = 64;
 const PICTURE_WORKERS: usize = 2;
 
+/// What a playback is told while it plays.
+#[derive(Debug)]
+pub enum PlayerInput {
+    Control(MediaControl),
+    Tracks(TrackChoice),
+    Quality(StreamQuality),
+    Health(MediaHealth),
+}
+
 /// What the media service is told.
 #[derive(Debug)]
 pub enum Event {
     /// The headset's `BrowseMedia`, `FetchPicture`, `PlayMedia` or `ControlMedia`, sent over
     /// link number `link` (`HeadsetState::link`).
-    Request { request: Message, link: u64 },
+    Request { request: Box<Message>, link: u64 },
     /// The link came or went, and `link` is the new number: whatever plays stops, and a request
     /// from an earlier link is dropped.
     Link { link: u64 },
@@ -99,7 +110,7 @@ fn serve(headset: &Arc<Headset>, playing: Arc<AtomicU32>, events: &Receiver<Even
         }
         jobs
     });
-    let mut player: Option<Sender<MediaControl>> = None;
+    let mut player: Option<Sender<PlayerInput>> = None;
     let mut latest = 0;
     for event in events {
         let (request, link) = match event {
@@ -116,7 +127,7 @@ fn serve(headset: &Arc<Headset>, playing: Arc<AtomicU32>, events: &Receiver<Even
             }
             // A request that crossed a new link's arrival belongs to a headset no longer here.
             Event::Request { link, .. } if link != latest => continue,
-            Event::Request { request, link } => (request, link),
+            Event::Request { request, link } => (*request, link),
         };
         match request {
             Message::BrowseMedia { request, path } => {
@@ -167,7 +178,11 @@ fn serve(headset: &Arc<Headset>, playing: Arc<AtomicU32>, events: &Receiver<Even
                     }
                 }
             }
-            Message::PlayMedia { path, start_ms } => {
+            Message::PlayMedia {
+                path,
+                start_ms,
+                prefs,
+            } => {
                 let Some(ctx) = &ctx else {
                     headset.send_on(
                         link,
@@ -182,19 +197,40 @@ fn serve(headset: &Arc<Headset>, playing: Arc<AtomicU32>, events: &Receiver<Even
                 let session = ctx.begin();
                 player = None;
                 match playable(&ctx.places, &path) {
-                    Ok(path) => player = Some(player::start(ctx.clone(), session, path, start_ms)),
+                    Ok(path) => {
+                        player = Some(player::start(ctx.clone(), session, path, start_ms, prefs));
+                    }
                     Err(note) => ctx.end(session, &note),
                 }
             }
             Message::ControlMedia { session, control } => {
-                if let (Some(ctx), Some(player)) = (&ctx, &player)
-                    && ctx.is_current(session)
-                {
-                    let _ = player.send(control);
-                }
+                tell(&ctx, &player, session, PlayerInput::Control(control));
+            }
+            Message::ChooseTracks { session, choice } => {
+                tell(&ctx, &player, session, PlayerInput::Tracks(choice));
+            }
+            Message::SetMediaQuality { session, quality } => {
+                tell(&ctx, &player, session, PlayerInput::Quality(quality));
+            }
+            Message::MediaHealth(health) => {
+                tell(&ctx, &player, health.session, PlayerInput::Health(health));
             }
             other => log!("media: not a media request: {other:?}"),
         }
+    }
+}
+
+/// Hands `input` to the playback, if `session` is the one playing.
+fn tell(
+    ctx: &Option<Arc<Context>>,
+    player: &Option<Sender<PlayerInput>>,
+    session: u32,
+    input: PlayerInput,
+) {
+    if let (Some(ctx), Some(player)) = (ctx, player)
+        && ctx.is_current(session)
+    {
+        let _ = player.send(input);
     }
 }
 

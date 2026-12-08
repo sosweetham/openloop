@@ -1,7 +1,7 @@
 //! OpenLoop's headset client for Meta Quest. See `docs/ARCHITECTURE.md` § Quest client. Only
-//! `route`, `debug`, `hall`, `hold`, `library`, `macs`, `media`, `menu`, `nal`, `pictures`,
-//! `pointer`, `scope`, `screen`, `stats` and `ui` build off Android, so their tests run on the
-//! host.
+//! `route`, `debug`, `hall`, `hdr`, `hdr10plus`, `hold`, `library`, `macs`, `media`, `menu`,
+//! `nal`, `pictures`, `pointer`, `refresh`, `scope`, `screen`, `stats` and `ui` build off Android,
+//! so their tests run on the host.
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
 #[cfg(target_os = "android")]
@@ -20,6 +20,8 @@ mod egl;
 #[cfg(target_os = "android")]
 mod gpu;
 mod hall;
+mod hdr;
+mod hdr10plus;
 #[cfg(target_os = "android")]
 mod headset;
 mod hold;
@@ -40,6 +42,7 @@ mod panel;
 mod passthrough;
 mod pictures;
 mod pointer;
+mod refresh;
 #[cfg(target_os = "android")]
 mod render;
 mod route;

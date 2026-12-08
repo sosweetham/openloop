@@ -13,7 +13,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use openloop_fake_headset::{Config, FakeHeadset, Report};
-use openloop_protocol::{MediaControl, MediaKind, Message};
+use openloop_protocol::{
+    MediaControl, MediaHealth, MediaKind, MediaPrefs, Message, QualityReason, Resolution,
+    StreamQuality,
+};
 
 struct Instance {
     child: Child,
@@ -401,6 +404,7 @@ fn the_wearers_media_is_browsed_pictured_and_played_and_never_changed() {
     assert!(headset.send(&Message::PlayMedia {
         path: clip.clone(),
         start_ms: 0,
+        prefs: MediaPrefs::default(),
     }));
     let report = waited(&headset, "the movie never ended", |r| {
         !r.media.ended.is_empty()
@@ -465,6 +469,7 @@ fn the_wearers_media_is_browsed_pictured_and_played_and_never_changed() {
     assert!(headset.send(&Message::PlayMedia {
         path: clip.clone(),
         start_ms: 0,
+        prefs: MediaPrefs::default(),
     }));
     let report = waited(&headset, "no second playback", |r| {
         r.media.clocks.iter().any(|c| c.session > session)
@@ -540,6 +545,7 @@ fn the_wearers_media_is_browsed_pictured_and_played_and_never_changed() {
     assert!(headset.send(&Message::PlayMedia {
         path: first_song.clone(),
         start_ms: 0,
+        prefs: MediaPrefs::default(),
     }));
     let report = waited(&headset, "the album never ended", |r| {
         r.media.ended.iter().any(|e| e.session > second)
@@ -577,6 +583,7 @@ fn the_wearers_media_is_browsed_pictured_and_played_and_never_changed() {
     assert!(headset.send(&Message::PlayMedia {
         path: home.join("Videos/Old.avi").to_string_lossy().into_owned(),
         start_ms: 0,
+        prefs: MediaPrefs::default(),
     }));
     let last = songs[1].session;
     let report = waited(&headset, "the converted movie never ended", |r| {
@@ -607,6 +614,7 @@ fn the_wearers_media_is_browsed_pictured_and_played_and_never_changed() {
                 .to_string_lossy()
                 .into_owned(),
             start_ms: 0,
+            prefs: MediaPrefs::default(),
         })
     );
     waited(&headset, "a photo was played", |r| {
@@ -623,6 +631,7 @@ fn the_wearers_media_is_browsed_pictured_and_played_and_never_changed() {
         assert!(headset.send(&Message::PlayMedia {
             path: path.clone(),
             start_ms: 0,
+            prefs: MediaPrefs::default(),
         }));
         waited(&headset, "a movie outside the places was played", |r| {
             r.media.ended.last().is_some_and(|e| {
@@ -650,4 +659,265 @@ fn the_wearers_media_is_browsed_pictured_and_played_and_never_changed() {
         "the media was read and never changed"
     );
     assert_eq!(walk(&home), paths, "nothing was added beside the media");
+}
+
+/// A movie `seconds` long of HEVC Main 10 PQ with HDR10 metadata, 23.976 frames a second.
+#[rustfmt::skip]
+fn make_hdr10(path: &Path, seconds: u32) {
+    ffmpeg(&[
+        "-f", "lavfi", "-i", "testsrc2=size=1920x804:rate=24000/1001",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+        "-t", &seconds.to_string(), "-pix_fmt", "yuv420p10le", "-c:v", "libx265",
+        "-preset", "ultrafast",
+        "-x265-params",
+        "log-level=error:hdr10=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:\
+         master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(40000000,50):\
+         max-cll=1000,400:keyint=24",
+        "-c:a", "aac", "-ac", "2",
+        path.to_str().unwrap(),
+    ]);
+}
+
+#[test]
+fn hdr_goes_as_it_is_and_the_quality_follows_the_wearer_and_the_headset() {
+    if !has_ffmpeg() {
+        eprintln!("skipped: ffmpeg and ffprobe are not installed");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("openloopd-media-hdr-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let home = home_dir(&dir);
+    let _ = fs::remove_dir_all(&home);
+    let _folders = Folders {
+        dir: dir.clone(),
+        home: home.clone(),
+    };
+    fs::create_dir_all(home.join("Videos")).unwrap();
+    fs::create_dir_all(dir.join("mounts")).unwrap();
+    let home = home.canonicalize().unwrap();
+    let movie = home.join("Videos/HDR.mkv");
+    make_hdr10(&movie, 40);
+    let movie = movie.to_string_lossy().into_owned();
+    let _instance = start(&dir, &home);
+    let port = headset_port(&dir);
+
+    // A headset that tone-maps PQ is sent the file's own pictures and what it needs to.
+    let headset = FakeHeadset::connect(Config::new(port)).unwrap();
+    assert!(headset.send(&Message::PlayMedia {
+        path: movie.clone(),
+        start_ms: 0,
+        prefs: MediaPrefs::default(),
+    }));
+    let report = waited(&headset, "the movie never started", |r| {
+        !r.media.clocks.is_empty()
+    });
+    let started = report.media.started[0].clone();
+    let session = started.session;
+    assert_eq!(started.video.map(|v| (v.0, v.1, v.2)), Some((2, 1920, 804)));
+    let info = &started.video_info;
+    assert_eq!(info.frame_rate, (24_000, 1001));
+    assert_eq!(info.color, (9, 16, 9, 10));
+    assert_eq!(info.mastering, Some((40_000_000, 50)));
+    assert_eq!((info.max_cll, info.max_fall), (1000, 400));
+    assert!(!info.transcoded, "{info:?}");
+    assert_eq!(info.rung, Resolution::Original.code());
+
+    // The wearer asks for 720p: the pictures change at the next segment, HDR kept.
+    thread::sleep(Duration::from_millis(1500));
+    assert!(headset.send(&Message::SetMediaQuality {
+        session,
+        quality: StreamQuality {
+            resolution: Resolution::P720,
+            max_kbps: 0,
+        },
+    }));
+    let report = waited(&headset, "the pictures never changed", |r| {
+        !r.media.videos.is_empty()
+    });
+    let video = &report.media.videos[0];
+    assert_eq!((video.session, video.segment), (session, 2));
+    assert_eq!((video.format.0, video.format.1), (2, 1280), "{video:?}");
+    assert!(video.info.transcoded);
+    assert_eq!(video.info.rung, Resolution::P720.code());
+    assert_eq!(video.info.color.1, 16, "still PQ");
+    assert_eq!(video.info.reason, QualityReason::Chosen.code());
+    let report = waited(&headset, "no picture of the new segment", |r| {
+        r.media.frames.iter().any(|f| f.segment == 2)
+    });
+    let at = report
+        .media
+        .clocks
+        .iter()
+        .find(|c| c.segment == 2)
+        .unwrap()
+        .position_us;
+    assert!(
+        (1_000_000..4_000_000).contains(&at),
+        "it goes on from where it was: {at}"
+    );
+
+    // Back to Auto; a headset that lets a tenth of its pictures go is sent less.
+    assert!(headset.send(&Message::SetMediaQuality {
+        session,
+        quality: StreamQuality::default(),
+    }));
+    let report = waited(&headset, "Auto never went back to the original", |r| {
+        r.media.videos.len() >= 2
+    });
+    assert_eq!(
+        report.media.videos[1].info.rung,
+        Resolution::Original.code()
+    );
+    let segment = report.media.videos[1].segment;
+    let behind = |second: u32| MediaHealth {
+        session,
+        segment,
+        interval_ns: 1_000_000_000,
+        received: 24,
+        fed: 24,
+        decoded: 24,
+        shown: 21,
+        passed: 3,
+        buffered_ms: 400,
+        at: openloop_protocol::ClientTime(i64::from(second)),
+        ..MediaHealth::default()
+    };
+    let lowered = (0..20).any(|second| {
+        assert!(headset.send(&Message::MediaHealth(behind(second))));
+        headset.wait_for(Duration::from_secs(1), |r| r.media.videos.len() >= 3)
+    });
+    assert!(lowered, "{:#?}", headset.report().media.videos);
+    let report = headset.report();
+    let lower = &report.media.videos[2];
+    assert_eq!(lower.info.reason, QualityReason::HeadsetBehind.code());
+    assert_eq!(lower.info.rung, Resolution::P720.code());
+    assert_eq!(lower.segment, segment + 1);
+    assert!(report.passed, "{:#?}", report.errors);
+    drop(headset);
+
+    // A headset that does not tone-map is sent SDR, converted on the Mac.
+    let mut config = Config::new(port);
+    config.profile.hdr = 0;
+    let sdr = FakeHeadset::connect(config).unwrap();
+    assert!(sdr.send(&Message::PlayMedia {
+        path: movie,
+        start_ms: 0,
+        prefs: MediaPrefs::default(),
+    }));
+    let report = waited(&sdr, "the SDR movie never started", |r| {
+        !r.media.clocks.is_empty()
+    });
+    let started = &report.media.started[0];
+    assert_eq!(started.video.map(|v| v.0), Some(1), "H.264");
+    assert!(started.video_info.transcoded);
+    assert_eq!(started.video_info.color, (1, 1, 1, 8));
+    assert_eq!(sdr.report().errors, Vec::<String>::new());
+}
+
+/// A film of the wearer's, named by `OPENLOOP_FILM` on a drive under `/Volumes`, played for a
+/// while by a fake headset that tone-maps HDR, then at 1080p: what the Mac sends of it, without
+/// a headset. Run by hand: `OPENLOOP_FILM=… cargo test -p openloopd --test media -- --ignored`.
+#[test]
+#[ignore = "needs a film named by OPENLOOP_FILM"]
+fn a_film_of_the_wearers_goes_as_it_is_then_at_1080p() {
+    let Some(film) = std::env::var_os("OPENLOOP_FILM").map(PathBuf::from) else {
+        eprintln!("skipped: OPENLOOP_FILM is not set");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("openloopd-film-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let mounts = film
+        .ancestors()
+        .find(|a| a.parent() == Some(Path::new("/Volumes")))
+        .and_then(Path::parent)
+        .expect("the film is on a drive under /Volumes");
+    let log = fs::File::create(dir.join("openloopd.log")).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_openloopd"))
+        .arg("--service")
+        .arg(format!("dev.openloop.test.film.{}", std::process::id()))
+        .args(["--usb-port", "0", "--no-adb", "--no-ncm", "--audio", "off"])
+        .arg("--reports")
+        .arg(dir.join("sessions"))
+        .arg("--audio-state")
+        .arg(dir.join("audio-state"))
+        .arg("--app-logs")
+        .arg(dir.join("app-logs"))
+        .env("HOME", &home)
+        .env("OPENLOOP_MEDIA_CACHE", dir.join("cache"))
+        .env("OPENLOOP_MEDIA_MOUNTS", mounts)
+        .env("OPENLOOP_CONTROL_SOCKET", dir.join("control.sock"))
+        .env("OPENLOOP_SETTINGS", dir.join("settings.json"))
+        .env("OPENLOOP_APPS", dir.join("apps.json"))
+        .env("OPENLOOP_TELEMETRY", dir.join("telemetry"))
+        .env_remove("OPENLOOP_USB_PORT")
+        .env_remove("OPENLOOP_AUDIO")
+        .env_remove("OPENLOOP_NCM")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    let _instance = Instance { child };
+    let headset = FakeHeadset::connect(Config::new(headset_port(&dir))).unwrap();
+    assert!(headset.send(&Message::PlayMedia {
+        path: film.to_string_lossy().into_owned(),
+        start_ms: 600_000,
+        prefs: MediaPrefs::default(),
+    }));
+    let report = waited(&headset, "the film never started", |r| {
+        !r.media.clocks.is_empty()
+    });
+    let started = report.media.started[0].clone();
+    eprintln!("started: {:?} {:?}", started.video, started.video_info);
+    thread::sleep(Duration::from_secs(10));
+    let report = headset.report();
+    let frames: Vec<_> = report
+        .media
+        .frames
+        .iter()
+        .filter(|f| f.segment == 1)
+        .collect();
+    let bytes: usize = frames.iter().map(|f| f.bytes).sum();
+    let span = frames.last().unwrap().pts_us - frames[0].pts_us;
+    eprintln!(
+        "segment 1: {} pictures over {:.2} s of the film, {:.1} Mb/s",
+        frames.len(),
+        span as f64 / 1e6,
+        bytes as f64 * 8.0 / span.max(1) as f64
+    );
+    assert!(headset.send(&Message::SetMediaQuality {
+        session: started.session,
+        quality: StreamQuality {
+            resolution: Resolution::P1080,
+            max_kbps: 0,
+        },
+    }));
+    let report = waited(&headset, "1080p never came", |r| {
+        r.media.frames.iter().any(|f| f.segment == 2)
+    });
+    eprintln!("then: {:?}", report.media.videos);
+    thread::sleep(Duration::from_secs(8));
+    let report = headset.report();
+    let frames: Vec<_> = report
+        .media
+        .frames
+        .iter()
+        .filter(|f| f.segment == 2)
+        .collect();
+    let bytes: usize = frames.iter().map(|f| f.bytes).sum();
+    let span = frames.last().unwrap().pts_us - frames[0].pts_us;
+    eprintln!(
+        "segment 2: {} pictures over {:.2} s, {:.1} Mb/s",
+        frames.len(),
+        span as f64 / 1e6,
+        bytes as f64 * 8.0 / span.max(1) as f64
+    );
+    let log = fs::read_to_string(dir.join("openloopd.log")).unwrap();
+    for line in log.lines().filter(|l| l.contains("media:")) {
+        eprintln!("{line}");
+    }
+    assert!(report.passed, "{:#?}", report.errors);
+    let _ = fs::remove_dir_all(&dir);
 }

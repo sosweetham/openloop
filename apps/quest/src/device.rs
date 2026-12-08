@@ -1,9 +1,10 @@
 //! The headset's battery and temperature, read through JNI for the stats the Mac charts
-//! (docs/ARCHITECTURE.md § Telemetry). Called from the stats thread only.
+//! (docs/ARCHITECTURE.md § Telemetry), and its video decoders, for the Mac to send what they
+//! take (docs/ARCHITECTURE.md § Media).
 
-use jni::objects::JObject;
+use jni::objects::{JObject, JObjectArray};
 use jni::{Env, JValue, jni_sig, jni_str};
-use openloop_protocol::ClientStats;
+use openloop_protocol::{ClientStats, MAX_VIDEO_DECODERS, VideoCodec, VideoDecoder};
 
 use crate::stats::Device;
 use crate::usbnet::vm;
@@ -68,4 +69,195 @@ pub fn read() -> jni::errors::Result<Device> {
         Ok(())
     })?;
     Ok(device)
+}
+
+/// `MediaCodecList.REGULAR_CODECS`.
+const REGULAR_CODECS: i32 = 0;
+/// `CodecProfileLevel.HEVCProfileMain10`, `HEVCProfileMain10HDR10` and `HEVCProfileMain10HDR10Plus`.
+const HEVC_MAIN10: [i32; 3] = [2, 0x1000, 0x2000];
+
+/// Quest 3's, as its MediaCodecList gives them, for a headset whose list cannot be read.
+fn quest_3() -> Vec<VideoDecoder> {
+    vec![
+        VideoDecoder {
+            codec: VideoCodec::Hevc,
+            ten_bit: true,
+            max_width: 8192,
+            max_height: 4320,
+            max_pixel_rate: 1_000_000_000,
+            max_kbps: 100_000,
+        },
+        VideoDecoder {
+            codec: VideoCodec::H264,
+            ten_bit: false,
+            max_width: 4096,
+            max_height: 2304,
+            max_pixel_rate: 4096 * 2304 * 60,
+            max_kbps: 100_000,
+        },
+    ]
+}
+
+/// The hardware decoders for H.264 and HEVC, as MediaCodecList gives them, or Quest 3's where it
+/// cannot be read.
+pub fn video_decoders() -> Vec<VideoDecoder> {
+    let read = vm().attach_current_thread(decoders);
+    match read {
+        Ok(found) if !found.is_empty() => {
+            log::info!("video decoders: {found:?}");
+            found
+        }
+        Ok(_) => {
+            log::warn!("no hardware video decoders listed; taking Quest 3's");
+            quest_3()
+        }
+        Err(e) => {
+            log::warn!("video decoders unread ({e}); taking Quest 3's");
+            quest_3()
+        }
+    }
+}
+
+fn decoders(env: &mut Env<'_>) -> jni::errors::Result<Vec<VideoDecoder>> {
+    let list = env.new_object(
+        jni_str!("android/media/MediaCodecList"),
+        jni_sig!("(I)V"),
+        &[JValue::Int(REGULAR_CODECS)],
+    )?;
+    let infos = env
+        .call_method(
+            &list,
+            jni_str!("getCodecInfos"),
+            jni_sig!("()[Landroid/media/MediaCodecInfo;"),
+            &[],
+        )?
+        .l()?;
+    let infos = JObjectArray::<JObject>::cast_local(env, infos)?;
+    let mut found: Vec<VideoDecoder> = Vec::new();
+    for i in 0..infos.len(env)? {
+        let info = infos.get_element(env, i)?;
+        let encoder = env
+            .call_method(&info, jni_str!("isEncoder"), jni_sig!("()Z"), &[])?
+            .z()?;
+        let hardware = env
+            .call_method(
+                &info,
+                jni_str!("isHardwareAccelerated"),
+                jni_sig!("()Z"),
+                &[],
+            )?
+            .z()?;
+        if encoder || !hardware {
+            continue;
+        }
+        for (mime, codec) in [
+            ("video/hevc", VideoCodec::Hevc),
+            ("video/avc", VideoCodec::H264),
+        ] {
+            if found.iter().any(|d| d.codec == codec) || found.len() >= MAX_VIDEO_DECODERS {
+                continue;
+            }
+            let name = env.new_string(mime)?;
+            let caps = env.call_method(
+                &info,
+                jni_str!("getCapabilitiesForType"),
+                jni_sig!("(Ljava/lang/String;)Landroid/media/MediaCodecInfo$CodecCapabilities;"),
+                &[JValue::Object(&name)],
+            );
+            // Thrown for a type the codec does not take.
+            if env.exception_check() {
+                env.exception_clear();
+                continue;
+            }
+            let caps = caps?.l()?;
+            if caps.is_null() {
+                continue;
+            }
+            found.push(decoder(env, &caps, codec)?);
+        }
+    }
+    Ok(found)
+}
+
+fn decoder(
+    env: &mut Env<'_>,
+    caps: &JObject<'_>,
+    codec: VideoCodec,
+) -> jni::errors::Result<VideoDecoder> {
+    let video = env
+        .call_method(
+            caps,
+            jni_str!("getVideoCapabilities"),
+            jni_sig!("()Landroid/media/MediaCodecInfo$VideoCapabilities;"),
+            &[],
+        )?
+        .l()?;
+    let upper = |env: &mut Env<'_>, method| -> jni::errors::Result<f64> {
+        let range = env
+            .call_method(&video, method, jni_sig!("()Landroid/util/Range;"), &[])?
+            .l()?;
+        let value = env
+            .call_method(
+                &range,
+                jni_str!("getUpper"),
+                jni_sig!("()Ljava/lang/Comparable;"),
+                &[],
+            )?
+            .l()?;
+        env.call_method(&value, jni_str!("doubleValue"), jni_sig!("()D"), &[])?
+            .d()
+    };
+    let width = upper(env, jni_str!("getSupportedWidths"))?;
+    let height = upper(env, jni_str!("getSupportedHeights"))?;
+    let bitrate = upper(env, jni_str!("getBitrateRange"))?;
+    let rates = env
+        .call_method(
+            &video,
+            jni_str!("getSupportedFrameRatesFor"),
+            jni_sig!("(II)Landroid/util/Range;"),
+            &[JValue::Int(width as i32), JValue::Int(height as i32)],
+        )
+        .and_then(|r| r.l());
+    let fps = match rates {
+        Ok(range) if !env.exception_check() => {
+            let value = env
+                .call_method(
+                    &range,
+                    jni_str!("getUpper"),
+                    jni_sig!("()Ljava/lang/Comparable;"),
+                    &[],
+                )?
+                .l()?;
+            env.call_method(&value, jni_str!("doubleValue"), jni_sig!("()D"), &[])?
+                .d()?
+        }
+        _ => {
+            env.exception_clear();
+            30.0
+        }
+    };
+    let levels = env
+        .get_field(
+            caps,
+            jni_str!("profileLevels"),
+            jni_sig!("[Landroid/media/MediaCodecInfo$CodecProfileLevel;"),
+        )?
+        .l()?;
+    let levels = JObjectArray::<JObject>::cast_local(env, levels)?;
+    let mut ten_bit = false;
+    for i in 0..levels.len(env)? {
+        let level = levels.get_element(env, i)?;
+        let profile = env
+            .get_field(&level, jni_str!("profile"), jni_sig!("I"))?
+            .i()?;
+        ten_bit |= codec == VideoCodec::Hevc && HEVC_MAIN10.contains(&profile);
+    }
+    Ok(VideoDecoder {
+        codec,
+        ten_bit,
+        max_width: width as u32,
+        max_height: height as u32,
+        max_pixel_rate: (width * height * fps) as u64,
+        max_kbps: (bitrate / 1000.0) as u32,
+    })
 }

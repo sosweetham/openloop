@@ -4,6 +4,7 @@
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 
+use openloop_protocol::{Mastering, VideoColor};
 use serde_json::Value;
 
 use super::tools::{Tools, run};
@@ -59,6 +60,19 @@ pub struct VideoStream {
     pub interlaced: bool,
     /// Its transfer characteristic, as `ffprobe` names it; empty when the file does not say.
     pub transfer: String,
+    /// As H.273 codes.
+    pub color: VideoColor,
+    pub mastering: Option<Mastering>,
+    /// MaxCLL and MaxFALL, cd/m²; 0 unknown.
+    pub cll: (u16, u16),
+    /// Its pictures carry ST 2094-40 (HDR10+) dynamic metadata.
+    pub hdr10plus: bool,
+    /// It carries Dolby Vision: the profile, or 0 when only its RPUs say so.
+    pub dovi_profile: Option<u8>,
+    /// (num, den); (0, 1) unknown.
+    pub frame_rate: (u32, u32),
+    /// The file's average rate less what its sound and subtitles say they take; 0 unknown.
+    pub kbps: u32,
 }
 
 impl VideoStream {
@@ -66,6 +80,67 @@ impl VideoStream {
     /// and dim, so it is tone-mapped where that can be done.
     pub fn hdr(&self) -> bool {
         matches!(self.transfer.as_str(), "smpte2084" | "arib-std-b67")
+    }
+
+    pub fn pq(&self) -> bool {
+        self.transfer == "smpte2084"
+    }
+
+    pub fn fps(&self) -> f64 {
+        match self.frame_rate {
+            (_, 0) | (0, _) => 0.0,
+            (num, den) => f64::from(num) / f64::from(den),
+        }
+    }
+
+    /// Fills in what only its first picture tells, from `ffprobe -show_frames` of it: the
+    /// mastering display and light levels a Matroska file may not carry, HDR10+ and Dolby
+    /// Vision.
+    pub fn take_frame(&mut self, frame: &Value) {
+        let empty = Vec::new();
+        for side in frame["side_data_list"].as_array().unwrap_or(&empty) {
+            self.take_side_data(side);
+        }
+    }
+
+    fn take_side_data(&mut self, side: &Value) {
+        let kind = side["side_data_type"].as_str().unwrap_or_default();
+        match kind {
+            "Mastering display metadata" if self.mastering.is_none() => {
+                let unit = |name: &str, per: f64| {
+                    let v = ratio(&side[name]).unwrap_or(0.0) / per;
+                    v.round().clamp(0.0, f64::from(u32::MAX))
+                };
+                let xy = |c: &str| {
+                    [
+                        unit(&format!("{c}_x"), 0.00002) as u16,
+                        unit(&format!("{c}_y"), 0.00002) as u16,
+                    ]
+                };
+                self.mastering = Some(Mastering {
+                    primaries: [xy("red"), xy("green"), xy("blue"), xy("white_point")],
+                    max_luminance: unit("max_luminance", 0.0001) as u32,
+                    min_luminance: unit("min_luminance", 0.0001) as u32,
+                });
+            }
+            "Content light level metadata" if self.cll == (0, 0) => {
+                let level = |name: &str| side[name].as_u64().map_or(0, |v| v.min(0xffff) as u16);
+                self.cll = (level("max_content"), level("max_average"));
+            }
+            "DOVI configuration record" => {
+                self.dovi_profile = Some(side["dv_profile"].as_u64().unwrap_or(0) as u8);
+            }
+            "Dolby Vision RPU Data" | "Dolby Vision Metadata" => {
+                self.dovi_profile.get_or_insert(0);
+            }
+            kind if kind.contains("SMPTE2094-40") => self.hdr10plus = true,
+            _ => {}
+        }
+    }
+
+    /// Its stream fields say all [`VideoStream::take_frame`] would: no need to look at a picture.
+    pub fn needs_frame(&self) -> bool {
+        self.hdr() && (self.mastering.is_none() || self.pq())
     }
 
     /// The headset decodes it as it is: progressive 8-bit H.264 up to 4K, or progressive 8- or
@@ -153,8 +228,13 @@ pub fn parse(json: &str) -> Result<Probe, String> {
                 None | Some("progressive") | Some("unknown")
             ),
             transfer: text(&s["color_transfer"]),
+            ..VideoStream::default()
         })
     });
+    if let (Some(video), Some(s)) = (probe.video.as_mut(), video) {
+        parse_video_color(video, s);
+        video.kbps = video_kbps(s, format, streams);
+    }
     let audio: Vec<&Value> = of_type("audio").collect();
     let chosen_audio = audio
         .iter()
@@ -186,6 +266,163 @@ pub fn parse(json: &str) -> Result<Probe, String> {
     }
     probe.album = tag("album");
     Ok(probe)
+}
+
+/// The stream's colour, mastering display, light levels, frame rate and Dolby Vision, as far as
+/// its stream fields say.
+fn parse_video_color(video: &mut VideoStream, s: &Value) {
+    let name = |key: &str| s[key].as_str().unwrap_or_default();
+    video.color = VideoColor {
+        primaries: h273_primaries(name("color_primaries")),
+        transfer: h273_transfer(name("color_transfer")),
+        matrix: h273_matrix(name("color_space")),
+        full_range: name("color_range") == "pc",
+        bit_depth: bit_depth(name("pix_fmt"), s),
+    };
+    video.frame_rate = [&s["avg_frame_rate"], &s["r_frame_rate"]]
+        .into_iter()
+        .find_map(|v| {
+            let (num, den) = v.as_str()?.split_once('/')?;
+            let (num, den) = (num.parse().ok()?, den.parse().ok()?);
+            (num > 0 && den > 0).then_some((num, den))
+        })
+        .unwrap_or((0, 1));
+    let empty = Vec::new();
+    for side in s["side_data_list"].as_array().unwrap_or(&empty) {
+        video.take_side_data(side);
+    }
+}
+
+/// What the file's video takes: its own rate, or the file's less every other stream's that says.
+fn video_kbps(video: &Value, format: &Value, streams: &[Value]) -> u32 {
+    let rate = |v: &Value| -> Option<u64> {
+        let text = |v: &Value| v.as_str().and_then(|t| t.parse::<u64>().ok());
+        text(&v["bit_rate"])
+            .or_else(|| text(&v["tags"]["BPS"]))
+            .or_else(|| text(&v["tags"]["BPS-eng"]))
+    };
+    let bps = rate(video).or_else(|| {
+        let others: u64 = streams
+            .iter()
+            .filter(|s| s["index"] != video["index"])
+            .filter_map(rate)
+            .sum();
+        rate(format).map(|all| all.saturating_sub(others))
+    });
+    bps.map_or(0, |b| (b / 1000).min(u64::from(u32::MAX)) as u32)
+}
+
+fn ratio(v: &Value) -> Option<f64> {
+    if let Some(n) = v.as_f64() {
+        return Some(n);
+    }
+    let text = v.as_str()?;
+    match text.split_once('/') {
+        Some((num, den)) => {
+            let den: f64 = den.parse().ok()?;
+            (den != 0.0).then_some(num.parse::<f64>().ok()? / den)
+        }
+        None => text.parse().ok(),
+    }
+}
+
+fn bit_depth(pix_fmt: &str, s: &Value) -> u8 {
+    if let Some(bits) = s["bits_per_raw_sample"]
+        .as_str()
+        .and_then(|b| b.parse::<u8>().ok())
+    {
+        return bits;
+    }
+    if pix_fmt.contains("p10") {
+        10
+    } else if pix_fmt.contains("p12") {
+        12
+    } else if pix_fmt.is_empty() {
+        0
+    } else {
+        8
+    }
+}
+
+/// H.273 colour primaries for `ffprobe`'s name; 0 unspecified.
+pub fn h273_primaries(name: &str) -> u8 {
+    match name {
+        "bt709" => 1,
+        "bt470m" => 4,
+        "bt470bg" => 5,
+        "smpte170m" => 6,
+        "smpte240m" => 7,
+        "film" => 8,
+        "bt2020" => 9,
+        "smpte428" => 10,
+        "smpte431" => 11,
+        "smpte432" => 12,
+        "jedec-p22" | "ebu3213" => 22,
+        _ => 0,
+    }
+}
+
+/// H.273 transfer characteristics for `ffprobe`'s name; 0 unspecified.
+pub fn h273_transfer(name: &str) -> u8 {
+    match name {
+        "bt709" => 1,
+        "gamma22" => 4,
+        "gamma28" => 5,
+        "smpte170m" => 6,
+        "smpte240m" => 7,
+        "linear" => 8,
+        "iec61966-2-4" => 11,
+        "bt1361e" => 12,
+        "iec61966-2-1" => 13,
+        "bt2020-10" => 14,
+        "bt2020-12" => 15,
+        "smpte2084" => 16,
+        "smpte428" => 17,
+        "arib-std-b67" => 18,
+        _ => 0,
+    }
+}
+
+/// H.273 matrix coefficients for `ffprobe`'s name; 0 unspecified.
+pub fn h273_matrix(name: &str) -> u8 {
+    match name {
+        "bt709" => 1,
+        "fcc" => 4,
+        "bt470bg" => 5,
+        "smpte170m" => 6,
+        "smpte240m" => 7,
+        "ycgco" => 8,
+        "bt2020nc" => 9,
+        "bt2020c" => 10,
+        "smpte2085" => 11,
+        "chroma-derived-nc" => 12,
+        "chroma-derived-c" => 13,
+        "ictcp" => 14,
+        _ => 0,
+    }
+}
+
+/// The side data of the video's first picture, from a second, quick `ffprobe` of `file`.
+pub fn probe_frame(tools: &Tools, file: OwnedFd, stream: usize) -> Result<Value, String> {
+    let mut command = tools.ffprobe();
+    command.args([
+        "-protocol_whitelist",
+        "fd",
+        "-select_streams",
+        &stream.to_string(),
+        "-read_intervals",
+        "%+#1",
+        "-show_frames",
+        "-show_entries",
+        "frame=side_data_list",
+        "-print_format",
+        "json",
+        "-i",
+        "fd:",
+    ]);
+    let json = run(command, Some(file), MAX_REPORT, LIMIT)?;
+    let root: Value = serde_json::from_slice(&json).map_err(|e| format!("ffprobe: {e}"))?;
+    Ok(root["frames"][0].clone())
 }
 
 fn text(v: &Value) -> String {
@@ -230,6 +467,99 @@ mod tests {
         assert_eq!(probe.audio, Some(2));
         assert_eq!(probe.subtitle, Some(4), "the picture subtitles are skipped");
         assert_eq!(probe.cover, Some(5));
+    }
+
+    /// The fields `ffprobe` gives of the Spider-Verse UHD release's streams and of its first
+    /// picture, trimmed to what the plan reads.
+    const SPIDER_VERSE: &str = r#"{
+        "streams": [
+            {"index": 0, "codec_name": "hevc", "profile": "Main 10", "codec_type": "video",
+             "width": 3840, "height": 1608, "pix_fmt": "yuv420p10le", "color_range": "tv",
+             "color_space": "bt2020nc", "color_transfer": "smpte2084", "color_primaries": "bt2020",
+             "field_order": "progressive", "r_frame_rate": "24000/1001",
+             "avg_frame_rate": "24000/1001", "disposition": {"default": 1, "attached_pic": 0}},
+            {"index": 1, "codec_name": "truehd", "codec_type": "audio", "channels": 8,
+             "disposition": {"default": 0}},
+            {"index": 2, "codec_name": "ac3", "codec_type": "audio", "channels": 6,
+             "bit_rate": "640000", "disposition": {"default": 0}},
+            {"index": 3, "codec_name": "eac3", "codec_type": "audio", "channels": 6,
+             "bit_rate": "1024000", "disposition": {"default": 0}},
+            {"index": 4, "codec_name": "hdmv_pgs_subtitle", "codec_type": "subtitle",
+             "disposition": {"default": 0}}
+        ],
+        "format": {"start_time": "0.000000", "duration": "7010.048000", "bit_rate": "24966476"}
+    }"#;
+
+    const SPIDER_VERSE_FRAME: &str = r#"{"side_data_list": [
+        {"side_data_type": "H.26[45] User Data Unregistered SEI message"},
+        {"side_data_type": "Mastering display metadata",
+         "red_x": "34000/50000", "red_y": "16000/50000", "green_x": "13250/50000",
+         "green_y": "34500/50000", "blue_x": "7500/50000", "blue_y": "3000/50000",
+         "white_point_x": "15635/50000", "white_point_y": "16450/50000",
+         "min_luminance": "50/10000", "max_luminance": "40000000/10000"},
+        {"side_data_type": "Content light level metadata", "max_content": 9877, "max_average": 934},
+        {"side_data_type": "HDR Dynamic Metadata SMPTE2094-40 (HDR10+)", "num_windows": 1,
+         "targeted_system_display_maximum_luminance": "400/1", "maxscl": "2956/100000"},
+        {"side_data_type": "Dolby Vision RPU Data"},
+        {"side_data_type": "Dolby Vision Metadata", "rpu_type": 2}
+    ]}"#;
+
+    #[test]
+    fn the_spider_verse_film_is_hdr10_plus_with_dolby_vision_rpus() {
+        let mut probe = parse(SPIDER_VERSE).unwrap();
+        let video = probe.video.as_mut().unwrap();
+        assert_eq!(
+            video.color,
+            VideoColor {
+                primaries: 9,
+                transfer: 16,
+                matrix: 9,
+                full_range: false,
+                bit_depth: 10,
+            }
+        );
+        assert_eq!(video.frame_rate, (24_000, 1001));
+        assert!((video.fps() - 23.976).abs() < 0.001);
+        assert_eq!(
+            video.kbps,
+            24_966 - 640 - 1024,
+            "the sound that says its rate"
+        );
+        assert!(video.needs_frame(), "no mastering display in the stream");
+        video.take_frame(&serde_json::from_str(SPIDER_VERSE_FRAME).unwrap());
+        assert_eq!(
+            video.mastering,
+            Some(Mastering {
+                primaries: [
+                    [34_000, 16_000],
+                    [13_250, 34_500],
+                    [7_500, 3_000],
+                    [15_635, 16_450]
+                ],
+                max_luminance: 40_000_000,
+                min_luminance: 50,
+            })
+        );
+        assert_eq!(video.cll, (9877, 934));
+        assert!(video.hdr10plus);
+        assert_eq!(video.dovi_profile, Some(0));
+    }
+
+    #[test]
+    fn a_dolby_vision_record_names_its_profile_and_sdr_needs_no_picture() {
+        let json = r#"{"streams": [{"index": 0, "codec_name": "hevc", "codec_type": "video",
+            "width": 1920, "height": 1080, "pix_fmt": "yuv420p10le",
+            "color_transfer": "smpte2084", "disposition": {"default": 1},
+            "side_data_list": [{"side_data_type": "DOVI configuration record", "dv_profile": 5},
+                {"side_data_type": "Mastering display metadata", "max_luminance": "10000000/10000",
+                 "min_luminance": "1/10000"}]}], "format": {}}"#;
+        let probe = parse(json).unwrap();
+        let video = probe.video.unwrap();
+        assert_eq!(video.dovi_profile, Some(5));
+        assert_eq!(video.mastering.unwrap().max_luminance, 10_000_000);
+        assert_eq!(video.frame_rate, (0, 1), "unknown");
+        let sdr = parse(FILM.replace("smpte2084", "bt709").as_str()).unwrap();
+        assert!(!sdr.video.unwrap().needs_frame());
     }
 
     #[test]

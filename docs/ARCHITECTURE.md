@@ -543,16 +543,23 @@ playback has its own.
   picture keeps its width as the arc, and the screen's middle stays where it was. Without cylinder
   layers the screen is always flat. A movie's pieces are put back together into access units, which MediaCodec
   decodes into an `AImageReader`; each picture is held until the media clock comes to it and only
-  then released to the reader, so the reader's newest image is the one to show. A picture is
-  released half a display frame before the render thread's measured lead, so it is seen within
-  half a frame of its time; of several due at once only the newest is shown. Pictures that come
+  then released to the reader, so the reader's newest image is the one to show. Each picture is
+  given a display frame: the one the last picture shown went to plus the frames between their
+  times, unless that is more than three quarters of a frame from its own time, when it takes the
+  frame nearest its time ([`pace_on`](../apps/quest/src/media.rs), from the display time and
+  period the render thread publishes as it takes a picture). A picture whose time lies near a
+  frame's edge so keeps the cadence rather than flipping between two frames: 23.976 fps is 3:3
+  at 72 Hz with a 4 about every 13.9 s, 4-4-4-3 at 90 Hz and 5:5 at 120 Hz, with nothing
+  skipped. Of several due at once only the newest is shown. Until the render thread has
+  published a frame, a picture is released half a display frame before its measured lead. Pictures that come
   before their segment's first clock are the run-up from the keyframe, and are let go as they
   come so that the decoder never runs out of buffers. At most two decoded pictures are held for
-  their time, and the decoder is given only as many units as it needs to give pictures out (six
-  in it at first, one more each 40 ms it gives nothing while the first in it is due within 20 ms,
-  up to 32), never all the half second the
-  Mac sends ahead: a decoder fed that far decodes ahead into every buffer it has and starves
-  itself. `operating-rate` is the most, so a seek's run-up decodes fast; `low-latency` is never
+  their time, and the decoder is given only as many units as it needs to give pictures out: six
+  in it at first; one more each 40 ms it starves (nothing ready, the first in it due within
+  20 ms, and the reader not at its most images acquired), up to what it has been seen to reorder
+  and eight more, at most 32; and one fewer after each 2 s it has not, down to what it reorders
+  and two, at least six. It is never given all the half second the Mac sends ahead: a decoder fed that far decodes ahead into every buffer it has and starves
+  itself. `operating-rate` is the most, so a seek's run-up decodes fast, and `frame-rate` is the movie's; `low-latency` is never
   set, as a Qualcomm decoder then gives pictures in decoding order. A new segment flushes the
   decoder; the parameter sets go to it as codec config before the next keyframe, which goes with
   `BUFFER_FLAG_KEY_FRAME`. A keyframe is a unit a decoder can start at, as `openloopd` judges it
@@ -644,13 +651,54 @@ playback has its own.
   up. The fake headset drives the service in `apps/openloopd/tests/media.rs` and, over Wi-Fi,
   `apps/openloopd/tests/wifi.rs`; the client's state, pacing, layout and pages are tested on the
   host, and none of it has yet run on a headset.
+- **Quality.** The Playing page of a movie has a Quality pill (`Quality · Auto (Original)`)
+  that opens the Quality page (`apps/quest/src/menu/quality.rs`): Resolution (Auto, Original,
+  2160p, 1440p, 1080p, 720p), a bitrate cap (none, 80, 40, 20 or 10 Mb/s), HDR brightness (Dim,
+  Normal, Bright: the display's white at 300, 203 or 140 cd/m²) and Match frame rate, with what
+  the movie is sent as, and why, and how its pictures fared in the last second. The headset keeps
+  them in the app's storage (`media-quality`, `key=value`s written off the render thread), sends
+  resolution and cap with every `PlayMedia` and as `SetMediaQuality` when changed during a movie.
+  The Mac (`apps/openloopd/src/media/quality.rs`) sends the original, or a rung of it re-encoded
+  by VideoToolbox (HEVC Main 10 for HDR the headset tone-maps, else H.264 or HEVC, tone-mapped on
+  the Mac), and tells the headset with `MediaVideo` from the segment that changes it; the headset
+  then makes a new decoder for that segment and keeps the last picture until the new one's
+  first. Under Auto the Mac moves by the headset's `MediaHealth`, sent about once a second (what
+  was received, fed, decoded, shown, passed, late; starvation; how far ahead it has; decode
+  times; frames missed): down a rung after two bad windows of four reports, two rungs on a
+  severe one (a fifth of pictures passed or late, or under 100 ms buffered); up after 30 s good
+  with the link at most 0.6 of its measured rate and under 1% passed; an upgrade gone bad within
+  20 s is undone and not tried again for 5 min, doubling to 40 min; it settles 10 s after a move
+  and moves at most once each 15 s. A rung the headset's decoders (`DeviceProfile` lists them,
+  from MediaCodecList) cannot take is never sent.
+- **HDR.** HEVC Main 10 in PQ (HDR10, HDR10+) or HLG goes as it is when the headset says it
+  tone-maps it (`DeviceProfile::hdr`), with a Dolby Vision RPU stripped; otherwise the Mac
+  tone-maps it. The headset ([`hdr.rs`](../apps/quest/src/hdr.rs)) draws each new picture
+  through a shader that takes every tap of its tent from the external texture's R'G'B' to light:
+  PQ's EOTF, or HLG's inverse OETF and its OOTF at γ 1.2 for a 1000 cd/m² display; the BT.2390
+  EETF on the brightest channel, as a 1024-entry table made on the CPU and kept in an `R16F`
+  texture, from the movie's peak to the display's white; BT.2020 to BT.709, out-of-gamut colours
+  taken towards their own luminance; then dithered into the sRGB swapchain. The peak is the
+  smaller of MaxCLL and the mastering display's most (4000 cd/m² for a film mastered to 4000 with
+  a MaxCLL of 9877), else either, else 1000; under HDR10+ it is each scene's brightest maxscl
+  ([`hdr10plus.rs`](../apps/quest/src/hdr10plus.rs)), never under the display's white, taken at
+  once when it more than doubles or halves and eased to over 8 pictures otherwise. The headset
+  offers HDR only once that shader has built and `debug.openloop.hdr=1` says the way it reads a
+  10-bit picture (the driver's Y'CbCr conversion for the external texture) has been seen to be
+  right on a headset; until then the Mac tone-maps.
+- **Refresh.** With Match frame rate on, the display's refresh follows the movie
+  (XR_FB_display_refresh_rate, [`refresh.rs`](../apps/quest/src/refresh.rs)): 72 Hz for
+  23.976 and 24 fps, 120 Hz (else 90) for 29.97, 30, 59.94 and 60, 120 Hz for 25 and 50; back to
+  90 Hz when the movie ends.
 - **Debug switches** on the headset, system properties read about once a second and logged as
   they change (`adb shell setprop debug.openloop.<name> <value>`; unset is the default):
   `freeze=1` stops the movie's picture where it is while its decoder runs on, which tells a
   fault in the pictures from one in showing them; `theatre=0` turns the theatre off whatever
   the wearer chose; `mips=1` gives the next movie's swapchain a mip chain; `screen_filter=ss`
   or `auto` asks the compositor to supersample the screen, always or as its load allows
-  (default `none`).
+  (default `none`). Read only when the client starts: `hdr=1` offers HDR to the Mac. Read when
+  a movie's decoder is made: `movie_ready`, `movie_images` and `movie_ahead_max` override the
+  decoded pictures held for their time (2), the reader's images (4) and the most units in the
+  decoder (32).
 
 ## Transports
 

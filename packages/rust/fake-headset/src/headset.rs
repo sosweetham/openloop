@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use openloop_protocol::{
     ClientHello, ClientStats, ClientTime, DecodeError, DeviceProfile, Message, PROTOCOL_VERSION,
-    StreamDecoder, Tracking, encode_framed,
+    StreamDecoder, Tracking, VideoCodec, VideoDecoder, encode_framed, hdr,
 };
 
 use crate::clock::{ClockModel, HeadsetClock, monotonic_ns};
@@ -38,6 +38,25 @@ pub fn quest_3() -> DeviceProfile {
         supports_hevc: true,
         audio_sample_rate: 48_000,
         audio_channels: 2,
+        video_decoders: vec![
+            VideoDecoder {
+                codec: VideoCodec::Hevc,
+                ten_bit: true,
+                max_width: 8192,
+                max_height: 4320,
+                max_pixel_rate: 1_000_000_000,
+                max_kbps: 100_000,
+            },
+            VideoDecoder {
+                codec: VideoCodec::H264,
+                ten_bit: false,
+                max_width: 4096,
+                max_height: 2304,
+                max_pixel_rate: 4096 * 2304 * 60,
+                max_kbps: 100_000,
+            },
+        ],
+        hdr: hdr::PQ | hdr::HLG | hdr::HDR10PLUS,
     }
 }
 
@@ -410,6 +429,8 @@ impl Shared {
                 lock(&self.recorder).media_ended(arrival, session, note);
             }
             Message::WifiHost(host) => lock(&self.recorder).wifi_host(arrival, host),
+            Message::MediaVideo(video) => lock(&self.recorder).media_video(arrival, video),
+            Message::MediaTracks(_) | Message::MediaImageCue(_) => {}
             other @ (Message::ClientHello(_)
             | Message::LaunchApp { .. }
             | Message::StopApp { .. }
@@ -423,6 +444,9 @@ impl Shared {
             | Message::FetchPicture { .. }
             | Message::PlayMedia { .. }
             | Message::ControlMedia { .. }
+            | Message::ChooseTracks { .. }
+            | Message::SetMediaQuality { .. }
+            | Message::MediaHealth(_)
             | Message::PairWifi { .. }) => lock(&self.recorder).error(
                 arrival,
                 format!("the Mac sent {}, which only a headset sends", name(&other)),
@@ -614,5 +638,11 @@ fn name(message: &Message) -> &'static str {
         Message::MediaEnded { .. } => "MediaEnded",
         Message::PairWifi { .. } => "PairWifi",
         Message::WifiHost(_) => "WifiHost",
+        Message::MediaTracks(_) => "MediaTracks",
+        Message::ChooseTracks { .. } => "ChooseTracks",
+        Message::MediaImageCue(_) => "MediaImageCue",
+        Message::MediaVideo(_) => "MediaVideo",
+        Message::SetMediaQuality { .. } => "SetMediaQuality",
+        Message::MediaHealth(_) => "MediaHealth",
     }
 }
