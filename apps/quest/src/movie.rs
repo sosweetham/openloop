@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -164,6 +164,8 @@ pub struct Movie {
     reader: ImageReader,
     /// Units of earlier segments are another decoder's.
     from_segment: u32,
+    /// Whether the decoder opened, until its thread has said; units wait for it meanwhile.
+    opening: Option<Receiver<Result<(), String>>>,
 }
 
 impl Movie {
@@ -236,15 +238,26 @@ impl Movie {
                 }
             })
             .map_err(|e| format!("movie thread: {e}"))?;
-        first
-            .recv()
-            .map_err(|_| "movie thread exited".to_owned())??;
+        // MediaCodec's configure and start take tens of milliseconds: they are not waited for
+        // here, on the render thread, but reported by `failed`.
         Ok(Self {
             input,
             shared,
             reader,
             from_segment: segment,
+            opening: Some(first),
         })
+    }
+
+    /// Why the decoder could not be opened, once its thread says it could not.
+    pub fn failed(&mut self) -> Option<String> {
+        let result = match self.opening.as_ref()?.try_recv() {
+            Ok(result) => result.err(),
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Some("movie thread exited".to_owned()),
+        };
+        self.opening = None;
+        result
     }
 
     pub fn submit(&self, unit: Unit) {

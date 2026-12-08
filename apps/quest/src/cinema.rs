@@ -432,6 +432,11 @@ pub enum Seats {
 pub struct Cinema {
     format: u32,
     surface: Option<Surface>,
+    /// Surfaces replaced, each kept until a fence after the last work that drew it has
+    /// signalled. xrDestroySwapchain: "All submitted graphics API commands that refer to
+    /// swapchain must have completed execution"; a glFinish for that stalled the frame loop
+    /// behind a whole 4K HDR picture pass at every change of rung.
+    retired: Vec<(Surface, glow::Fence)>,
     showing: Showing,
     /// Where the wearer watches from; `None` until the screen is next placed before them.
     anchor: Option<Pose>,
@@ -631,6 +636,7 @@ impl Cinema {
         Ok(Self {
             format,
             surface: None,
+            retired: Vec::new(),
             showing: Showing::Nothing,
             anchor: None,
             aspect: 16.0 / 9.0,
@@ -899,6 +905,12 @@ impl Cinema {
             Showing::wanted(media, movie, self.refused.as_ref())
         };
         self.switches.poll();
+        self.retire(&renderer.gl);
+        if let Some(e) = self.movie.as_mut().and_then(|(_, movie)| movie.failed()) {
+            log::error!("movie decoder: {e}");
+            self.movie = None;
+            self.next_texels = None;
+        }
         if !wanted.same(&self.showing) {
             self.show(renderer, session, &wanted, media)?;
         } else if matches!(self.showing, Showing::Movie(_))
@@ -993,6 +1005,24 @@ impl Cinema {
         Ok(())
     }
 
+    /// Destroys the replaced surfaces whose GPU work has completed.
+    fn retire(&mut self, gl: &glow::Context) {
+        self.retired.retain(|&(_, fence)| {
+            // SAFETY: the fence was made by `show` and not yet deleted; the context is current.
+            let status = unsafe { gl.client_wait_sync(fence, 0, 0) };
+            if status == glow::WAIT_FAILED {
+                // SAFETY: the context is current.
+                unsafe { gl.finish() };
+            }
+            let done = status != glow::TIMEOUT_EXPIRED;
+            if done {
+                // SAFETY: as above; it is not used again.
+                unsafe { gl.delete_sync(fence) };
+            }
+            !done
+        });
+    }
+
     fn show(
         &mut self,
         renderer: &Renderer,
@@ -1001,11 +1031,18 @@ impl Cinema {
         media: &Media,
     ) -> Result<(), xr::sys::Result> {
         let gl = &renderer.gl;
-        // xrDestroySwapchain: "All submitted graphics API commands that refer to swapchain must
-        // have completed execution."
-        // SAFETY: the context is current.
-        unsafe { gl.finish() };
-        self.surface = None;
+        if let Some(old) = self.surface.take() {
+            // SAFETY: the context is current.
+            match unsafe { gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) } {
+                Ok(fence) => self.retired.push((old, fence)),
+                Err(e) => {
+                    log::warn!("no fence for a replaced surface ({e}): it goes after a glFinish");
+                    // SAFETY: the context is current.
+                    unsafe { gl.finish() };
+                    drop(old);
+                }
+            }
+        }
         if let Some(texture) = self.photo.take() {
             // SAFETY: made by `show` below; the context is current.
             unsafe { gl.delete_texture(texture) };

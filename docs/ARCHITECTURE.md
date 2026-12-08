@@ -700,7 +700,10 @@ playback has its own.
   by VideoToolbox (HEVC Main 10 for HDR the headset tone-maps, else H.264 or HEVC, tone-mapped on
   the Mac), and tells the headset with `MediaVideo` from the segment that changes it; the headset
   then makes a new decoder for that segment and keeps the last picture until the new one's
-  first. Under Auto the Mac moves by the headset's `MediaHealth`, sent about once a second (what
+  first. The render thread never waits for a decoder: MediaCodec is configured and started on the
+  decoder's own thread, units waiting for it, and a failure is taken up on the next frame; a
+  surface replaced at a new footprint is destroyed once a fence after its last draw has
+  signalled, not after a glFinish. Under Auto the Mac moves by the headset's `MediaHealth`, sent about once a second (what
   was received, fed, decoded, shown, passed, late; starvation; how far ahead it has; decode
   times; frames missed): down a rung after two bad windows of four reports, two rungs on a
   severe one (a fifth of pictures out of the decoder late, or passed or shown late, or under
