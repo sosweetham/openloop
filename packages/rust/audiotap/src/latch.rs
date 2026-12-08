@@ -19,6 +19,8 @@ pub(crate) struct Latch {
 
 pub(crate) static PROCESS: Latch = Latch::new();
 
+// Only the tap's control thread blocks or grants, and only macOS has one.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl Latch {
     pub const fn new() -> Latch {
         Latch {

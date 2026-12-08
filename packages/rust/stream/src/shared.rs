@@ -40,6 +40,8 @@ pub fn device_profile(info: &HeadsetInfo) -> DeviceProfile {
         supports_hevc: info.flags & HeadsetInfo::HEVC != 0,
         audio_sample_rate: info.audio_sample_rate,
         audio_channels: info.audio_channels.min(u32::from(u8::MAX)) as u8,
+        // The runtime needs nothing of how movies are decoded.
+        ..DeviceProfile::default()
     }
 }
 
@@ -164,6 +166,7 @@ mod tests {
             supports_hevc: true,
             audio_sample_rate: 48_000,
             audio_channels: 2,
+            ..DeviceProfile::default()
         };
         let info = headset_info(&profile, true);
         assert!(info.connected());

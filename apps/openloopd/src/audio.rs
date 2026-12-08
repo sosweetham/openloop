@@ -79,12 +79,10 @@ pub struct Permission {
 }
 
 impl Permission {
-    /// `~/Library/Application Support/OpenLoop`, beside the installed openloopd.
+    /// OpenLoop's state folder: `~/Library/Application Support/OpenLoop` on macOS, beside the
+    /// installed openloopd.
     pub fn default_dir() -> PathBuf {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join("Library/Application Support/OpenLoop")
+        openloop_control::state_dir()
     }
 
     pub fn in_dir(dir: PathBuf) -> Permission {
@@ -391,7 +389,8 @@ impl Sender {
                     })
                 }
                 Err(e) => {
-                    let text = format!("no capture in this process ({e}); apps play on the Mac");
+                    let text =
+                        format!("no capture in this process ({e}); apps play on this computer");
                     log!("audio: {text}");
                     self.notes.push(&text);
                     self.unavailable = true;

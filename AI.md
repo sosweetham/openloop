@@ -7,7 +7,7 @@ files (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, etc.) are symlinks to it.
 ## Project
 
 **OpenLoop** — a native macOS OpenXR runtime that uses a Meta Quest 3 as its display
-and tracking hardware, over USB-C (Wi-Fi is planned). Any OpenXR app on the Mac (Metal via
+and tracking hardware, over USB-C or Wi-Fi. Any OpenXR app on the Mac (Metal via
 `XR_KHR_metal_enable`) runs in the headset as if the headset were plugged into a PC.
 OpenLoop is the baseline every later Mac VR app, game or experience is built on; it
 contains no game or app logic of its own.
@@ -39,6 +39,7 @@ Objective-C enters the tree.
 | `packages/rust/ipc`             | `openloop-ipc`          | Runtime ↔ `openloopd`: NSXPC and shared memory   |
 | `packages/rust/protocol`        | `openloop-protocol`     | Wire protocol, shared with the Quest client    |
 | `packages/rust/stream`          | `openloop-stream`       | Link, clock sync, poses, compositor, encoder   |
+| `packages/rust/wifi`            | `openloop-wifi`         | Wi-Fi links: iroh nodes, pairing, mDNS         |
 | `packages/rust/audiotap`        | `openloop-audiotap`     | Core Audio process-tap capture for `openloopd`   |
 | `packages/rust/playout`         | `openloop-playout`      | The headset's audio playout, host-testable     |
 | `packages/rust/fake-headset`    | `openloop-fake-headset` | Scripted headset for tests                     |

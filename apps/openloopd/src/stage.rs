@@ -17,9 +17,19 @@ use crate::daemon::Hub;
 use crate::session::{Session, Video};
 use crate::telemetry::Counters;
 
-/// A frame forwarded this long after its display time is a backlog left by a stall, which the
-/// headset could only show out of step; the stream drops it and resumes at a keyframe.
+/// A frame forwarded this long after both its display time and the app ending it is a backlog
+/// left by a stall on the way to the headset (composing, encoding or the ring), which could only
+/// show it out of step; the stream drops it and resumes at a keyframe.
 const STALE_NS: i64 = 500_000_000;
+
+/// Whether `unit` waited too long on the way to the headset. A frame the app itself ended late
+/// (an app that stalls loading) is still the newest picture: the headset shows it at once,
+/// reprojected from the pose it was rendered for, and the stream goes on without a keyframe. Its
+/// encoding time cannot tell the two apart: frames held up in the compositor or VideoToolbox
+/// come out freshly encoded however long they waited.
+fn stale(unit: &AccessUnit, now_ns: i64) -> bool {
+    now_ns.saturating_sub(unit.display_mac_ns.max(unit.submitted_mac_ns)) > STALE_NS
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Forwarded {
@@ -99,7 +109,7 @@ impl Stage {
             video.needs_keyframe = true;
             return Forwarded::NoHeadset;
         }
-        if now_ns().saturating_sub(unit.display_mac_ns) > STALE_NS {
+        if stale(unit, now_ns()) {
             video.needs_keyframe = true;
             return Forwarded::Stale;
         }
@@ -162,6 +172,12 @@ impl Stage {
         if self.foreground() != Some(session) {
             return Played::Background;
         }
+        if self.hub.media_has_sound() {
+            // Media takes the sound over even before its own, or with none: the app's stream
+            // ends now rather than playing out under it, and is announced again afterwards.
+            self.headset.end_audio(format.stream);
+            return Played::Background;
+        }
         let (ready, announced, present_at) = {
             let state = self.headset.state();
             (
@@ -219,5 +235,63 @@ fn view(v: records::View) -> View {
             up: v.fov.up,
             down: v.fov.down,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(display_mac_ns: i64, submitted_mac_ns: i64, encoded_mac_ns: i64) -> AccessUnit {
+        AccessUnit {
+            frame_index: 0,
+            display_mac_ns,
+            encoded_mac_ns,
+            submitted_mac_ns,
+            views: [records::View::default(); 2],
+            width: 0,
+            height: 0,
+            flags: 0,
+            len: 0,
+        }
+    }
+
+    #[test]
+    fn a_frame_held_up_after_encoding_is_stale() {
+        let now = 10_000_000_000;
+        assert!(stale(
+            &unit(now - 600_000_000, now - 610_000_000, now - 590_000_000),
+            now
+        ));
+        assert!(!stale(
+            &unit(now - 400_000_000, now - 410_000_000, now - 390_000_000),
+            now
+        ));
+        assert!(!stale(
+            &unit(now + 40_000_000, now - 8_000_000, now - 5_000_000),
+            now
+        ));
+    }
+
+    #[test]
+    fn a_frame_held_up_in_composing_or_encoding_is_stale_though_freshly_encoded() {
+        let now = 10_000_000_000;
+        assert!(stale(
+            &unit(now - 700_000_000, now - 710_000_000, now - 2_000_000),
+            now
+        ));
+    }
+
+    #[test]
+    fn a_frame_the_app_ended_late_is_not_stale() {
+        let now = 10_000_000_000;
+        assert!(!stale(
+            &unit(now - 14_000_000_000, now - 10_000_000, now - 3_000_000),
+            now
+        ));
+        assert!(!stale(
+            &unit(now - 1_500_000_000, now - 420_000_000, now - 400_000_000),
+            now
+        ));
     }
 }

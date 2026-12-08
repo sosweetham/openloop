@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use openloop_control::{
     AppSession, Audio, AudioSource, Headset, Link, Permission, Profile, Request, Response, Route,
-    Settings, Status, read_line, write_line,
+    Settings, Status, WifiStatus, read_line, write_line,
 };
 use openloop_stream::Headset as HeadsetLink;
 
@@ -32,6 +32,7 @@ use crate::permission::{self, Jobs, Mode};
 use crate::process;
 use crate::telemetry::{DumpExtras, Telemetry};
 use crate::usb::{self, UsbQuest};
+use crate::wifi::Wifi;
 
 /// Connections served at once; the app holds one or two.
 const CONNECTIONS: usize = 8;
@@ -65,6 +66,10 @@ pub struct UsbNetwork {
 
 pub trait Observe: Send + Sync {
     fn observe(&self) -> Observed;
+    /// `None` while `openloopd` runs without Wi-Fi.
+    fn wifi(&self) -> Option<Arc<Wifi>> {
+        None
+    }
 }
 
 /// The settings a run with `saved` would take, given this run's flags and environment.
@@ -79,6 +84,7 @@ pub struct Control {
     observe: Box<dyn Observe>,
     log_file: Option<PathBuf>,
     /// `None` when this process is not a launchd job, so a run could not be openloopd's own.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     jobs: Option<Jobs>,
     restart: Box<dyn Fn() + Send + Sync>,
     library: Arc<Library>,
@@ -287,8 +293,29 @@ impl Control {
                 };
                 written(self.telemetry.dump(from_ms, to_ms, &path, &extras))
             }
+            Request::WifiStatus => self.wifi(|wifi| Ok(wifi.warning())),
+            Request::WifiPair { key } => self.wifi(|wifi| wifi.pair(key.as_deref())),
+            Request::WifiForget { key } => self.wifi(|wifi| wifi.forget(&key)),
         };
         (response, false)
+    }
+
+    fn wifi(&self, act: impl FnOnce(&Wifi) -> Result<String, String>) -> Response {
+        let Some(wifi) = self.observe.wifi() else {
+            return Response::Wifi {
+                status: WifiStatus::default(),
+                message: "Wi-Fi is off: --no-wifi, OPENLOOP_WIFI=off or the settings' wifi turn \
+                          it off, and an instance on any USB port but 47800 runs without it"
+                    .into(),
+            };
+        };
+        match act(&wifi) {
+            Ok(message) => Response::Wifi {
+                status: wifi.status(),
+                message,
+            },
+            Err(e) => error(e),
+        }
     }
 
     fn apply(&self, settings: Settings) -> Response {
@@ -317,6 +344,12 @@ impl Control {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn audio_job(&self, mode: Mode) -> Response {
+        error(permission::unsupported(mode))
+    }
+
+    #[cfg(target_os = "macos")]
     fn audio_job(&self, mode: Mode) -> Response {
         let command = match mode {
             Mode::Permission => "scripts/openloopd.sh audio-permission",
@@ -490,7 +523,7 @@ pub fn headsets(observed: &Observed, route: Option<Route>) -> Vec<Headset> {
             .iter()
             .position(|h| h.usb_network_interface.is_some()),
         Some(Route::Adb) => only(&headsets, |h| h.tunnelled).or(only(&headsets, |_| true)),
-        None => None,
+        Some(Route::Wifi) | None => None,
     };
     if let Some(at) = linked {
         headsets[at].linked = true;
@@ -536,9 +569,14 @@ pub struct Live {
     pub usb_network: Option<Arc<Mutex<Option<String>>>>,
     pub permission: Option<audio::Permission>,
     pub notes: Arc<Notes>,
+    pub wifi: Option<Arc<Wifi>>,
 }
 
 impl Observe for Live {
+    fn wifi(&self) -> Option<Arc<Wifi>> {
+        self.wifi.clone()
+    }
+
     fn observe(&self) -> Observed {
         let link = self.link();
         let interface = self.usb_network.as_ref().and_then(|current| {
@@ -614,6 +652,7 @@ impl Live {
             route: match route {
                 openloop_stream::Route::Adb => Route::Adb,
                 openloop_stream::Route::UsbNetwork => Route::UsbNetwork,
+                openloop_stream::Route::Wifi => Route::Wifi,
             },
             since_ms: self.hub.linked_ms(),
             greeted,
@@ -754,12 +793,33 @@ fn serve(control: &Control, stream: UnixStream) {
 }
 
 /// The socket's permissions already keep other users out; this checks the peer as well.
+#[cfg(target_os = "macos")]
 fn same_user(stream: &UnixStream) -> bool {
     let (mut uid, mut gid) = (0, 0);
     // SAFETY: a connected socket and valid out pointers.
     let read = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } == 0;
     // SAFETY: geteuid has no preconditions.
     read && uid == unsafe { libc::geteuid() }
+}
+
+/// The socket's permissions already keep other users out; this checks the peer as well.
+#[cfg(target_os = "linux")]
+fn same_user(stream: &UnixStream) -> bool {
+    // SAFETY: an out struct the kernel fills.
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: a connected socket and an out buffer of `len` bytes.
+    let read = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut credentials).cast(),
+            &mut len,
+        )
+    } == 0;
+    // SAFETY: geteuid has no preconditions.
+    read && credentials.uid == unsafe { libc::geteuid() }
 }
 
 static SOCKET: OnceLock<CString> = OnceLock::new();
@@ -770,8 +830,8 @@ fn remember_for_signals(path: &Path) {
     }
 }
 
-/// On SIGTERM (`launchctl bootout`, `kickstart -k`), removes the socket, then dies of the
-/// signal as before.
+/// On SIGTERM (`launchctl bootout`, `kickstart -k`, `systemctl stop`), removes the socket, then
+/// dies of the signal as before.
 pub fn unlink_on_terminate() {
     extern "C" fn terminated(signal: libc::c_int) {
         // SAFETY: unlink, signal and raise are async-signal-safe; the path was set before the
@@ -793,7 +853,17 @@ pub fn unlink_on_terminate() {
     }
 }
 
+/// The file this process's stderr goes to (systemd's `StandardError=append:`), if it is one.
+#[cfg(target_os = "linux")]
+pub fn stderr_file() -> Option<PathBuf> {
+    let path = fs::read_link("/proc/self/fd/2").ok()?;
+    fs::metadata(&path)
+        .is_ok_and(|m| m.is_file())
+        .then_some(path)
+}
+
 /// The file this process's stderr goes to (launchd's `StandardErrorPath`), if it is one.
+#[cfg(target_os = "macos")]
 pub fn stderr_file() -> Option<PathBuf> {
     let mut buffer = [0u8; libc::PATH_MAX as usize];
     // SAFETY: F_GETPATH fills a buffer of at least MAXPATHLEN bytes.
@@ -1210,7 +1280,11 @@ mod tests {
             let Response::Error { message } = call_at(&socket, &request).unwrap() else {
                 panic!("a process that is not a launchd job never starts an audio run");
             };
-            assert!(message.contains("scripts/openloopd.sh audio-"), "{message}");
+            if cfg!(target_os = "macos") {
+                assert!(message.contains("scripts/openloopd.sh audio-"), "{message}");
+            } else {
+                assert!(message.contains("Linux asks no permission"), "{message}");
+            }
         }
 
         let mut stream = UnixStream::connect(&socket).unwrap();

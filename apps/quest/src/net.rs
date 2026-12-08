@@ -1,11 +1,15 @@
 //! The link to `openloopd`. Over USB the client dials the Mac over USB networking once it is
-//! up, and otherwise reaches it on loopback through `adb reverse`; it keeps retrying, so launch
-//! order does not matter (docs/ARCHITECTURE.md § Transports). Audio goes from here straight
-//! into the playout's ring, never through the main thread's once-per-frame drain. A stats thread
-//! of its own sends the client's `ClientStats` once a second (§ Telemetry).
+//! up, and otherwise reaches it on loopback through `adb reverse`; without USB it dials, over
+//! Wi-Fi, a Mac that has paired it. It keeps retrying, so launch order does not matter
+//! (docs/ARCHITECTURE.md § Transports, § Wi-Fi). Audio goes from here straight into the
+//! playout's ring, never through the main thread's once-per-frame drain. A stats thread of its
+//! own sends the client's `ClientStats` once a second (§ Telemetry).
 
-use std::io::{Read, Write};
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -13,14 +17,18 @@ use std::time::{Duration, Instant};
 
 use openloop_playout::PacketWriter;
 use openloop_protocol::{
-    AudioPacketRef, ClientHello, ClientTime, DeviceProfile, Message, PROTOCOL_VERSION,
-    StreamDecoder, USB_PORT, decode, encode_framed,
+    AudioPacketRef, ClientHello, ClientTime, DeviceProfile, MediaPicture, Message,
+    PROTOCOL_VERSION, StreamDecoder, USB_PORT, WifiHost, decode, encode_framed,
 };
+use openloop_wifi::{Duplex, Key, Node, Options};
 
 use crate::audio::Granted;
 use crate::device;
 use crate::library::{Library, Request, Requests, Shelf};
-use crate::route::{Foreground, LinkChoice, Peer, Route};
+use crate::macs::{Mac, Macs};
+use crate::multicast::MulticastLock;
+use crate::pictures;
+use crate::route::{Foreground, LinkChoice, Peer, Route, STEADY};
 use crate::stats::{AudioTotals, Counters, Device, Reporter};
 use crate::usbnet::{self, Shared, UsbNet};
 
@@ -34,18 +42,66 @@ const RETRY: Duration = Duration::from_millis(500);
 const STATS_EVERY: Duration = Duration::from_secs(1);
 /// The battery and the temperature change slowly, and each read is a few JNI calls.
 const DEVICE_EVERY: Duration = Duration::from_secs(10);
+/// A Mac on the local network answers within milliseconds; one silent this long is not there.
+const DIAL_WITHIN: Duration = Duration::from_secs(2);
 
 pub enum Event {
     Connected(Route),
     Message(Message),
     /// The app library changed; it is emptied before [`Event::Disconnected`].
     Library(Arc<Library>),
+    /// A Mac on the Wi-Fi has not paired this headset.
+    Unpaired,
     Disconnected,
+    /// The answer to a picture request, decoded off the network thread.
+    Picture(pictures::Answer),
+}
+
+/// A link's byte stream: a TCP socket over USB, a QUIC stream over Wi-Fi.
+struct Conn {
+    reader: Box<dyn Read + Send>,
+    writer: Box<dyn Write + Send>,
+    /// Ends the link at once from any thread, so that a read or write blocked on it returns.
+    close: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Conn {
+    fn tcp(stream: TcpStream) -> io::Result<Conn> {
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(SILENCE))?;
+        stream.set_write_timeout(Some(SEND_STALL))?;
+        let reader = stream.try_clone()?;
+        let control = stream.try_clone()?;
+        Ok(Conn {
+            reader: Box::new(reader),
+            writer: Box::new(stream),
+            close: Arc::new(move || {
+                let _ = control.shutdown(Shutdown::Both);
+            }),
+        })
+    }
+
+    fn quic(duplex: Duplex) -> Conn {
+        let Duplex {
+            mut reader,
+            mut writer,
+            closer,
+            ..
+        } = duplex;
+        reader.set_timeout(Some(SILENCE));
+        writer.set_timeout(Some(SEND_STALL));
+        Conn {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+            close: Arc::new(move || closer.close()),
+        }
+    }
 }
 
 /// The link's sending end.
 struct Writer {
-    stream: TcpStream,
+    out: Box<dyn Write + Send>,
+    close: Arc<dyn Fn() + Send + Sync>,
     route: Route,
     scratch: Vec<u8>,
 }
@@ -61,17 +117,20 @@ fn lock(slot: &Slot) -> MutexGuard<'_, Option<Writer>> {
 fn write(slot: &Slot, message: &Message) {
     let mut guard = lock(slot);
     let Some(Writer {
-        stream, scratch, ..
+        out,
+        close,
+        scratch,
+        ..
     }) = guard.as_mut()
     else {
         return;
     };
     scratch.clear();
     encode_framed(message, scratch);
-    if stream.write_all(scratch).is_err() {
+    if out.write_all(scratch).is_err() {
         // A write the stall cut short left part of a message behind, so nothing after it
         // would frame; the link is ended on both sides instead.
-        let _ = stream.shutdown(Shutdown::Both);
+        close();
         *guard = None;
     }
 }
@@ -79,6 +138,8 @@ fn write(slot: &Slot, message: &Message) {
 pub struct Net {
     writer: Arc<Slot>,
     requests: Arc<Requests>,
+    /// Messages handed over by [`Net::post`], for a thread of their own to write.
+    posts: Sender<Message>,
     pub events: Receiver<Event>,
     _usbnet: UsbNet,
 }
@@ -95,6 +156,8 @@ pub fn now_ns() -> i64 {
 }
 
 impl Net {
+    /// `data` is the app's own storage, where Wi-Fi keeps its key and the Macs it knows; without
+    /// it there is no Wi-Fi.
     pub fn start(
         profile: DeviceProfile,
         packets: PacketWriter,
@@ -102,6 +165,7 @@ impl Net {
         foreground: Arc<Foreground>,
         stats: Arc<Counters>,
         audio_totals: Box<dyn Fn() -> AudioTotals + Send>,
+        data: Option<PathBuf>,
     ) -> Self {
         let choice = usbnet::link_choice();
         if choice != LinkChoice::Auto {
@@ -112,15 +176,19 @@ impl Net {
             let writer = writer.clone();
             Box::new(move || {
                 if let Some(w) = &*lock(&writer)
-                    && w.route == Route::Adb
+                    && w.route != Route::UsbNetwork
                 {
-                    let _ = w.stream.shutdown(Shutdown::Both);
+                    (w.close)();
                 }
             })
         };
         let usbnet = UsbNet::start(choice, foreground, kick);
         let links = usbnet.shared();
         let (tx, events) = mpsc::channel();
+        let pictures = {
+            let tx = tx.clone();
+            pictures::start(move |answer| tx.send(Event::Picture(answer)).is_ok())
+        };
         let shared = writer.clone();
         let requests = Arc::new(Requests::default());
         let asked = requests.clone();
@@ -131,9 +199,30 @@ impl Net {
                 .spawn(move || report_stats(&writer, &stats, &*audio_totals))
                 .expect("spawning the stats thread");
         }
+        let (posts, posted) = mpsc::channel::<Message>();
+        {
+            let writer = writer.clone();
+            thread::Builder::new()
+                .name("openloop-post".into())
+                .spawn(move || {
+                    for message in posted {
+                        write(&writer, &message);
+                    }
+                })
+                .expect("spawning the post thread");
+        }
         thread::Builder::new()
             .name("openloop-net".into())
             .spawn(move || {
+                let mut wifi = data.filter(|_| choice.allows(Route::Wifi)).and_then(|dir| {
+                    match Wifi::start(&dir) {
+                        Ok(wifi) => Some(wifi),
+                        Err(e) => {
+                            log::warn!("no Wi-Fi: {e}");
+                            None
+                        }
+                    }
+                });
                 let mut audio = AudioFeed {
                     packets,
                     playing: None,
@@ -141,7 +230,15 @@ impl Net {
                 let mut unreachable = None;
                 let mut shelf = Shelf::default();
                 loop {
-                    if let Some((stream, route, peer)) = connect(choice, &links, &mut unreachable) {
+                    if let Some(dialled) =
+                        connect(choice, &links, &mut unreachable, wifi.as_mut(), &tx)
+                    {
+                        let Dialled {
+                            conn,
+                            route,
+                            peer,
+                            mac,
+                        } = dialled;
                         // A reopened output can run at another rate; each link reports the
                         // current one.
                         let (audio_sample_rate, audio_channels) = granted.get();
@@ -158,9 +255,13 @@ impl Net {
                             audio: &mut audio,
                             shelf: &mut shelf,
                             requests: &asked,
+                            pictures: &pictures,
                             stats: &stats,
+                            wifi: wifi.as_mut(),
+                            connected: false,
                         };
-                        let served = serve(stream, route, &profile, &mut link);
+                        let served = serve(conn, route, &profile, &mut link);
+                        let connected = link.connected;
                         audio.end(ClientTime(now_ns()));
                         shelf.clear();
                         if tx.send(Event::Library(shelf.snapshot())).is_err() {
@@ -170,7 +271,10 @@ impl Net {
                         if let Some(peer) = peer {
                             links.ended(peer, started.elapsed());
                         }
-                        if served.is_err() && tx.send(Event::Disconnected).is_err() {
+                        if let (Some(wifi), Some(mac)) = (wifi.as_mut(), &mac) {
+                            wifi.ended(mac, &served, started.elapsed(), &tx);
+                        }
+                        if served.is_err() && connected && tx.send(Event::Disconnected).is_err() {
                             return;
                         }
                         *lock(&shared) = None;
@@ -184,6 +288,7 @@ impl Net {
         Self {
             writer,
             requests,
+            posts,
             events,
             _usbnet: usbnet,
         }
@@ -193,6 +298,12 @@ impl Net {
     /// the Mac (at most a ping period away); never blocks.
     pub fn request(&self, request: Request) {
         self.requests.ask(request);
+    }
+
+    /// Has `message` sent by a thread of its own, in the order posted; never blocks, and drops
+    /// it while no link is up. For the wearer's media, which the render thread asks for.
+    pub fn post(&self, message: Message) {
+        let _ = self.posts.send(message);
     }
 
     /// Blocks for at most [`SEND_STALL`] of its own, after waiting out any write the net or the
@@ -226,6 +337,7 @@ fn report_stats(writer: &Slot, counters: &Counters, audio: &dyn Fn() -> AudioTot
             None => 0,
             Some(Route::Adb) => 1,
             Some(Route::UsbNetwork) => 2,
+            Some(Route::Wifi) => 3,
         };
         let stats = reporter.report(now_ns(), counters, audio(), device, route);
         if route != 0 {
@@ -234,16 +346,35 @@ fn report_stats(writer: &Slot, counters: &Counters, audio: &dyn Fn() -> AudioTot
     }
 }
 
-/// USB networking first once the Mac has been found there, then adb, as `choice` allows; the
-/// peer is the one a USB-networking link runs over.
+/// A link as it came up: the USB network it runs over, or the Mac it reached over Wi-Fi.
+struct Dialled {
+    conn: Conn,
+    route: Route,
+    peer: Option<Peer>,
+    mac: Option<Mac>,
+}
+
+/// USB networking first once the Mac has been found there, then adb, then Wi-Fi, as `choice`
+/// allows.
 fn connect(
     choice: LinkChoice,
     links: &Shared,
     unreachable: &mut Option<Peer>,
-) -> Option<(TcpStream, Route, Option<Peer>)> {
+    wifi: Option<&mut Wifi>,
+    events: &Sender<Event>,
+) -> Option<Dialled> {
+    let usb = |stream: io::Result<TcpStream>, route, peer| {
+        let conn = stream.and_then(Conn::tcp).ok()?;
+        Some(Dialled {
+            conn,
+            route,
+            peer,
+            mac: None,
+        })
+    };
     let fallback = choice.allows(Route::Adb);
     if let Some((stream, peer)) = links.take_ready() {
-        return Some((stream, Route::UsbNetwork, Some(peer)));
+        return usb(Ok(stream), Route::UsbNetwork, Some(peer));
     }
     if choice.allows(Route::UsbNetwork)
         && let Some(peer) = links.peer()
@@ -252,7 +383,7 @@ fn connect(
         match usbnet::dial(&peer) {
             Ok(stream) => {
                 *unreachable = None;
-                return Some((stream, Route::UsbNetwork, Some(peer)));
+                return usb(Ok(stream), Route::UsbNetwork, Some(peer));
             }
             Err(e) => {
                 if *unreachable != Some(peer) {
@@ -262,12 +393,146 @@ fn connect(
             }
         }
     }
-    if !fallback {
-        return None;
+    if fallback && let Ok(stream) = TcpStream::connect((Ipv4Addr::LOCALHOST, USB_PORT)) {
+        return usb(Ok(stream), Route::Adb, None);
     }
-    TcpStream::connect((Ipv4Addr::LOCALHOST, USB_PORT))
-        .ok()
-        .map(|stream| (stream, Route::Adb, None))
+    let (conn, mac) = wifi.filter(|_| choice.allows(Route::Wifi))?.dial(events)?;
+    Some(Dialled {
+        conn,
+        route: Route::Wifi,
+        peer: None,
+        mac: Some(mac),
+    })
+}
+
+/// This headset's iroh node and the Macs it knows (docs/ARCHITECTURE.md § Wi-Fi).
+struct Wifi {
+    node: Node,
+    macs: Macs,
+    path: PathBuf,
+    _multicast: Option<MulticastLock>,
+    /// The Macs that failed and were said to, so each is said once until it links up.
+    told: HashSet<[u8; 32]>,
+}
+
+impl Wifi {
+    fn start(dir: &Path) -> io::Result<Wifi> {
+        let secret = openloop_wifi::secret_in(&dir.join("wifi-key"))?;
+        let multicast = MulticastLock::acquire()
+            .inspect_err(|e| {
+                log::warn!(
+                    "no Wi-Fi multicast lock ({e}); a Mac is reached only at the addresses it \
+                     gave over USB"
+                );
+            })
+            .ok();
+        let node = Node::start(Options {
+            secret,
+            port: None,
+            allow: None,
+            advertise: None,
+            discover: true,
+            loopback: false,
+        })?;
+        let path = dir.join("wifi-macs");
+        let macs = Macs::parse(&fs::read_to_string(&path).unwrap_or_default());
+        log::info!("Wi-Fi as {}", node.key());
+        Ok(Wifi {
+            node,
+            macs,
+            path,
+            _multicast: multicast,
+            told: HashSet::new(),
+        })
+    }
+
+    /// Dials the next Mac to try, if any is due.
+    fn dial(&mut self, events: &Sender<Event>) -> Option<(Conn, Mac)> {
+        let now = Instant::now();
+        let advertising: Vec<Mac> = self
+            .node
+            .found()
+            .into_iter()
+            .map(|found| Mac {
+                key: found.key.0,
+                name: found.name,
+                addresses: found.addresses,
+            })
+            .collect();
+        let mac = self.macs.next(&advertising, now)?;
+        match self.node.dial(Key(mac.key), &mac.addresses, DIAL_WITHIN) {
+            Ok(duplex) => Some((Conn::quic(duplex), mac)),
+            Err(e) => {
+                self.failed(&mac, &e, events);
+                None
+            }
+        }
+    }
+
+    fn failed(&mut self, mac: &Mac, error: &io::Error, events: &Sender<Event>) {
+        self.macs.failed(mac.key, Instant::now());
+        let refused = error.kind() == io::ErrorKind::PermissionDenied;
+        if refused {
+            let _ = events.send(Event::Unpaired);
+        }
+        if self.told.insert(mac.key) {
+            if refused {
+                log::warn!(
+                    "{} has not paired this headset: link it up over USB once, or run \
+                     `openloopd wifi pair` there",
+                    mac.label()
+                );
+            } else {
+                log::info!("cannot reach {} over Wi-Fi ({error})", mac.label());
+            }
+        }
+    }
+
+    /// A Wi-Fi link to `mac` that ran `lasted` ended as `served` says.
+    fn ended(
+        &mut self,
+        mac: &Mac,
+        served: &io::Result<()>,
+        lasted: Duration,
+        events: &Sender<Event>,
+    ) {
+        match served {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied || lasted < STEADY => {
+                self.failed(mac, e, events);
+            }
+            _ => {
+                self.macs.linked(&mac.key);
+                self.told.remove(&mac.key);
+            }
+        }
+    }
+
+    /// A Mac told the headset how to reach it over Wi-Fi.
+    fn learned(&mut self, host: WifiHost) {
+        let mac = Mac {
+            key: host.key,
+            addresses: host
+                .addresses
+                .iter()
+                .filter_map(|a| a.parse().ok())
+                .collect(),
+            name: host.name,
+        };
+        let said = format!(
+            "{} is reachable over Wi-Fi at {:?}",
+            mac.label(),
+            mac.addresses
+        );
+        if self.macs.learned(mac) {
+            log::info!("{said}");
+            let partial = self.path.with_extension("partial");
+            let saved = fs::write(&partial, self.macs.text())
+                .and_then(|()| fs::rename(&partial, &self.path));
+            if let Err(e) = saved {
+                log::warn!("cannot keep the Macs this headset knows over Wi-Fi: {e}");
+            }
+        }
+    }
 }
 
 /// The network thread's end of the audio playout.
@@ -305,36 +570,40 @@ impl AudioFeed {
     }
 }
 
-/// What a link's network thread works with besides its socket.
+/// What a link's network thread works with besides its stream.
 struct Link<'a> {
     writer: &'a Slot,
     events: &'a Sender<Event>,
     audio: &'a mut AudioFeed,
     shelf: &'a mut Shelf,
     requests: &'a Requests,
+    /// Decodes the Mac's pictures and hands them on as [`Event::Picture`]s.
+    pictures: &'a Sender<MediaPicture>,
     stats: &'a Counters,
+    wifi: Option<&'a mut Wifi>,
+    /// Set once the Mac has answered, which a Mac refusing a Wi-Fi link never does.
+    connected: bool,
 }
 
-fn serve(
-    stream: TcpStream,
-    route: Route,
-    profile: &DeviceProfile,
-    link: &mut Link<'_>,
-) -> std::io::Result<()> {
+fn serve(conn: Conn, route: Route, profile: &DeviceProfile, link: &mut Link<'_>) -> io::Result<()> {
     let Link {
         writer,
         events,
         audio,
         shelf,
         requests,
+        pictures,
         stats,
+        wifi,
+        connected,
     } = link;
     // App ids belong to a link, so a request left from the last one means nothing on this one.
     requests.take();
-    stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(SILENCE))?;
-    stream.set_write_timeout(Some(SEND_STALL))?;
-    let mut reader = stream.try_clone()?;
+    let Conn {
+        mut reader,
+        writer: mut out,
+        close,
+    } = conn;
     let mut hello = Vec::new();
     encode_framed(
         &Message::ClientHello(ClientHello {
@@ -343,18 +612,23 @@ fn serve(
         }),
         &mut hello,
     );
-    (&stream).write_all(&hello)?;
+    // Over USB this pairs the headset for Wi-Fi; over any route the Mac answers with where it
+    // can be reached over Wi-Fi.
+    if let Some(wifi) = wifi {
+        encode_framed(
+            &Message::PairWifi {
+                key: wifi.node.key().0,
+            },
+            &mut hello,
+        );
+    }
+    out.write_all(&hello)?;
     *lock(writer) = Some(Writer {
-        stream,
+        out,
+        close,
         route,
         scratch: Vec::with_capacity(4 << 10),
     });
-    let _ = events.send(Event::Connected(route));
-    log::info!(
-        "connected to the Mac over {route}; audio {} Hz, {} channels",
-        profile.audio_sample_rate,
-        profile.audio_channels
-    );
 
     let mut decoder = StreamDecoder::default();
     let mut buf = vec![0u8; 256 << 10];
@@ -364,14 +638,23 @@ fn serve(
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if !*connected {
+            *connected = true;
+            let _ = events.send(Event::Connected(route));
+            log::info!(
+                "connected to the Mac over {route}; audio {} Hz, {} channels",
+                profile.audio_sample_rate,
+                profile.audio_channels
+            );
         }
         let arrived = ClientTime(now_ns());
         Counters::add(&stats.bytes_received, n as u64);
         decoder.push(&buf[..n]);
         while let Some(unit) = decoder
             .next_unit()
-            .map_err(|e| std::io::Error::other(format!("{e:?}")))?
+            .map_err(|e| io::Error::other(format!("{e:?}")))?
         {
             // Audio is read in place and copied into a ring slot, allocating nothing.
             let decoded = match AudioPacketRef::decode(unit) {
@@ -411,11 +694,19 @@ fn serve(
                         &mut pong,
                     );
                     if let Some(w) = lock(writer).as_mut() {
-                        w.stream.write_all(&pong)?;
+                        w.out.write_all(&pong)?;
                     }
                 }
                 Message::AudioStart(format) => audio.start(format.stream, arrived),
                 Message::AudioStop { stream } => audio.stop(stream, arrived),
+                Message::MediaPicture(picture) => {
+                    let _ = pictures.send(picture);
+                }
+                Message::WifiHost(host) => {
+                    if let Some(wifi) = wifi.as_mut() {
+                        wifi.learned(host);
+                    }
+                }
                 Message::Library(_) | Message::AppIcon { .. } | Message::AppNotice { .. } => {
                     if let Message::AppNotice { id, text } = &message {
                         log::warn!("the Mac on app {id}: {text}");
@@ -444,7 +735,7 @@ fn serve(
             outgoing.clear();
             encode_framed(&request.message(), &mut outgoing);
             if let Some(w) = lock(writer).as_mut() {
-                w.stream.write_all(&outgoing)?;
+                w.out.write_all(&outgoing)?;
             }
         }
     }

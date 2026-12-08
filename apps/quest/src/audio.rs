@@ -12,6 +12,7 @@ use openloop_protocol::MAX_AUDIO_CHANNELS;
 
 use crate::aaudio::{Callback, Error, Handler, OutputStream};
 use crate::net::now_ns;
+use crate::scope::Scope;
 
 /// Stereo: the Mac captures a stereo mixdown.
 const CHANNELS: i32 = 2;
@@ -50,7 +51,8 @@ pub struct Audio {
 
 impl Audio {
     /// Returns once the first open has finished, so the device profile can carry its result.
-    pub fn start(playout: Playout) -> Self {
+    /// What plays is also written to `scope`.
+    pub fn start(playout: Playout, scope: Arc<Scope>) -> Self {
         let granted = Arc::new(Granted::default());
         let underruns = Arc::new(AtomicU64::new(0));
         let quit = Arc::new(AtomicBool::new(false));
@@ -59,7 +61,7 @@ impl Audio {
         // The stream is not Send, so it is opened and dropped on its owner's thread.
         let owner = thread::Builder::new()
             .name("openloop-audio".into())
-            .spawn(move || Owner::new(playout, shared, counted).run(&stop, &opened))
+            .spawn(move || Owner::new(playout, scope, shared, counted).run(&stop, &opened))
             .map_err(|e| log::error!("audio thread: {e}"))
             .ok();
         if owner.is_some() && first.recv_timeout(FIRST_OPEN).is_err() {
@@ -94,6 +96,7 @@ impl Drop for Audio {
 
 struct Render {
     playout: Playout,
+    scope: Arc<Scope>,
     /// The stream's last error, 0 for none; the owner closes and reopens the stream.
     error: AtomicI32,
     owner: Thread,
@@ -117,6 +120,7 @@ impl Handler for Render {
                 buffer_frames: stream.buffer_size(),
             },
         );
+        self.scope.write(out, stream.channels());
     }
 
     fn error(&self, error: Error) {
@@ -131,11 +135,12 @@ struct Output {
 }
 
 impl Output {
-    fn open(playout: &Playout) -> Result<Self, Error> {
+    fn open(playout: &Playout, scope: &Arc<Scope>) -> Result<Self, Error> {
         let stream = OutputStream::open(
             CHANNELS,
             Render {
                 playout: playout.clone(),
+                scope: scope.clone(),
                 error: AtomicI32::new(0),
                 owner: thread::current(),
             },
@@ -169,6 +174,7 @@ fn xruns(output: &Output) -> u64 {
 
 struct Owner {
     playout: Playout,
+    scope: Arc<Scope>,
     granted: Arc<Granted>,
     underruns: Arc<AtomicU64>,
     /// Underruns of the outputs closed before the current one.
@@ -180,10 +186,16 @@ struct Owner {
 }
 
 impl Owner {
-    fn new(playout: Playout, granted: Arc<Granted>, underruns: Arc<AtomicU64>) -> Self {
+    fn new(
+        playout: Playout,
+        scope: Arc<Scope>,
+        granted: Arc<Granted>,
+        underruns: Arc<AtomicU64>,
+    ) -> Self {
         let now = Instant::now();
         Self {
             playout,
+            scope,
             granted,
             underruns,
             earlier_underruns: 0,
@@ -231,7 +243,7 @@ impl Owner {
     }
 
     fn open(&mut self, now: Instant) {
-        match Output::open(&self.playout) {
+        match Output::open(&self.playout, &self.scope) {
             Ok(output) => {
                 let stream = &output.stream;
                 let rate = u32::try_from(stream.sample_rate()).unwrap_or(0);

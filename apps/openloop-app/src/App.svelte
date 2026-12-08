@@ -122,7 +122,9 @@
       saved.adb !== live.adb ||
       saved.usb_network !== live.usb_network ||
       saved.usb_port !== live.usb_port ||
-      (saved.ncm_interface ?? null) !== (live.ncm_interface ?? null)
+      (saved.ncm_interface ?? null) !== (live.ncm_interface ?? null) ||
+      saved.wifi !== live.wifi ||
+      saved.wifi_port !== live.wifi_port
     )
       found.connection = pendingTone;
     if (saved.audio !== live.audio || saved.play_on_mac !== live.play_on_mac) found.audio = pendingTone;

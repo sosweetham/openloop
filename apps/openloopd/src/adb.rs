@@ -43,13 +43,19 @@ pub trait Tool: Send + 'static {
 pub struct Binary(pub PathBuf);
 
 impl Binary {
-    /// `$ANDROID_HOME`, `$ANDROID_SDK_ROOT` or `~/Library/Android/sdk`, then `PATH`.
+    /// `$ANDROID_HOME`, `$ANDROID_SDK_ROOT` or Android Studio's SDK (`~/Library/Android/sdk` on
+    /// macOS, `~/Android/Sdk` elsewhere), then `PATH`.
     pub fn find() -> Option<Binary> {
+        let studio_sdk = if cfg!(target_os = "macos") {
+            "Library/Android/sdk"
+        } else {
+            "Android/Sdk"
+        };
         let sdk_roots = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
             .iter()
             .filter_map(std::env::var_os)
             .map(PathBuf::from)
-            .chain(std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Android/sdk")));
+            .chain(std::env::var_os("HOME").map(|h| PathBuf::from(h).join(studio_sdk)));
         let in_sdk = sdk_roots.map(|root| root.join("platform-tools/adb"));
         let on_path = std::env::var_os("PATH")
             .map(|p| {

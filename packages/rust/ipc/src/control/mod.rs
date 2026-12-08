@@ -1,33 +1,73 @@
-//! The NSXPC control plane: setup calls between the runtime and `openloopd`, never one per frame
-//! (docs/ARCHITECTURE.md § Runtime ↔ openloopd). The protocol itself is objc/OpenLoopIPC.m.
+//! The control plane: setup calls between the runtime and `openloopd`, never one per frame
+//! (docs/ARCHITECTURE.md § Runtime ↔ openloopd). On macOS it is NSXPC, the protocol itself
+//! objc/OpenLoopIPC.m; on Linux a Unix socket of this crate's own (`unix`).
 
+#[cfg(target_os = "macos")]
 mod client;
+#[cfg(target_os = "macos")]
 mod encoding;
+#[cfg(target_os = "macos")]
 mod server;
+#[cfg(target_os = "linux")]
+mod unix;
 
-pub use client::{CallError, Client, ConnectOptions, NewSession};
-pub use server::{Listener, Service, SessionGrant, SwapchainGrant};
+#[cfg(target_os = "macos")]
+pub use client::Client;
+#[cfg(target_os = "macos")]
+pub use server::Listener;
+#[cfg(target_os = "linux")]
+pub use unix::{Client, Listener};
 
+use std::error::Error;
+use std::fmt;
+use std::time::Duration;
+
+#[cfg(target_os = "macos")]
 use objc2::encode::{Encode, Encoding};
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2::runtime::{AnyClass, AnyProtocol, NSObjectProtocol, Sel};
+#[cfg(target_os = "macos")]
 use objc2::{ClassType, class, msg_send, sel};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSSet, NSXPCConnection, NSXPCInterface};
-use objc2_metal::MTLSharedTextureHandle;
+#[cfg(target_os = "macos")]
+use objc2_metal::{MTLSharedEventHandle, MTLSharedTextureHandle};
 
+use crate::IPC_VERSION;
 use crate::records::HeadsetInfo;
+use crate::region::{RegionError, RegionHandle, SessionRegion};
+#[cfg(target_os = "macos")]
 use crate::xpc::{self, xpc_type_t};
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     // objc/OpenLoopIPC.m.
     fn openloop_ipc_openloopd_service() -> *const AnyProtocol;
 }
 
 /// `OpenLoopdService`, with the extended method encodings only clang emits.
+#[cfg(target_os = "macos")]
 pub fn protocol() -> &'static AnyProtocol {
     // SAFETY: the accessor returns a protocol compiled into this binary, alive forever.
     unsafe { &*openloop_ipc_openloopd_service() }
 }
+
+/// A GPU event both processes signal and wait on (R2 S3).
+#[cfg(target_os = "macos")]
+pub type SharedEvent = Retained<MTLSharedEventHandle>;
+/// No GPU work crosses processes on Linux yet: the app composites and encodes, as before S3.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub enum SharedEvent {}
+
+/// A swapchain image both processes use (R2 S3).
+#[cfg(target_os = "macos")]
+pub type SharedImage = Retained<MTLSharedTextureHandle>;
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub enum SharedImage {}
 
 /// The first argument of every reply.
 #[repr(u32)]
@@ -104,6 +144,7 @@ pub struct SwapchainDesc {
 pub struct AuditToken(pub [u32; 8]);
 
 // SAFETY: `typedef struct { unsigned int val[8]; } audit_token_t`.
+#[cfg(target_os = "macos")]
 unsafe impl Encode for AuditToken {
     const ENCODING: Encoding = Encoding::Struct("?", &[Encoding::Array(8, &u32::ENCODING)]);
 }
@@ -116,15 +157,132 @@ impl AuditToken {
 }
 
 /// Who is on the other end of a connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Peer {
     /// May be reused once the peer exits (`<xpc/connection.h>`); prefer `audit_token`.
     pub pid: i32,
     pub euid: u32,
-    /// `None` if this macOS lacks NSXPCConnection's private `auditToken` accessor.
+    /// `None` if this macOS lacks NSXPCConnection's private `auditToken` accessor, and always on
+    /// Linux, where the connection itself outlives no peer.
     pub audit_token: Option<AuditToken>,
 }
 
+/// What `openloopd` implements. Calls arrive on each connection's own serial queue, never on a
+/// real-time thread, and only after that connection's `hello` succeeded (except `hello`).
+pub trait Service: Send + Sync + 'static {
+    fn hello(&self, peer: &Peer, hello: &Hello) -> Result<Welcome, Status>;
+    fn headset(&self, peer: &Peer) -> Result<HeadsetInfo, Status>;
+    fn create_session(&self, peer: &Peer) -> Result<SessionGrant, Status>;
+    fn begin_session(&self, peer: &Peer, session: u64) -> Status;
+    fn end_session(&self, peer: &Peer, session: u64) -> Status;
+    fn destroy_session(&self, peer: &Peer, session: u64) -> Status;
+
+    fn create_swapchain(
+        &self,
+        _peer: &Peer,
+        _session: u64,
+        _desc: &SwapchainDesc,
+    ) -> Result<SwapchainGrant, Status> {
+        Err(Status::Unsupported)
+    }
+
+    fn destroy_swapchain(&self, _peer: &Peer, _session: u64, _swapchain: u64) -> Status {
+        Status::Unsupported
+    }
+
+    /// The connection is gone, whether the app exited, crashed or closed it; called once.
+    /// Anything the peer's GPU work might still wait on must be signalled from here.
+    fn disconnected(&self, peer: &Peer);
+}
+
+pub struct SessionGrant {
+    pub session: u64,
+    /// From [`crate::SessionRegion::share`].
+    pub region: RegionHandle,
+    pub app_ready: Option<SharedEvent>,
+    pub compositor_done: Option<SharedEvent>,
+}
+
+pub struct SwapchainGrant {
+    pub swapchain: u64,
+    pub images: Vec<SharedImage>,
+}
+
+pub struct ConnectOptions {
+    /// openloopd must satisfy this code-signing requirement (csreq(1) syntax) before any message
+    /// is exchanged. It must parse: Foundation raises on a malformed one. macOS only: on Linux the
+    /// socket's folder and the peer's uid are the check.
+    pub code_signing_requirement: Option<String>,
+    /// How long one call waits for `openloopd`: neither transport times out a call to a peer that
+    /// is alive but stuck.
+    pub timeout: Duration,
+    /// `openloopd` exited or crashed; the next call relaunches it through launchd, or on Linux
+    /// connects again to whatever systemd started.
+    pub on_interrupted: Option<Box<dyn Fn() + Send + Sync>>,
+    /// The connection is over for good: the service does not exist, or it was invalidated.
+    pub on_invalidated: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl Default for ConnectOptions {
+    fn default() -> Self {
+        ConnectOptions {
+            code_signing_requirement: None,
+            timeout: Duration::from_secs(2),
+            on_interrupted: None,
+            on_invalidated: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum CallError {
+    /// `openloopd` answered no.
+    Refused(Status),
+    Version {
+        openloopd: u32,
+    },
+    /// NSXPC's error: 4097 interrupted, 4099 invalid (no such service, or invalidated), 4102
+    /// the code-signing requirement failed (`FoundationErrors.h`). On Linux, the errno.
+    Connection {
+        code: isize,
+        description: String,
+    },
+    TimedOut,
+    /// `openloopd` answered with something this build cannot use.
+    BadReply(&'static str),
+    Region(RegionError),
+}
+
+impl fmt::Display for CallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(status) => write!(f, "openloopd refused: {status:?}"),
+            Self::Version { openloopd } => {
+                write!(
+                    f,
+                    "openloopd speaks IPC version {openloopd}, this runtime {IPC_VERSION}"
+                )
+            }
+            Self::Connection { code, description } => {
+                write!(f, "connection to openloopd failed ({code}): {description}")
+            }
+            Self::TimedOut => write!(f, "openloopd did not answer in time"),
+            Self::BadReply(what) => write!(f, "openloopd sent a bad reply: {what}"),
+            Self::Region(error) => write!(f, "the session region is unusable: {error}"),
+        }
+    }
+}
+
+impl Error for CallError {}
+
+pub struct NewSession {
+    pub session: u64,
+    pub region: SessionRegion,
+    pub app_ready: Option<SharedEvent>,
+    pub compositor_done: Option<SharedEvent>,
+}
+
+#[cfg(target_os = "macos")]
 impl Peer {
     pub(crate) fn of(connection: &NSXPCConnection) -> Peer {
         let audit_token = connection.respondsToSelector(sel!(auditToken)).then(|| {
@@ -141,6 +299,7 @@ impl Peer {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn interface() -> Retained<NSXPCInterface> {
     // SAFETY: the protocol carries clang's extended encodings, which NSXPCInterface requires.
     let interface = unsafe { NSXPCInterface::interfaceWithProtocol(protocol()) };
@@ -164,6 +323,7 @@ pub(crate) fn interface() -> Retained<NSXPCInterface> {
     interface
 }
 
+#[cfg(target_os = "macos")]
 /// `-[NSXPCInterface setXPCType:forSelector:argumentIndex:ofReply:]` (macOS 10.15), which
 /// objc2-foundation does not bind because it takes an `xpc_type_t`. Without it NSXPC refuses to
 /// decode the argument.
@@ -187,15 +347,17 @@ fn set_xpc_type(
 }
 
 /// An `xpc_type_t` as Foundation declares it, `const struct _xpc_type_s *`.
+#[cfg(target_os = "macos")]
 #[repr(transparent)]
 struct XpcTypeArg(xpc_type_t);
 
 // SAFETY: a pointer, encoded as the method's own declaration.
+#[cfg(target_os = "macos")]
 unsafe impl Encode for XpcTypeArg {
     const ENCODING: Encoding = Encoding::Pointer(&Encoding::Struct("_xpc_type_s", &[]));
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use std::sync::Arc;
     use std::time::Duration;

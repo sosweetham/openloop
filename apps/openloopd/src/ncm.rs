@@ -1,7 +1,7 @@
-//! Finds the Mac's end of the headset's USB network: the interface macOS's CDC-NCM driver makes
-//! for a Quest that asked for USB networking, and this Mac's link-local address on it
+//! Finds the host's end of the headset's USB network: the interface the CDC-NCM driver makes for
+//! a Quest that asked for USB networking, and this host's link-local address on it
 //! (docs/ARCHITECTURE.md § Transports). A Quest is told from other USB Ethernet by the
-//! `idVendor` of the USB device under the interface in the I/O Registry.
+//! `idVendor` of the USB device under the interface (`usb`).
 
 use std::collections::HashMap;
 use std::ffi::CStr;
@@ -52,8 +52,14 @@ fn link_local(candidate: &Candidate) -> Option<Scoped> {
     })
 }
 
+/// Where a Quest's USB network can appear: an Ethernet interface (`en*`) on macOS; on Linux any
+/// interface, which the kernel or udev may name `usb0`, `enp0s20f0u2` or `enx…`.
+fn may_be_quest(name: &str) -> bool {
+    !cfg!(target_os = "macos") || name.starts_with("en")
+}
+
 /// The first running link-local address on a Quest's interface: the interface named `forced`,
-/// whatever it is, or else an Ethernet one (`en*`) that `is_quest` accepts.
+/// whatever it is, or else one `may_be_quest` that `is_quest` accepts.
 pub fn pick(
     candidates: &[Candidate],
     forced: Option<&str>,
@@ -66,7 +72,7 @@ pub fn pick(
         let scoped = link_local(c)?;
         let ours = match forced {
             Some(name) => c.name == name,
-            None => c.name.starts_with("en") && is_quest(&c.name, c.index),
+            None => may_be_quest(&c.name) && is_quest(&c.name, c.index),
         };
         ours.then(|| (c.name.clone(), scoped))
     })
@@ -238,6 +244,31 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_quests_running_link_local_address_is_picked() {
+        let mut down = candidate("enp0s20f0u1", 15, "fe80::1:2", 15);
+        down.running = false;
+        let candidates = [
+            candidate("lo", 1, "::1", 0),
+            candidate("wlan0", 3, "fe80::3", 3),
+            down,
+            candidate("enp0s20f0u2", 16, "2001:db8::7", 0),
+            candidate("enp0s20f0u2", 16, "fe80::aa:bb", 16),
+        ];
+        let mut asked = Vec::new();
+        let picked = pick(&candidates, None, |name, index| {
+            asked.push((name.to_owned(), index));
+            name == "enp0s20f0u2"
+        });
+        assert_eq!(
+            picked,
+            Some(("enp0s20f0u2".into(), scoped("fe80::aa:bb", 16)))
+        );
+        assert_eq!(asked, [("wlan0".into(), 3), ("enp0s20f0u2".into(), 16)]);
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn only_a_quests_running_link_local_ethernet_address_is_picked() {
         let mut down = candidate("en15", 15, "fe80::1:2", 15);
@@ -312,6 +343,7 @@ mod tests {
         assert_eq!(asked, 2, "a new index is a new interface");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_forced_loopback_is_found_with_its_scope() {
         let mut interfaces = QuestInterfaces::new(Some("lo0".into()));

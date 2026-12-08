@@ -11,54 +11,10 @@ use objc2_foundation::{
     NSArray, NSData, NSString, NSXPCConnection, NSXPCListener, NSXPCListenerDelegate,
     NSXPCListenerEndpoint,
 };
-use objc2_metal::{MTLSharedEventHandle, MTLSharedTextureHandle};
 
 use super::encoding::{HeadsetBlock, HelloBlock, SessionBlock, StatusBlock, SwapchainBlock};
-use super::{Hello, Peer, Status, SwapchainDesc, Welcome, interface};
-use crate::records::HeadsetInfo;
-use crate::xpc::XpcObject;
+use super::{Hello, Peer, Service, Status, SwapchainDesc, interface};
 use crate::{IPC_VERSION, Pod};
-
-/// What `openloopd` implements. Calls arrive on each connection's own serial queue, never on a
-/// real-time thread, and only after that connection's `hello` succeeded (except `hello`).
-pub trait Service: Send + Sync + 'static {
-    fn hello(&self, peer: &Peer, hello: &Hello) -> Result<Welcome, Status>;
-    fn headset(&self, peer: &Peer) -> Result<HeadsetInfo, Status>;
-    fn create_session(&self, peer: &Peer) -> Result<SessionGrant, Status>;
-    fn begin_session(&self, peer: &Peer, session: u64) -> Status;
-    fn end_session(&self, peer: &Peer, session: u64) -> Status;
-    fn destroy_session(&self, peer: &Peer, session: u64) -> Status;
-
-    fn create_swapchain(
-        &self,
-        _peer: &Peer,
-        _session: u64,
-        _desc: &SwapchainDesc,
-    ) -> Result<SwapchainGrant, Status> {
-        Err(Status::Unsupported)
-    }
-
-    fn destroy_swapchain(&self, _peer: &Peer, _session: u64, _swapchain: u64) -> Status {
-        Status::Unsupported
-    }
-
-    /// The connection is gone, whether the app exited, crashed or closed it; called once.
-    /// Anything the peer's GPU work might still wait on must be signalled from here.
-    fn disconnected(&self, peer: &Peer);
-}
-
-pub struct SessionGrant {
-    pub session: u64,
-    /// From [`crate::SessionRegion::to_xpc`].
-    pub region: XpcObject,
-    pub app_ready: Option<Retained<MTLSharedEventHandle>>,
-    pub compositor_done: Option<Retained<MTLSharedEventHandle>>,
-}
-
-pub struct SwapchainGrant {
-    pub swapchain: u64,
-    pub images: Vec<Retained<MTLSharedTextureHandle>>,
-}
 
 /// Accepts connections from processes of this user only, and serves each with `service`.
 /// Invalidated on drop.

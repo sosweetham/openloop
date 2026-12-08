@@ -187,6 +187,7 @@ impl Sink {
                     frame_index: meta.index,
                     display_mac_ns: meta.display_time_ns,
                     encoded_mac_ns: now_ns(),
+                    submitted_mac_ns: meta.submitted_ns,
                     views: meta.views.map(|v| shared::record_view(&v)),
                     width: video.0,
                     height: video.1,

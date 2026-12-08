@@ -1,8 +1,6 @@
 //! The runtime's side: one connection to `openloopd`, and calls that wait at most a timeout.
 
-use std::error::Error;
 use std::ffi::c_void;
-use std::fmt;
 use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -15,15 +13,17 @@ use objc2_foundation::{
     NSArray, NSData, NSError, NSString, NSXPCConnection, NSXPCConnectionOptions,
     NSXPCListenerEndpoint,
 };
-use objc2_metal::{MTLSharedEventHandle, MTLSharedTextureHandle};
+use objc2_metal::MTLSharedTextureHandle;
 
 use super::encoding::{
     HeadsetBlock, HeadsetReply, HelloBlock, HelloReply, SessionBlock, SessionReply, StatusBlock,
     StatusReply, SwapchainBlock, SwapchainReply,
 };
-use super::{Peer, Status, SwapchainDesc, Welcome, interface};
+use super::{
+    CallError, ConnectOptions, NewSession, Peer, Status, SwapchainDesc, Welcome, interface,
+};
 use crate::records::HeadsetInfo;
-use crate::region::{RegionError, SessionRegion};
+use crate::region::SessionRegion;
 use crate::xpc::XpcObject;
 use crate::{IPC_VERSION, Pod};
 
@@ -40,78 +40,6 @@ macro_rules! send {
         // SAFETY: the caller passes the selector's own argument types.
         unsafe { send(proxy, $sel $(, $argument)*) }
     }};
-}
-
-pub struct ConnectOptions {
-    /// openloopd must satisfy this code-signing requirement (csreq(1) syntax) before any message
-    /// is exchanged. It must parse: Foundation raises on a malformed one.
-    pub code_signing_requirement: Option<String>,
-    /// How long one call waits for `openloopd`: NSXPC itself never times out a call to a peer
-    /// that is alive but stuck.
-    pub timeout: Duration,
-    /// `openloopd` exited or crashed; the next call relaunches it through launchd.
-    pub on_interrupted: Option<Box<dyn Fn() + Send + Sync>>,
-    /// The connection is over for good: the service does not exist, or it was invalidated.
-    pub on_invalidated: Option<Box<dyn Fn() + Send + Sync>>,
-}
-
-impl Default for ConnectOptions {
-    fn default() -> Self {
-        ConnectOptions {
-            code_signing_requirement: None,
-            timeout: Duration::from_secs(2),
-            on_interrupted: None,
-            on_invalidated: None,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub enum CallError {
-    /// `openloopd` answered no.
-    Refused(Status),
-    Version {
-        openloopd: u32,
-    },
-    /// NSXPC's error: 4097 interrupted, 4099 invalid (no such service, or invalidated), 4102
-    /// the code-signing requirement failed (`FoundationErrors.h`).
-    Connection {
-        code: isize,
-        description: String,
-    },
-    TimedOut,
-    /// `openloopd` answered with something this build cannot use.
-    BadReply(&'static str),
-    Region(RegionError),
-}
-
-impl fmt::Display for CallError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Refused(status) => write!(f, "openloopd refused: {status:?}"),
-            Self::Version { openloopd } => {
-                write!(
-                    f,
-                    "openloopd speaks IPC version {openloopd}, this runtime {IPC_VERSION}"
-                )
-            }
-            Self::Connection { code, description } => {
-                write!(f, "connection to openloopd failed ({code}): {description}")
-            }
-            Self::TimedOut => write!(f, "openloopd did not answer in time"),
-            Self::BadReply(what) => write!(f, "openloopd sent a bad reply: {what}"),
-            Self::Region(error) => write!(f, "the session region is unusable: {error}"),
-        }
-    }
-}
-
-impl Error for CallError {}
-
-pub struct NewSession {
-    pub session: u64,
-    pub region: SessionRegion,
-    pub app_ready: Option<Retained<MTLSharedEventHandle>>,
-    pub compositor_done: Option<Retained<MTLSharedEventHandle>>,
 }
 
 /// Invalidated on drop, as NSXPCConnection requires before it is deallocated.

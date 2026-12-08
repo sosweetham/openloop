@@ -1,7 +1,7 @@
 # OpenLoop — Architecture
 
 OpenLoop is an OpenXR runtime for macOS whose display and tracking hardware is a Meta
-Quest 3 reached over USB-C, and later Wi-Fi (R5). Apps link the Khronos loader as usual; the
+Quest 3 reached over USB-C or Wi-Fi ([Wi-Fi](#wi-fi); tuned for apps' streams in R5). Apps link the Khronos loader as usual; the
 loader finds OpenLoop through its runtime manifest.
 
 This page is the design that R2 completes; [`ROADMAP.md`](ROADMAP.md) § R2 stages the move and
@@ -23,7 +23,8 @@ This page is the design that R2 completes; [`ROADMAP.md`](ROADMAP.md) § R2 stag
  openloopd (per-user launchd agent)
    headset link · USB networking or adb tunnel · clock sync · tracking · frame pacing
    Metal compositor → VideoToolbox HEVC · Core Audio process tap
-   transports: USB | Wi-Fi (UDP)
+   media service: the wearer's folders, pictures, movies and songs
+   transports: USB (TCP) | Wi-Fi (QUIC between iroh nodes)
    │
    ▼  video, audio, haptics           ▲ poses, input, display timing
  Quest client (native Android app, OpenXR on the headset)
@@ -106,6 +107,18 @@ identifier, signed by the team the runtime was built for, `OPENLOOP_TEAM_ID`, wh
 `scripts/signing.sh` reads from the signing certificate): any process of the user's can
 register a Mach service name, but not sign as `openloopd`. A build without a team checks the
 identifier alone.
+
+**On Linux.** The control plane is a `SOCK_SEQPACKET` Unix socket in `$XDG_RUNTIME_DIR/openloop`, or
+`/tmp/openloop-<uid>` when `XDG_RUNTIME_DIR` is unset or empty, a folder only its user can enter,
+named by `--service` (or given as a path), one request or reply to a packet. The listener holds a
+`flock` on `<socket path>.lock` beside it while the daemon runs, so two daemons never take the same
+socket; the lock file stays after exit, which is harmless. Each end checks the
+other's uid with `SO_PEERCRED`, which stands in for the code-signing requirement. The session region
+is a memfd passed with `SCM_RIGHTS`, a waiting thread sleeps on a word in it with `futex(2)`, and
+`XrTime` is `CLOCK_MONOTONIC`. systemd runs `openloopd` as the user service `openloopd.service`,
+which `scripts/openloopd.sh install` sets up, started with the graphical session so the apps it
+launches find the display. The runtime is macOS only for now, with no Vulkan swapchains, compositor
+or encoder, so on Linux `openloopd` links the headset and serves it everything but an app's stream.
 
 ## Control API
 
@@ -469,6 +482,284 @@ runs `audio-permission --prompt-answered`. `--audio off` (`OPENLOOP_AUDIO=off` a
 the sound on the Mac; `--audio synthetic` sends a 440 Hz tone for every app, which is what the
 tests use.
 
+## Media
+
+`openloopd` serves the wearer's own media to the headset over any route: folders listed one at
+a time, pictures of photos, movies and songs, and movies and songs played
+(`apps/openloopd/src/media/`). One thread answers the headset, two make pictures, and each
+playback has its own.
+
+- **Places.** `BrowseMedia` with an empty path lists the places: the home folder, those of its
+  well-known folders that exist (Pictures, Videos, Movies, Music, Downloads), and the removable
+  drives as they are mounted (`/Volumes` on macOS; `/run/media/<user>` and `/media/<user>` on
+  Linux; `OPENLOOP_MEDIA_MOUNTS` names others). Every path is resolved, links included, and
+  refused unless it lies under a place. Hidden entries and system folders are never listed or
+  opened, and a listing holds only folders and media, in natural order, at most 20 000 entries.
+- **Media is only ever read.** Every file is opened `O_RDONLY | O_CLOEXEC`, and on Linux
+  `O_NOATIME`, so browsing and playing leave a drive's access times as they were; macOS has no
+  `O_NOATIME`. The kernel grants `O_NOATIME` only to a file's owner: a drive's file of another owner
+  is not opened at all, and the home folder's few such files are opened without it, so reading them
+  can move their access times. `ffprobe` and `ffmpeg` get a file only as their standard input, with
+  `-protocol_whitelist fd`, so a playlist or a reference inside a file cannot lead them to another
+  path. What OpenLoop makes of the media goes to its own cache (`OPENLOOP_MEDIA_CACHE`, else
+  `~/Library/Caches/OpenLoop/media` on macOS, `$XDG_CACHE_HOME/openloop/media` when that is
+  absolute, or `~/.cache/openloop/media`), at most 512 MB, never beside the media.
+- **Pictures.** `FetchPicture` is answered with a JPEG at most `size` pixels on a side: a photo
+  itself; a movie's poster beside it (`<movie>-poster.jpg` and the like, or a folder's
+  `poster.jpg`), else a frame 15% in and at most five minutes; a song's own album art, else its
+  folder's (`cover.jpg`, `folder.jpg`, ...). Past 64 waiting requests the oldest, long scrolled
+  away, are dropped.
+- **Playback.** `PlayMedia` starts a playback session, which replaces any other. `ffprobe`
+  picks its streams; `ffmpeg` copies video the headset decodes as it is (progressive 8-bit 4:2:0
+  H.264 of the Baseline, Main or High profile up to 4K, or progressive 8- or 10-bit 4:2:0 HEVC
+  Main or Main 10 up to 8K, when the headset says it decodes HEVC) and converts anything else to
+  H.264 (on the GPU where it can), decodes the sound to 16-bit PCM at the sample rate and channel
+  count the headset's profile gives (with no sound sent when it gives none), and writes
+  Matroska to a pipe that the session's thread reads. Video goes as `MediaFrame`s, Annex-B access
+  units cut into 256 KB pieces so that sound and clock pings are not held up behind a keyframe.
+  Sound goes as an ordinary audio stream (ids from 0x8000) that holds the headset's sound while
+  it plays, the apps' waiting. `MediaClock` says which media time is shown at which client time:
+  at every start, seek, pause and resume and about once a second. Text subtitles go as
+  `MediaCue`s, picture subtitles as `MediaImageCue`s (below). Each start and seek is a segment: a fresh
+  `ffmpeg` run from that position, starting at a keyframe. Pausing only stops reading, which
+  holds `ffmpeg` where it is. A song is followed by the rest of its folder's. `ControlMedia`
+  pauses, resumes, seeks, skips and stops, and `MediaEnded` ends the session, with a note when it
+  did not just end. A link going down stops whatever plays.
+- **Tracks** (`tracks.rs`, `sidecar.rs`, `pgs.rs`, `vobsub.rs`). A movie's sounds and subtitles,
+  and the subtitle files beside it (`<movie>*.srt`, `.ass`, `.ssa`, `.vtt`, `.sup`, `.idx` with
+  its `.sub`, and those in a `Subs` or `Subtitles` folder next to it, ids from 1 000 000), go to
+  the headset as `MediaTracks` after its first `MediaStarted`, with what plays. `PlayMedia`
+  carries the wearer's `MediaPrefs`: their languages (the headset's system languages, ISO 639-2/B;
+  B, T and two-letter codes are one language), when subtitles show by themselves (foreign speech,
+  always, forced only, never), the sound's mix, and the file's last choice. Sound is the best in
+  the earliest of those languages: the default, the original, the better codec, more channels.
+  Sound the wearer reads takes only forced captions: a forced track in its language, or else the
+  main picture track shown forced-only, since Blu-rays mark those captions inside it; other sound
+  takes whole subtitles in the wearer's first language that has them, plain before SDH and
+  commentary; sound in no known language takes the track the file marks. `ChooseTracks` changes
+  any of it: a new sound or mix starts a new segment where the movie is (pausing as it was), and
+  subtitles `ffmpeg` already sends or the Mac read from a file switch in place. A choice the
+  movie cannot play (an unknown id, DVB or XSUB subtitles, which are listed but unsupported) keeps
+  what plays and says why in the echo's note. Surround sound is mixed down to stereo as the disc
+  authored it (`-downmix stereo` for TrueHD, AC-3, E-AC-3 and DTS, with `-drc_scale 0`, 1 for the
+  Night mix), raised to the matrix's level (decoders scale their mix down so it cannot clip:
+  +7.4 dB for (E-)AC-3, +5.3 for TrueHD, +0.9 for DTS, measured on five UHD films) so a change of
+  track keeps the loudness; where a decoder gives other than two channels the segment is made
+  again with a fixed matrix (centre -3 dB, surrounds -6 dB, LFE -10 dB). Either way a limiter at
+  -1 dBFS takes the peaks. Night compresses; Clear dialogue keeps the centre whole. Picture subtitles
+  (PGS, VobSub) are copied out by `ffmpeg` and decoded on the Mac, as `ffmpeg` cannot send a
+  subtitle's picture down a pipe, into a palette of at most 256 straight-alpha colours and
+  (count, index) runs per rectangle, at most 2 MB a cue; each shows until the next. A file beside
+  the movie is read whole when the movie starts, through the places like every other read.
+- **The headset's side** (`apps/quest/src/media.rs`, `screen.rs`, `hall.rs` and the menu's Files,
+  Playing and Settings pages; `cinema.rs`, `movie.rs`, `visualizer.rs` and `theatre.rs` on
+  Android). The menu's Files page lists a folder
+  ten entries at a time, opening in the home folder, and asks for the thumbnails of the page on
+  show and the next, at most 12 at a time; JPEGs are decoded on a thread of their own, never the
+  network's or the render thread's, and what the menu asks for is written by another, so the
+  render thread never waits on the link. Photos and movies go on a screen of their own, which the
+  menu opens below; a photo stays up while the next one comes. The wearer picks its size, its curve
+  and a theatre around it on the Playing page of a movie or on the Settings page, or sizes it with
+  the thumbstick, and the headset keeps the choice in the app's storage (`screen`, by name, written
+  off the render thread). The Playing page's "Audio & subtitles" pill opens a movie's Tracks page
+  (sounds and subtitles side by side, five rows a page, Off, forced-only, the mix and when
+  subtitles show), and its Quality pill the Quality page (see Quality below); both keep the
+  Playing tab lit. The headset keeps each file's last choice of tracks, the policy and the mix in
+  `media-choices`, and the Quality page's settings in `media-quality`. A picture subtitle is a layer of
+  its own over its place on the picture (`caption_image.rs`), its canvas mapped onto the picture
+  where the canvas letterboxes it and moved 3% inside the picture when authored in the bars. Five sizes run from Small, 1.6 m wide at 2 m, to Cinema, 10 m wide at
+  7 m: a larger screen also stands further away, so it grows in the eye by less than it grows (44°
+  to 71° across) and the eyes converge less on it. Its middle stays just below the eyes. Four curves
+  run from Flat, a quad layer, to Wrap, a cylinder layer (XR_KHR_composition_layer_cylinder)
+  centred on the eyes; in between the cylinder's radius is the distance over 0.35 or 0.7. The
+  picture keeps its width as the arc, and the screen's middle stays where it was. Without cylinder
+  layers the screen is always flat. A movie's pieces are put back together into access units, which MediaCodec
+  decodes into an `AImageReader`; each picture is held until the media clock comes to it and only
+  then released to the reader, so the reader's newest image is the one to show. Each picture is
+  given a display frame: the one the last picture shown went to plus the frames between their
+  times, unless that is more than three quarters of a frame from its own time, when it takes the
+  frame nearest its time ([`pace_on`](../apps/quest/src/media.rs), from the display time and
+  period the render thread publishes as it takes a picture). A picture whose time lies near a
+  frame's edge so keeps the cadence rather than flipping between two frames: 23.976 fps is 3:3
+  at 72 Hz with a 4 about every 13.9 s, 4-4-4-3 at 90 Hz and 5:5 at 120 Hz, with nothing
+  skipped. Of several due at once only the newest is shown. Until the render thread has
+  published a frame, a picture is released half a display frame before its measured lead. Pictures that come
+  before their segment's first clock are the run-up from the keyframe, and are let go as they
+  come so that the decoder never runs out of buffers. At most two decoded pictures are held for
+  their time, and the decoder is given only as many units as it needs to give pictures out: six
+  in it at first; one more each 40 ms it starves (nothing ready, the first in it due within
+  20 ms, and the reader not at its most images acquired), up to what it has been seen to reorder
+  and eight more, at most 32; and one fewer after each 2 s it has not, down to what it reorders
+  and two, at least six. It is never given all the half second the Mac sends ahead: a decoder fed that far decodes ahead into every buffer it has and starves
+  itself. `operating-rate` is the most, so a seek's run-up decodes fast, and `frame-rate` is the movie's; `low-latency` is never
+  set, as a Qualcomm decoder then gives pictures in decoding order. A new segment flushes the
+  decoder; the parameter sets go to it as codec config before the next keyframe, which goes with
+  `BUFFER_FLAG_KEY_FRAME`. A keyframe is a unit a decoder can start at, as `openloopd` judges it
+  from the NAL units, not the container's flag: an H.264 IDR, or an I picture with a recovery
+  point SEI (an open GOP); an HEVC BLA, IDR or CRA. A segment that has gone 2 s with none of
+  those takes the container's keyframes from then on, as some encoders give periodic I pictures
+  with no SEI and no IDR after the first. Pictures before the keyframe decoding
+  started at are its leading pictures, which may refer to what came before it, and are never
+  shown; after an HEVC CRA its RASL units are dropped until the next IRAP. The picture is the
+  visible part of the decoded buffer: the image's crop, else the decoder's output format's
+  `crop`, else the stream's size, as `AHardwareBuffer_describe` gives the texture's extent; its
+  taps are held half a texel inside it so the padding below a 1608-line picture coded as 1616
+  never bleeds in. A movie's swapchain is drawn at the display pixels its screen covers (25 a
+  degree in the middle of the display, and a quarter more; never more than the picture's own,
+  at most 2560 on a side), each pixel a tent of bilinear taps at most a texel apart reaching to
+  the next pixels' centres (one tap where the picture is at most 5% larger than its pixels, as
+  1440p is on its 2558-pixel surface), and has no mipmaps and no compositor supersampling: the compositor
+  samples it near one to one, and a chain at that size only blends in a blurred level. A
+  sampling simulation of a halftone film frame and a zone plate under head motion put that
+  ahead of the picture's own size with mipmaps (less shimmer, closer to an ideal filter).
+  The menu's Sharpening switch asks the compositor to sharpen the screen's layer as it does the
+  stream's. `AUTO_LAYER_FILTER` is never on the screen, since it comes and goes with the GPU's
+  load. A
+  photo's swapchain is the photo's size with a full chain of mipmaps. The headset logs what
+  became of a movie's units (fed, dropped on the way in, RASL dropped) and pictures (decoded,
+  shown, passed over, leading) every 5 s while it plays and when it ends, and the time since
+  `MediaStarted` of its first unit received and fed, its first output format, decoded picture
+  and picture bound, with the buffer's description and the crop it found; `openloopd` logs each
+  playback's video and whether it goes as it is or converted, and for each segment how long
+  after `ffmpeg` started its tracks, first picture and clock came, so a report of artefacts or
+  a slow start starts from where it arose. A segment's clock starts once the first picture at
+  or after its position is read (sound alone starts a song's, or a movie's whose pictures end
+  3 s before its sound), and the Mac reads on until the newest picture leads the clock by
+  0.7 s: a converting `ffmpeg` writes the sound up to 1.3 s before the pictures of its time, so
+  reading by the newest block of any kind left every converted picture late. Sound and subtitles
+  read with the pictures wait on the Mac, at most 3 s ahead. A converted segment starts exactly
+  at its position, so its clock gives the headset 250 ms from its first picture, not a copy's
+  400 ms and run-up; VideoToolbox encodes with `-realtime 1`. Subtitles are a second layer on the screen's own plane or cylinder, along
+  the bottom of the picture.
+  The theatre fades in and out over the same 1.2 s as the visualizers, while a photo or a movie
+  shows and neither the stream, passthrough nor a song's visualizer does: a cinema hall laid out
+  around the screen by `hall.rs`, which builds its meshes, drawn into swapchains of its own at the
+  runtime's recommended eye size. The wall behind the screen is black velvet; the rows of seats
+  step down towards the screen and up behind the wearer, whose own seat is left out. Larger
+  screens get a larger hall with more rows. While the theatre shows, the screen's layer goes under
+  the projection layer the hall is drawn into, as an underlay: the hall's layer blends by its
+  premultiplied alpha (`XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT`) and is clear exactly
+  where the nearest thing to the eye is the screen's own quad or cylinder, with the layer's
+  radius, angle and size, so a seat before the screen hides it as it would in a cinema. The
+  subtitles stay over everything, and the screen stays under the hall while the hall fades out.
+  The compositor reprojects a projection layer late for a missed frame for the head's turn only,
+  but puts the screen's layer where it belongs for every move, so the hole would slide against the
+  picture: from a missed display frame until frames have come on time for 3 s the screen goes over
+  the hall instead, with the front wall behind it.
+  Otherwise (the stream, a visualizer, passthrough, or the hall fading out after the screen) the
+  projection layer is opaque and first, as before. The rows step
+  down steeply enough that, from the eyes the screen was placed for, every line to the bottom of
+  the picture, across its whole width, clears every seat back by 0.12 m: a curved screen's ends
+  come nearer the eyes and sit lower in view. As the wearer slouches, sits lower or leans, the
+  screen rises (with its subtitles, its light and its spill on the wall) just enough for every line
+  from either eye to the bottom of the picture to pass 5 cm over the seats, checked against the
+  rows' back tops each frame. The eyes are taken as if the head were level, turned about a neck
+  pivot 8 cm below and 9 cm behind them, so a nod or a glance down does not count as sinking. It
+  moves only once the ask has held for 0.6 s, eases there over 0.8 s, goes 4 cm higher than asked,
+  comes down only once the ask has stayed under its lift by 14 cm, or half the lift when that is
+  less, for 3 s, and stays under the ceiling and within 10° above the eyes it was placed for; while
+  the menu is open it does not start a move, and it goes straight to its lift when placed, sized,
+  curved or given the theatre. While the hall fades out it holds still; with no seats drawn (the
+  stream, passthrough, a visualizer) it eases back to where it was placed. The hall is
+  rasterized: its walls, ceiling, stepped floor and risers, the folded drapes by the screen, and
+  each seat's back, cushion, base and arms as rounded boxes (each face a grid that runs around
+  its rounded edges in steps of 22.5°; the wearer's row first, then outwards, so the nearest
+  hide the rest before they are shaded), at most 150 000 triangles, built and uploaded only when
+  the screen is placed, sized or curved; a screen that rises keeps its hall, and its own triangles
+  rise with it. The screen's quad, or its cylinder cut into chords 0.02 rad apart, is drawn in the
+  same pass, clear and with depth, so what stands before it hides it. Each eye is drawn with a
+  depth buffer, 4 samples a pixel resolved on the tile (`GL_EXT_multisampled_render_to_texture`,
+  else 1), the depth never leaving the tile, and with the runtime's medium fixed foveation
+  (`XR_FB_foveation` on swapchains made for scaled bins, where the driver has
+  `GL_QCOM_texture_foveated`); the eyes' own swapchains carry the stream and are never foveated.
+  It is lit by the picture: every frame a draw into a 3 × 1 sRGB texture averages 24 taps of each
+  third of the movie's or photo's texture and blends them in with a 0.25 s time constant, and the
+  shader lights the hall from those thirds as three rectangular lights, with a little bounce, dim
+  sconces along the side walls and step lights at the aisles. Until a picture comes the house
+  lights are up, a warm light from above that shows the seats and brightens the sconces; they go
+  down to an eighth over about 0.6 s as the picture's light comes in, so the room still reads in
+  a dark scene, and come up again when there is no
+  picture. A paused movie's picture stays, and so does its light. Nothing is read back to the
+  CPU. Where the driver has `GL_EXT_disjoint_timer_query`, the GPU's time for the theatre, the
+  glow and the movie's picture is logged every 5 s as an average display frame's. While a song plays, the Playing page shows its album art, and unless the stream
+  or passthrough is up the eyes show a visualizer (Aurora, Bars or Nebula): a fragment shader
+  draws the world around the wearer in each eye from its located view, in the album art's colours,
+  moving with a 32-band spectrum of what the headset plays, tapped in the audio callback without
+  locks or allocation. It is drawn into 60% of each eye's swapchain, which the compositor scales
+  up. The fake headset drives the service in `apps/openloopd/tests/media.rs` and, over Wi-Fi,
+  `apps/openloopd/tests/wifi.rs`; the client's state, pacing, layout and pages are tested on the
+  host, and none of it has yet run on a headset.
+- **Quality.** The Playing page of a movie has a Quality pill (`Quality · Auto (Original)`)
+  that opens the Quality page (`apps/quest/src/menu/quality.rs`): Resolution (Auto, Original,
+  2160p, 1440p, 1080p, 720p), a bitrate cap (none, 80, 40, 20 or 10 Mb/s), HDR brightness (Dim,
+  Normal, Bright: the display's white at 300, 203 or 140 cd/m²) and Match frame rate, with what
+  the movie is sent as, and why, and how its pictures fared in the last second. The headset keeps
+  them in the app's storage (`media-quality`, `key=value`s written off the render thread), sends
+  resolution and cap with every `PlayMedia` and as `SetMediaQuality` when changed during a movie.
+  The Mac (`apps/openloopd/src/media/quality.rs`) sends the original, or a rung of it re-encoded
+  by VideoToolbox (HEVC Main 10 for HDR the headset tone-maps, else H.264 or HEVC, tone-mapped on
+  the Mac), and tells the headset with `MediaVideo` from the segment that changes it; the headset
+  then makes a new decoder for that segment and keeps the last picture until the new one's
+  first. The render thread never waits for a decoder: MediaCodec is configured and started on the
+  decoder's own thread, units waiting for it, and a failure is taken up on the next frame; a
+  surface replaced at a new footprint is destroyed once a fence after its last draw has
+  signalled, not after a glFinish. Under Auto the Mac moves by the headset's `MediaHealth`, sent about once a second (what
+  was received, fed, decoded, shown, passed, late; starvation; how far ahead it has; decode
+  times; frames missed): down a rung after two bad windows of four reports, two rungs on a
+  severe one (a fifth of pictures out of the decoder late, or passed or shown late, or under
+  100 ms buffered); up after 30 s good with the link at most 0.6 of its measured rate and under
+  1% passed; an upgrade gone bad within 20 s is undone and not tried again for 5 min, doubling to
+  40 min. An upgrade is judged by its settled windows, or before that only by a severe one of the
+  headset's: a converted segment starts with a short lead and its run-up fills the buffer.
+  Pictures passed or shown late count only in reports with the headset's menu closed (its
+  `InputFocus`, at the report or the one before): the menu makes the render loop miss frames at
+  any rung, while frames missed with it closed are a render loop too slow for the rung. Run-up
+  pictures, before the clock's position, are never counted late out of the decoder nor passed.
+  Pictures out of the decoder late with under 250 ms buffered are the Mac's or the link's,
+  not the headset's. A downgrade for the headset's sake whose rung is, in two settled windows in
+  a row within 25 s, at least as far behind (pictures late or passed and stretches starved, per
+  picture decoded) as the window that moved it is undone, and that rung and those below wait as
+  an upgrade's would; a good window ends its trial. It settles
+  10 s after a start, seek, change of tracks or move, the windows before that not counting, and
+  moves at most once each 15 s; a move is logged with the window's sums. A rung the headset's decoders (`DeviceProfile` lists them,
+  from MediaCodecList) cannot take is never sent. A fixed rung at least as wide as the film is the
+  film's own. A headset that lists no decoders sends no `MediaHealth`, so its Auto is Original.
+- **HDR.** HEVC Main 10 in PQ (HDR10, HDR10+) or HLG goes as it is when the headset says it
+  tone-maps it (`DeviceProfile::hdr`), with a Dolby Vision RPU stripped; otherwise the Mac
+  tone-maps it. A rung converted keeping HDR is tagged with the film's transfer, and its HDR10+
+  goes along: VideoToolbox drops the SEI, so `ffmpeg` also copies the film's prefix SEI out as a
+  second video track and the Mac puts each T.35 one back before the slices of the converted
+  picture of the same time. The headset ([`hdr.rs`](../apps/quest/src/hdr.rs)) draws each new picture
+  through a shader that takes every tap of its tent from the external texture's R'G'B' to light
+  in cd/m² (PQ's EOTF, or HLG's inverse OETF and its OOTF at γ 1.2 for a 1000 cd/m² display),
+  weighs the taps, and maps the weighed light once: the BT.2390 EETF on the brightest channel, as a 1024-entry table made on the CPU and kept in an `R16F`
+  texture, from the movie's peak to the display's white; BT.2020 to BT.709, out-of-gamut colours
+  taken towards their own luminance; then dithered into the sRGB swapchain with triangular noise
+  from an integer hash of the pixel. The peak is the
+  smaller of MaxCLL and the mastering display's most (4000 cd/m² for a film mastered to 4000 with
+  a MaxCLL of 9877), else either, else 1000; under HDR10+ it is each scene's brightest maxscl
+  ([`hdr10plus.rs`](../apps/quest/src/hdr10plus.rs)), never under the display's white, taken at
+  once when it more than doubles or halves and eased to over 8 pictures otherwise; it is the
+  peak of the picture the render thread acquired, found by the image's time among the last 8
+  released, and goes on across a change of rung rather than starting again from the static peak. The headset
+  offers HDR only once that shader has built and `debug.openloop.hdr=1` says the way it reads a
+  10-bit picture (the driver's Y'CbCr conversion for the external texture) has been seen to be
+  right on a headset; until then the Mac tone-maps.
+- **Refresh.** With Match frame rate on, the display's refresh follows the movie
+  (XR_FB_display_refresh_rate, [`refresh.rs`](../apps/quest/src/refresh.rs)): 72 Hz for
+  23.976 and 24 fps, 120 Hz (else 90) for 29.97, 30, 59.94 and 60, 120 Hz for 25 and 50; back to
+  90 Hz when the movie ends.
+- **Debug switches** on the headset, system properties read about once a second and logged as
+  they change (`adb shell setprop debug.openloop.<name> <value>`; unset is the default):
+  `freeze=1` stops the movie's picture where it is while its decoder runs on, which tells a
+  fault in the pictures from one in showing them; `theatre=0` turns the theatre off whatever
+  the wearer chose; `mips=1` gives the next movie's swapchain a mip chain; `screen_filter=ss`
+  or `auto` asks the compositor to supersample the screen, always or as its load allows
+  (default `none`). Read only when the client starts: `hdr=1` offers HDR to the Mac. Read when
+  a movie's decoder is made: `movie_ready`, `movie_images` and `movie_ahead_max` override the
+  decoded pictures held for their time (2), the reader's images (4) and the most units in the
+  decoder (32).
+
 ## Transports
 
 One session protocol with prioritized channels runs over either link:
@@ -485,8 +776,9 @@ One session protocol with prioritized channels runs over either link:
 - **USB:** USB networking (CDC-NCM, which Horizon OS gives an app that calls
   `ConnectivityManager.requestNetwork` with `TRANSPORT_USB`), with an `adb reverse` tunnel as
   the fallback. Lossless, so no FEC; higher bitrate.
-- **Wi-Fi:** UDP with FEC and selective retransmit, adaptive bitrate, Bonjour
-  discovery.
+- **Wi-Fi:** today one reliable QUIC stream between iroh nodes on the local network, found
+  over mDNS and open only to paired headsets ([Wi-Fi](#wi-fi)). R5 adds video and audio as
+  unreliable datagrams on the same connection, with FEC and adaptive bitrate.
 
 Today USB is one TCP stream to port 47800 (`openloop_protocol::USB_PORT`), over USB networking
 or through `adb reverse` to `127.0.0.1:47800`. Messages go whole, so priority works only
@@ -526,8 +818,8 @@ installing the APK still is.
   listens there (`--no-ncm`, the in-process runtime, a listener not yet bound) the dial is
   refused and the adb link is left alone. Links over USB networking that end within 10 s three
   times in a row (a path that connects but does not carry the stream) leave that network to adb
-  until it changes. `debug.openloop.link` (`auto`, `adb` or `ncm`) forces one route; `ncm` has
-  no fallback.
+  until it changes. `debug.openloop.link` (`auto`, `adb`, `ncm` or `wifi`) forces one
+  route; `ncm` and `wifi` have no fallback.
 - **The request** is made once each time the session becomes ready, so focus moving to the
   dialog and back never asks again, and is held while the app runs, so an unplugged network comes
   back to it. If it has brought neither a network nor a link in 30 s it is given back, in case
@@ -581,6 +873,53 @@ a one-shot mDNS query to `ff02::fb`, which the Mac's own mDNSResponder answers, 
 are blocked; and last an `openloopd` responder or Bonjour advertisement, which as a launchd
 agent needs `NSLocalNetworkUsageDescription` and the user's Local Network consent.
 
+## Wi-Fi
+
+Over Wi-Fi the headset and `openloopd` are two [iroh](https://iroh.computer) nodes: QUIC on the
+local network, each end known by an ed25519 key, with no relay, no discovery server and nothing
+beyond the LAN (iroh's `presets::Minimal`). A link is one bidirectional QUIC stream carrying the
+same framed protocol as USB, so everything that runs over USB runs over Wi-Fi; `openloopd`
+serves it through the same `StreamLink` behind a `Transport` whose route is Wi-Fi.
+`packages/rust/wifi` (`openloop-wifi`) gives the link threads blocking `Read` and `Write` halves
+and runs the endpoint on a two-thread tokio runtime of its own.
+
+- **Only paired headsets link up.** `openloopd` keeps the keys it has paired in `wifi.json`,
+  beside its own secret key `wifi-key` (mode 0600), in its state folder (`OPENLOOP_WIFI_STATE`
+  moves them). The handshake proves both keys and encrypts the stream; a key not on the list is
+  closed with application code 403 straight after it, before it can send a message, and the
+  headset reads `PermissionDenied`. So pairing is the access control, as the scoped bind is for
+  USB networking.
+- **Pairing.** On every link, after its `ClientHello`, the headset sends `PairWifi` with its key.
+  One that arrives over adb or USB networking is paired, the cable being the proof; on any route
+  `openloopd` answers with `WifiHost`, its key, host name and addresses, which the headset keeps in
+  its own storage (`wifi-macs`). Without a cable, `openloopd wifi pair` pairs the one headset
+  refused in the last ten minutes, or the one whose key starts with what it is given, as
+  `openloopd wifi` lists them; with no such headset it opens a two-minute window in which the next
+  to connect is paired. `openloopd wifi forget KEY` unpairs one and cuts its link with the same
+  403.
+- **Discovery.** `openloopd` listens on UDP 47801 (`openloop_wifi::PORT`, or any free port if
+  that is taken, which it logs). It advertises over mDNS as `<key>._openloop._udp.local` with its
+  host name. Only the instance on USB port 47800 advertises or listens beyond loopback, so a test
+  instance can be reached from this computer alone. The headset holds a Wi-Fi multicast lock,
+  without which Android drops mDNS. It dials the Macs it knows that are advertising, then the
+  others it knows at their kept addresses, then the advertising ones it does not know: their
+  refusal lists it there for `openloopd wifi pair`. A dial gives up after 2 s, and a Mac that
+  failed is not dialled again for 5 s.
+- **The route.** The headset prefers USB. It dials Wi-Fi only when neither USB networking nor adb
+  connects, and moves a Wi-Fi link onto USB networking as it does an adb one. `debug.openloop.link`
+  `wifi` forces Wi-Fi. Refused, the headset says it is not paired and how to pair it.
+- **Settings.** Wi-Fi is on by default for the instance on port 47800 and off for any other unless
+  `--wifi-port` is given. `wifi` and `wifi_port` are kept in the settings, and `--no-wifi`,
+  `OPENLOOP_WIFI=off` and `--wifi-port` override them.
+- **Firewalls.** The port must be let in. With ufw on Linux that is `sudo ufw allow 47801/udp`;
+  `openloopd` logs it, and `openloopd wifi` shows it, when ufw's rules keep the port out. On macOS
+  the listener and mDNS fall under Local Network Privacy, which a launchd agent is not exempt from
+  (TN3179); that has yet to be checked on a Mac.
+- **Not yet.** Like USB it is one reliable stream, so a lost packet holds up what follows it until
+  it is resent. That suits the media service and the library, not an app's stream at USB's
+  latency, which is R5's datagrams. Neither end has yet run on a headset: the Mac's side is
+  tested against the fake headset bridged onto QUIC (`apps/openloopd/tests/wifi.rs`).
+
 ## Headsets
 
 Quest 3 is the only target today, but **the Mac side never assumes a headset.** Everything
@@ -594,8 +933,14 @@ client with no Mac-side change.
 
 Pure Rust plus an `AndroidManifest.xml`: `NativeActivity` via `android-activity`, OpenXR
 through the Khronos Android loader, and `AMediaCodec` decoding into an `AImageReader` whose
-images GLES 3 samples through EGLImages, without copies. Each eye is drawn into a swapchain the
-size of the stream's eye, texel for texel (see [Video quality](#video-quality)). OpenLoop's menu is
+images GLES 3 samples through EGLImages, without copies. An image goes back to its reader with
+a release fence on the GPU work already submitted (`AImage_deleteAsync`), so the decoder never
+writes a picture into a buffer that draws still sample. Each eye is drawn into a swapchain the
+size of the stream's eye, texel for texel (see [Video quality](#video-quality)). While no new frame arrives,
+as when the app on the Mac stalls loading, the client keeps submitting the last one with the pose
+it was rendered for, so the headset's compositor keeps it world-locked and head tracking stays
+smooth; after 1 s it fades over 0.5 s to the waiting colour, and the next frame shows at once
+(`apps/quest/src/hold.rs`). OpenLoop's menu is
 a cylinder layer (a quad where the runtime lacks cylinders). The controller that last pulled its
 trigger points at it: a beam runs from that controller's aim pose to where the ray meets the
 panel (1.5 m into the room on a miss, stopped at the panel's surface so it never runs behind the
@@ -605,7 +950,10 @@ depth in both eyes and reprojects it with the latest head pose; the quad turns a
 to face the viewer, and its picture (soft edges, a bright core, fading in at the hand and out
 towards the far end) is painted once at start. The ring is drawn by the shader that already
 copies the menu's canvas into its swapchain each frame, so moving it never re-rasterises the
-canvas. Both show only while the menu is open and the pointing controller is tracked. The APK is packaged with the SDK
+canvas. The canvas is rasterised on the render thread, only when what it shows changes (a hover,
+the page, the media's state, the playing second; a movie's health only on the Quality page), so
+each redraw must fit in a display frame: a rounded rectangle measures its coverage only near its
+edge and fills the rest, and each glyph is rasterised once per size and kept. Both show only while the menu is open and the pointing controller is tracked. The APK is packaged with the SDK
 command-line tools, without Gradle. The few Android features that are Java-only (USB networking,
 multicast lock, system keyboard) are reached through JNI from Rust; there are no Java or Kotlin
 sources.
@@ -723,13 +1071,15 @@ MoltenVK are out of scope until the Metal path is complete.
   - **openloopd**: this checkout's `openloopd`, signed as `openloopd`, under a throwaway launchd label
     that is also its Mach service, with no adb and a synthetic tone for each app's sound. One
     `hello_xr` streams and is killed mid-stream; a second starts a second later on the same
-    headset link and streams for 10 s more.
+    headset link and streams for 10 s more, stopped for 1.5 s (SIGSTOP, SIGCONT) 4 s in, as an
+    app that blocks its main thread loading assets.
 
   Either fails unless a stream of the size `openloop_stream::video` sets for the headset starts,
   the video arrives at the headset's refresh rate, every stream starts with a keyframe, frame
   indices have no gaps, the fake headset finds no protocol errors and `hello_xr` quits cleanly.
-  OpenLoopd mode also fails unless `openloopd` keeps its process and the headset its one link across
-  the crash, drops the dead app's session, ends its stream with `StreamEnded` and writes a report
+  OpenLoopd mode also fails unless the stream resumes within 0.25 s of the stall's end with no
+  frame dropped and no keyframe the headset did not ask for, `openloopd` keeps its process and the
+  headset its one link across the crash, drops the dead app's session, ends its stream with `StreamEnded` and writes a report
   per session; and unless the sound arrives as the tone it was, in packets with no gap in
   sequence or frames, spaced by their frames, each due about the pipeline latency after it was
   captured, and the dead app's sound stops with `AudioStop`.
@@ -748,8 +1098,11 @@ R2 is at stage S2: `openloopd` owns the headset and plays the app's sound in it.
   last: it puts each display time on the headset's clock, opens every stream with a
   `ServerHello` and a keyframe (asking the app for one through the session's keyframe-request
   counter when it must), and sends `StreamEnded` when that session ends or its app's connection
-  dies. A frame that reaches `openloopd` more than half a second after its display time, the
-  backlog of a stall, is dropped and the stream resumes at a keyframe. A runtime whose region's
+  dies. A frame that reaches `openloopd` more than half a second after both its display time and
+  its encoding, the backlog of a stall on the way to the headset, is dropped and the stream
+  resumes at a keyframe. A frame the app itself ended late, as an app does when it stalls loading
+  assets, is the newest picture and goes on at once, with the pose it was rendered for, and the
+  stream needs no keyframe. A runtime whose region's
   heartbeat is a second old holds the last pose and stops streaming.
 - `openloopd` captures the sound of the session begun last (see [Audio](#audio)). Its live Core
   Audio capture has run on the tested Mac, once the System Audio Recording permission was granted
@@ -766,6 +1119,11 @@ R2 is at stage S2: `openloopd` owns the headset and plays the app's sound in it.
 - `openloopd` serves the [App library](#app-library) to the control API, `openloopd apps` and the
   headset. It has run against test instances and the fake headset only: no app has yet been
   started from the headset, nor brought to the front of a real session.
+- `openloopd` serves the wearer's [Media](#media) and serves headsets over [Wi-Fi](#wi-fi). Both have
+  run against test instances and the fake headset only; the installed `openloopd` has also been
+  found over mDNS by a probe on the local network, and refused it as unpaired. The Quest client
+  links over Wi-Fi, pairs, browses the media and plays it, tested on the host; none of it has yet
+  run on a headset.
 - `xrWaitFrame` still paces a local grid (S4) and no thread is real-time (S5). A `openloopd` that
   exits takes its sessions with it: the runtime queues `XR_SESSION_STATE_LOSS_PENDING` and the
   session's frame calls return `XR_SESSION_LOSS_PENDING` until the app destroys it. An app that
@@ -779,6 +1137,12 @@ R2 is at stage S2: `openloopd` owns the headset and plays the app's sound in it.
   `~/Library/Logs/OpenLoop/openloopd.log`. `scripts/run.sh` runs its `ensure` before every app, which
   restarts `openloopd` only when its binary or plist changed, so the headset's link survives
   relaunching an app.
+- On Linux `scripts/openloopd.sh` hands over to `scripts/openloopd-linux.sh`, which installs
+  `openloopd` into `$XDG_STATE_HOME/openloop/` (`~/.local/state/openloop/` when `XDG_STATE_HOME`
+  is unset) as the systemd user service `openloopd.service`, logging to `logs/openloopd.log` there
+  (see [Runtime ↔ openloopd](#runtime--openloopd)). There it captures no app's sound, the tap being Core
+  Audio's, and with no runtime it streams no app. Its tests pass on Linux and it has run as the
+  installed service, but no headset has yet linked to it.
 
 ## Repository layout
 
@@ -793,6 +1157,7 @@ openloop/
 │   ├── ipc/            openloop-ipc           — runtime ↔ openloopd contract
 │   ├── audiotap/       openloop-audiotap      — Core Audio process-tap capture for openloopd
 │   ├── control/        openloop-control       — openloopd ↔ desktop app control API
+│   ├── wifi/           openloop-wifi          — Wi-Fi links: iroh nodes, pairing, mDNS
 │   ├── playout/        openloop-playout       — the headset's audio playout, host-testable
 │   ├── fake-headset/   openloop-fake-headset  — scripted headset client for tests
 │   └── e2e/            openloop-e2e           — the end-to-end check behind scripts/e2e.sh

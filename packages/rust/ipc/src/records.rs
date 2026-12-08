@@ -237,6 +237,9 @@ pod! {
         /// `openloopd` maps it to the headset's clock when it sends the frame.
         pub display_mac_ns: i64,
         pub encoded_mac_ns: i64,
+        /// When the app ended the frame (`xrEndFrame`), so `openloopd` can tell an app that ended
+        /// it late from a frame held up afterwards in composing, encoding or the ring.
+        pub submitted_mac_ns: i64,
         /// The views the frame was rendered for, in the headset's tracking space.
         pub views: [View; 2],
         /// Both eyes side by side.

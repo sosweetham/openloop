@@ -6,15 +6,19 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2::runtime::ProtocolObject;
+#[cfg(target_os = "macos")]
 use objc2_metal::{
     MTLCreateSystemDefaultDevice, MTLDevice, MTLPixelFormat, MTLSharedEvent, MTLStorageMode,
     MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
 };
 
 use crate::control::{
-    Hello, Peer, Service, SessionGrant, Status, SwapchainDesc, SwapchainGrant, Welcome,
+    Hello, Peer, Service, SessionGrant, SharedEvent, SharedImage, Status, SwapchainDesc,
+    SwapchainGrant, Welcome,
 };
 use crate::records::{
     ClockMapping, FrameTiming, HeadsetInfo, Message, SessionState, TrackingSample,
@@ -168,17 +172,25 @@ pub mod probe {
 }
 
 /// A stand-in for `openloopd`: it publishes the fixed records above, echoes events with its wake
-/// time, verifies access units against [`fill_au_bytes`], and allocates shared Metal objects.
+/// time, verifies access units against [`fill_au_bytes`], and allocates shared Metal objects
+/// where there is Metal.
 pub struct TestService {
     boot_id: u64,
+    #[cfg(target_os = "macos")]
     device: Option<Retained<ProtocolObject<dyn MTLDevice>>>,
     sessions: Mutex<HashMap<u64, TestSession>>,
     next: AtomicU64,
 }
 
+/// The service's own side of a shared event, which [`probe::APP_READY`] reads.
+#[cfg(target_os = "macos")]
+type Event = Retained<ProtocolObject<dyn MTLSharedEvent>>;
+#[cfg(target_os = "linux")]
+type Event = SharedEvent;
+
 struct TestSession {
     region: Arc<SessionRegion>,
-    app_ready: Option<Retained<ProtocolObject<dyn MTLSharedEvent>>>,
+    app_ready: Option<Event>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -187,11 +199,78 @@ impl Default for TestService {
     fn default() -> Self {
         TestService {
             boot_id: (u64::from(std::process::id()) << 32) | (now_ns() as u64 & 0xffff_ffff),
+            #[cfg(target_os = "macos")]
             device: MTLCreateSystemDefaultDevice(),
             sessions: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+impl TestService {
+    fn registry_id(&self) -> u64 {
+        self.device.as_ref().map_or(0, |device| device.registryID())
+    }
+
+    /// An event and the handle that sends it to the other process.
+    fn shared_event(&self) -> Option<(Event, SharedEvent)> {
+        let event = self.device.as_ref()?.newSharedEvent()?;
+        let handle = event.newSharedEventHandle();
+        Some((event, handle))
+    }
+
+    fn images(&self, desc: &SwapchainDesc) -> Result<Vec<SharedImage>, Status> {
+        let device = self.device.as_ref().ok_or(Status::Unsupported)?;
+        let descriptor = MTLTextureDescriptor::new();
+        descriptor.setTextureType(if desc.array_length > 1 {
+            MTLTextureType::Type2DArray
+        } else {
+            MTLTextureType::Type2D
+        });
+        descriptor.setPixelFormat(MTLPixelFormat(desc.pixel_format as usize));
+        // SAFETY: the tests ask for small, valid sizes; a real openloopd validates them first.
+        unsafe {
+            descriptor.setWidth(desc.width as usize);
+            descriptor.setHeight(desc.height as usize);
+            descriptor.setArrayLength(desc.array_length.max(1) as usize);
+            descriptor.setMipmapLevelCount(desc.mipmap_level_count.max(1) as usize);
+        }
+        descriptor.setUsage(MTLTextureUsage(desc.usage as usize));
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        (0..3)
+            .map(|_| {
+                let texture = device.newSharedTextureWithDescriptor(&descriptor)?;
+                texture.newSharedTextureHandle()
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Status::Failed)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl TestService {
+    fn registry_id(&self) -> u64 {
+        0
+    }
+
+    fn shared_event(&self) -> Option<(Event, SharedEvent)> {
+        None
+    }
+
+    fn images(&self, _desc: &SwapchainDesc) -> Result<Vec<SharedImage>, Status> {
+        Err(Status::Unsupported)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn signaled_value(event: &Event) -> u64 {
+    event.signaledValue()
+}
+
+#[cfg(target_os = "linux")]
+fn signaled_value(event: &Event) -> u64 {
+    match *event {}
 }
 
 impl TestService {
@@ -207,7 +286,7 @@ impl TestService {
 impl Service for TestService {
     fn hello(&self, _peer: &Peer, _hello: &Hello) -> Result<Welcome, Status> {
         Ok(Welcome {
-            registry_id: self.device.as_ref().map_or(0, |device| device.registryID()),
+            registry_id: self.registry_id(),
             boot_id: self.boot_id,
             headset: Some(headset_info()),
         })
@@ -222,22 +301,13 @@ impl Service for TestService {
         let region =
             SessionRegion::create(id, self.boot_id, now_ns()).map_err(|_| Status::Failed)?;
         let region = Arc::new(region);
-        let grant_region = region.to_xpc().map_err(|_| Status::Failed)?;
-        let app_ready = self
-            .device
-            .as_ref()
-            .and_then(|device| device.newSharedEvent());
-        let compositor_done = self
-            .device
-            .as_ref()
-            .and_then(|device| device.newSharedEvent());
+        let grant_region = region.share().map_err(|_| Status::Failed)?;
+        let (app_ready, app_ready_handle) = self.shared_event().unzip();
         let grant = SessionGrant {
             session: id,
             region: grant_region,
-            app_ready: app_ready.as_ref().map(|event| event.newSharedEventHandle()),
-            compositor_done: compositor_done
-                .as_ref()
-                .map(|event| event.newSharedEventHandle()),
+            app_ready: app_ready_handle,
+            compositor_done: self.shared_event().map(|(_, handle)| handle),
         };
         let session = TestSession {
             region,
@@ -293,7 +363,7 @@ impl Service for TestService {
         session.worker = Some(
             std::thread::Builder::new()
                 .name("test-session".into())
-                .spawn(move || serve(region, &stop, to_app, app_ready.as_deref()))
+                .spawn(move || serve(region, &stop, to_app, app_ready.as_ref()))
                 .expect("spawning a session thread"),
         );
         Status::Ok
@@ -328,33 +398,9 @@ impl Service for TestService {
         if !self.sessions.lock().unwrap().contains_key(&session) {
             return Err(Status::UnknownSession);
         }
-        let device = self.device.as_ref().ok_or(Status::Unsupported)?;
-        let descriptor = MTLTextureDescriptor::new();
-        descriptor.setTextureType(if desc.array_length > 1 {
-            MTLTextureType::Type2DArray
-        } else {
-            MTLTextureType::Type2D
-        });
-        descriptor.setPixelFormat(MTLPixelFormat(desc.pixel_format as usize));
-        // SAFETY: the tests ask for small, valid sizes; a real openloopd validates them first.
-        unsafe {
-            descriptor.setWidth(desc.width as usize);
-            descriptor.setHeight(desc.height as usize);
-            descriptor.setArrayLength(desc.array_length.max(1) as usize);
-            descriptor.setMipmapLevelCount(desc.mipmap_level_count.max(1) as usize);
-        }
-        descriptor.setUsage(MTLTextureUsage(desc.usage as usize));
-        descriptor.setStorageMode(MTLStorageMode::Private);
-        let images = (0..3)
-            .map(|_| {
-                let texture = device.newSharedTextureWithDescriptor(&descriptor)?;
-                texture.newSharedTextureHandle()
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or(Status::Failed)?;
         Ok(SwapchainGrant {
             swapchain: 1,
-            images,
+            images: self.images(desc)?,
         })
     }
 
@@ -375,7 +421,7 @@ fn serve(
     region: Arc<SessionRegion>,
     stop: &AtomicBool,
     mut to_app: crate::Producer,
-    app_ready: Option<&ProtocolObject<dyn MTLSharedEvent>>,
+    app_ready: Option<&Event>,
 ) {
     let mut from_app = region.to_openloopd.consumer();
     let mut units = region.access_units.consumer();
@@ -443,7 +489,7 @@ fn serve(
                     value: probe::APP_READY,
                     ..
                 }) => {
-                    let value = app_ready.map_or(0, |event| event.signaledValue());
+                    let value = app_ready.map_or(0, signaled_value);
                     reply(Message::Echo {
                         value,
                         sent_mac_ns: 0,

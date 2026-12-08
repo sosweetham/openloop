@@ -110,8 +110,9 @@ impl Launcher {
     }
 
     /// OpenLoop's runtime manifest: `RUNTIME_JSON_VAR`; else the one `scripts/run.sh` writes
-    /// into the checkout's `build/`; else one written beside the app library for the runtime
-    /// built in the checkout's target folder.
+    /// into the checkout's `build/`; else, on macOS, one written beside the app library for the
+    /// runtime built in the checkout's target folder. The runtime is macOS-only: elsewhere its
+    /// library is an empty crate the loader cannot negotiate with, so it is never picked.
     pub fn runtime_manifest(&self) -> Result<PathBuf, String> {
         if let Some(path) = &self.runtime {
             return if path.is_file() {
@@ -127,6 +128,12 @@ impl Launcher {
         let written = checkout.join("build").join(MANIFEST_NAME);
         if written.is_file() {
             return Ok(written);
+        }
+        if !cfg!(target_os = "macos") {
+            return Err(format!(
+                "no OpenLoop runtime to start it with: the runtime runs on macOS only, so set \
+                 {RUNTIME_JSON_VAR} in openloopd's environment to one"
+            ));
         }
         let target = option_env!("CARGO_TARGET_DIR")
             .map(PathBuf::from)
@@ -265,6 +272,7 @@ fn signal_name(signal: i32) -> &'static str {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_bundle_starts_from_the_executable_its_plist_names() {
         let dir = std::env::temp_dir().join(format!("olc-bundle-{}", std::process::id()));

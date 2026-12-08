@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use openloop_protocol::{
     ClientHello, ClientStats, ClientTime, DecodeError, DeviceProfile, Message, PROTOCOL_VERSION,
-    StreamDecoder, Tracking, encode_framed,
+    StreamDecoder, Tracking, VideoCodec, VideoDecoder, encode_framed, hdr,
 };
 
 use crate::clock::{ClockModel, HeadsetClock, monotonic_ns};
@@ -38,6 +38,25 @@ pub fn quest_3() -> DeviceProfile {
         supports_hevc: true,
         audio_sample_rate: 48_000,
         audio_channels: 2,
+        video_decoders: vec![
+            VideoDecoder {
+                codec: VideoCodec::Hevc,
+                ten_bit: true,
+                max_width: 8192,
+                max_height: 4320,
+                max_pixel_rate: 1_000_000_000,
+                max_kbps: 100_000,
+            },
+            VideoDecoder {
+                codec: VideoCodec::H264,
+                ten_bit: false,
+                max_width: 4096,
+                max_height: 2304,
+                max_pixel_rate: 4096 * 2304 * 60,
+                max_kbps: 100_000,
+            },
+        ],
+        hdr: hdr::PQ | hdr::HLG | hdr::HDR10PLUS,
     }
 }
 
@@ -116,6 +135,11 @@ impl FakeHeadset {
         })
     }
 
+    /// Sends `message` as the wearer would, such as a media request; `false` with no link.
+    pub fn send(&self, message: &Message) -> bool {
+        self.shared.send(message)
+    }
+
     /// Acts now, as a cue would.
     pub fn act(&self, action: Action) {
         self.shared.act(action, KeyframeReason::Caller);
@@ -141,7 +165,7 @@ impl FakeHeadset {
 
     pub fn finish(mut self) -> Report {
         self.stop();
-        self.shared.report()
+        lock(&self.shared.recorder).finish(monotonic_ns())
     }
 
     fn stop(&mut self) {
@@ -391,6 +415,23 @@ impl Shared {
                 lock(&self.recorder).app_icon(arrival, id, size, rgba.len());
             }
             Message::AppNotice { id, text } => lock(&self.recorder).app_notice(arrival, id, text),
+            Message::MediaListing(listing) => lock(&self.recorder).media_listing(arrival, listing),
+            Message::MediaPicture(picture) => lock(&self.recorder).media_picture(arrival, picture),
+            Message::MediaStarted(started) => lock(&self.recorder).media_started(arrival, started),
+            Message::MediaFrame(piece) => {
+                lock(&self.recorder).media_frame(arrival, self.clock.at(arrival), piece);
+            }
+            Message::MediaClock(clock) => {
+                lock(&self.recorder).media_clock(arrival, self.clock.at(arrival), clock);
+            }
+            Message::MediaCue(cue) => lock(&self.recorder).media_cue(arrival, cue),
+            Message::MediaEnded { session, note } => {
+                lock(&self.recorder).media_ended(arrival, session, note);
+            }
+            Message::WifiHost(host) => lock(&self.recorder).wifi_host(arrival, host),
+            Message::MediaTracks(tracks) => lock(&self.recorder).media_tracks(arrival, tracks),
+            Message::MediaImageCue(cue) => lock(&self.recorder).media_image_cue(arrival, cue),
+            Message::MediaVideo(video) => lock(&self.recorder).media_video(arrival, video),
             other @ (Message::ClientHello(_)
             | Message::LaunchApp { .. }
             | Message::StopApp { .. }
@@ -399,7 +440,15 @@ impl Shared {
             | Message::Recenter
             | Message::KeyframeRequest
             | Message::InputFocus { .. }
-            | Message::ClientStats(_)) => lock(&self.recorder).error(
+            | Message::ClientStats(_)
+            | Message::BrowseMedia { .. }
+            | Message::FetchPicture { .. }
+            | Message::PlayMedia { .. }
+            | Message::ControlMedia { .. }
+            | Message::ChooseTracks { .. }
+            | Message::SetMediaQuality { .. }
+            | Message::MediaHealth(_)
+            | Message::PairWifi { .. }) => lock(&self.recorder).error(
                 arrival,
                 format!("the Mac sent {}, which only a headset sends", name(&other)),
             ),
@@ -459,6 +508,15 @@ impl Shared {
             }
             Action::Stop(id) => {
                 self.send(&Message::StopApp { id });
+            }
+            Action::ChooseTracks { session, choice } => {
+                self.send(&Message::ChooseTracks { session, choice });
+            }
+            Action::SetMediaQuality { session, quality } => {
+                self.send(&Message::SetMediaQuality { session, quality });
+            }
+            Action::MediaHealth(health) => {
+                self.send(&Message::MediaHealth(health));
             }
             Action::PauseReading(duration) => {
                 let until = now.saturating_add(duration.as_nanos().min(i64::MAX as u128) as i64);
@@ -577,5 +635,24 @@ fn name(message: &Message) -> &'static str {
         Message::StopApp { .. } => "StopApp",
         Message::AppNotice { .. } => "AppNotice",
         Message::ClientStats(_) => "ClientStats",
+        Message::BrowseMedia { .. } => "BrowseMedia",
+        Message::MediaListing(_) => "MediaListing",
+        Message::FetchPicture { .. } => "FetchPicture",
+        Message::MediaPicture(_) => "MediaPicture",
+        Message::PlayMedia { .. } => "PlayMedia",
+        Message::ControlMedia { .. } => "ControlMedia",
+        Message::MediaStarted(_) => "MediaStarted",
+        Message::MediaFrame(_) => "MediaFrame",
+        Message::MediaClock(_) => "MediaClock",
+        Message::MediaCue(_) => "MediaCue",
+        Message::MediaEnded { .. } => "MediaEnded",
+        Message::PairWifi { .. } => "PairWifi",
+        Message::WifiHost(_) => "WifiHost",
+        Message::MediaTracks(_) => "MediaTracks",
+        Message::ChooseTracks { .. } => "ChooseTracks",
+        Message::MediaImageCue(_) => "MediaImageCue",
+        Message::MediaVideo(_) => "MediaVideo",
+        Message::SetMediaQuality { .. } => "SetMediaQuality",
+        Message::MediaHealth(_) => "MediaHealth",
     }
 }

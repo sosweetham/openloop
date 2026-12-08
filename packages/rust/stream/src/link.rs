@@ -1,7 +1,8 @@
 //! Links carry protocol messages to one headset. `Transport` yields a `Link` per connecting
-//! headset; USB comes over USB networking or an `adb reverse` tunnel, and Wi-Fi plugs in as
-//! another `Transport`. A stream link sends whole messages, so audio and control overtake video
-//! only between messages (docs/ARCHITECTURE.md § Transports).
+//! headset; USB comes over USB networking or an `adb reverse` tunnel, and Wi-Fi as another
+//! `Transport` whose QUIC stream a `StreamLink` carries just as it carries TCP. A stream link
+//! sends whole messages, so audio and control overtake video only between messages
+//! (docs/ARCHITECTURE.md § Transports).
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -14,15 +15,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use openloop_protocol::{
-    AudioHeader, AudioPacket, DecodeError, Message, StreamDecoder, USB_PORT, VideoFrame,
-    VideoHeader, encode_audio_framed, encode_framed, encode_video_framed,
+    AudioHeader, AudioPacket, DecodeError, MediaFrame, MediaFrameHeader, Message, StreamDecoder,
+    USB_PORT, VideoFrame, VideoHeader, encode_audio_framed, encode_framed,
+    encode_media_frame_framed, encode_video_framed,
 };
 
 use crate::stats::Window;
 
-const SILENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+pub const SILENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// A headset that accepts nothing for this long has stalled; the link is dropped as lost.
-const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+pub const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// How often the USB-network listener looks for its interface again.
 const RESCAN: Duration = Duration::from_secs(1);
@@ -71,6 +73,18 @@ pub trait Link: Send + Sync {
             data: data.to_vec(),
         }))
     }
+    /// Sends [`Message::MediaFrame`] with its piece of the access unit read in place.
+    fn send_media_frame(&self, header: MediaFrameHeader, data: &[u8]) -> io::Result<()> {
+        self.send(&Message::MediaFrame(MediaFrame {
+            session: header.session,
+            segment: header.segment,
+            pts_us: header.pts_us,
+            keyframe: header.keyframe,
+            offset: header.offset,
+            total: header.total,
+            data: data.to_vec(),
+        }))
+    }
     /// Blocks for the next message; an error means the headset is gone.
     fn recv(&self) -> io::Result<Message>;
     fn shutdown(&self);
@@ -86,7 +100,7 @@ pub enum Carried {
     /// Everything but audio and video: control, clock pings, haptics, the app library.
     Urgent,
     Audio,
-    /// Video frames and icons.
+    /// Video frames, icons and the media library's listings, pictures and movie frames.
     Video,
 }
 
@@ -95,7 +109,11 @@ impl Carried {
 
     fn of(message: &Message) -> Carried {
         match message {
-            Message::VideoFrame(_) | Message::AppIcon { .. } => Carried::Video,
+            Message::VideoFrame(_)
+            | Message::AppIcon { .. }
+            | Message::MediaListing(_)
+            | Message::MediaPicture(_)
+            | Message::MediaFrame(_) => Carried::Video,
             Message::Audio(_) => Carried::Audio,
             _ => Carried::Urgent,
         }
@@ -169,6 +187,7 @@ impl Traffic {
 pub enum Route {
     Adb,
     UsbNetwork,
+    Wifi,
 }
 
 impl fmt::Display for Route {
@@ -176,6 +195,7 @@ impl fmt::Display for Route {
         f.write_str(match self {
             Route::Adb => "adb",
             Route::UsbNetwork => "USB networking",
+            Route::Wifi => "Wi-Fi",
         })
     }
 }
@@ -348,13 +368,13 @@ pub struct StreamLink {
     /// Senders of anything but video that are waiting for `writer`.
     urgent: AtomicUsize,
     urgent_done: Condvar,
-    reader: Mutex<(TcpStream, StreamDecoder)>,
-    control: TcpStream,
+    reader: Mutex<(Box<dyn Read + Send>, StreamDecoder)>,
+    close: Box<dyn Fn() + Send + Sync>,
     traffic: Arc<Traffic>,
 }
 
 struct Outbox {
-    stream: BufWriter<TcpStream>,
+    stream: BufWriter<Box<dyn Write + Send>>,
     scratch: Vec<u8>,
 }
 
@@ -371,17 +391,35 @@ impl StreamLink {
         // dead one behind `adb reverse` may never close the socket, so silence ends the link.
         stream.set_read_timeout(Some(SILENCE_TIMEOUT))?;
         stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-        Ok(Self {
+        let control = stream.try_clone()?;
+        Ok(Self::over(
+            Box::new(stream.try_clone()?),
+            Box::new(stream),
+            Box::new(move || {
+                let _ = control.shutdown(std::net::Shutdown::Both);
+            }),
+        ))
+    }
+
+    /// A link over any lossless byte stream. `reader` fails once the peer has been silent for
+    /// [`SILENCE_TIMEOUT`] and `writer` once a write has waited [`WRITE_TIMEOUT`], as the socket
+    /// [`StreamLink::new`] sets up does; `close` makes both fail at once, from any thread.
+    pub fn over(
+        reader: Box<dyn Read + Send>,
+        writer: Box<dyn Write + Send>,
+        close: Box<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
             writer: Mutex::new(Outbox {
-                stream: BufWriter::with_capacity(1 << 20, stream.try_clone()?),
+                stream: BufWriter::with_capacity(1 << 20, writer),
                 scratch: Vec::new(),
             }),
             urgent: AtomicUsize::new(0),
             urgent_done: Condvar::new(),
-            reader: Mutex::new((stream.try_clone()?, StreamDecoder::default())),
-            control: stream,
+            reader: Mutex::new((reader, StreamDecoder::default())),
+            close,
             traffic: Arc::default(),
-        })
+        }
     }
 
     fn outbox(&self, lane: Lane) -> MutexGuard<'_, Outbox> {
@@ -460,6 +498,12 @@ impl Link for StreamLink {
         })
     }
 
+    fn send_media_frame(&self, header: MediaFrameHeader, data: &[u8]) -> io::Result<()> {
+        self.write(Lane::Video, Carried::Video, |out| {
+            encode_media_frame_framed(header, data, out)
+        })
+    }
+
     fn recv(&self) -> io::Result<Message> {
         let mut guard = self
             .reader
@@ -489,7 +533,7 @@ impl Link for StreamLink {
     }
 
     fn shutdown(&self) {
-        let _ = self.control.shutdown(std::net::Shutdown::Both);
+        (self.close)();
     }
 
     fn traffic(&self) -> Option<Arc<Traffic>> {

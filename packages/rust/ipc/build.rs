@@ -13,6 +13,7 @@ fn main() {
     println!("cargo:rerun-if-changed={SOURCE}");
     println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
     println!("cargo:rerun-if-env-changed=OPENLOOP_TEAM_ID");
+    let macos = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
     let team = env::var("OPENLOOP_TEAM_ID").unwrap_or_default();
     // An Apple team ID is ten upper-case letters and digits.
     assert!(
@@ -24,12 +25,12 @@ fn main() {
         "OPENLOOP_TEAM_ID {team:?} is not an Apple team ID"
     );
     println!("cargo:rustc-env=OPENLOOP_TEAM_ID={team}");
-    if team.is_empty() {
+    if team.is_empty() && macos {
         println!(
             "cargo:warning=OPENLOOP_TEAM_ID is not set: the runtime will accept a openloopd by its signing identifier alone. scripts/signing.sh sets it from your Apple Development certificate."
         );
     }
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+    if !macos {
         return;
     }
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds, signs and runs openloopd as a per-user launchd agent (dev.openloop.openloopd). Every command
-# is safe to repeat. See docs/ARCHITECTURE.md § Runtime ↔ openloopd.
+# is safe to repeat. See docs/ARCHITECTURE.md § Runtime ↔ openloopd. On Linux it hands over to
+# scripts/openloopd-linux.sh, which runs openloopd as a systemd user service.
 #   scripts/openloopd.sh install [--release]  build, sign, install and (re)start it
 #   scripts/openloopd.sh ensure [--release]   the same, but leaves an up-to-date running openloopd
 #                                           (and the headset's link) alone; scripts/run.sh uses it
@@ -16,14 +17,18 @@
 #                                           capture a 3 s test tone through the installed openloopd
 # OPENLOOP_USB_PORT, when set at install, moves its headset listeners off 47800 (and adb and USB
 # networking are then left alone); OPENLOOP_NCM=off leaves the headset on adb only;
-# OPENLOOP_AUDIO (tap, synthetic or off) sets where the app's sound comes from. Each of these
-# becomes a flag in the plist, which wins over the settings openloopd reads from
-# ~/Library/Application Support/OpenLoop/settings.json (the desktop app's), so leave them unset
-# to let the app's settings apply. KeepAlive is what relaunches openloopd when the app restarts it.
+# OPENLOOP_WIFI=off serves no headset over Wi-Fi; OPENLOOP_AUDIO (tap, synthetic or off) sets
+# where the app's sound comes from. Each of these goes into the plist, and wins over
+# the settings openloopd reads from ~/Library/Application Support/OpenLoop/settings.json (the
+# desktop app's), so leave them unset to let the app's settings apply. KeepAlive is what
+# relaunches openloopd when the app restarts it.
 # OPENLOOP_SIGN_IDENTITY and OPENLOOP_TEAM_ID choose the signing certificate and its team (scripts/signing.sh).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
+if [[ "$(uname -s)" == Linux ]]; then
+  exec "$root/scripts/openloopd-linux.sh" "$@"
+fi
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 
 label=dev.openloop.openloopd
@@ -76,17 +81,30 @@ render_plist() {
   if [[ -n "${OPENLOOP_AUDIO:-}" ]]; then
     args+=$'\n'"    <string>--audio</string><string>$OPENLOOP_AUDIO</string>"
   fi
-  case "${OPENLOOP_NCM:-}" in
-    "" | on) ;;
-    off) args+=$'\n'"    <string>--no-ncm</string>" ;;
-    *)
-      say "OPENLOOP_NCM is on or off, not \"$OPENLOOP_NCM\""
-      return 1
-      ;;
-  esac
+  # on has no flag, so OPENLOOP_NCM and OPENLOOP_WIFI pass through as they are, which wins over a
+  # saved off just as a flag would.
+  local vars="" name flag
+  for name in OPENLOOP_NCM OPENLOOP_WIFI; do
+    flag=--no-ncm
+    [[ "$name" == OPENLOOP_WIFI ]] && flag=--no-wifi
+    case "${!name:-}" in
+      "") ;;
+      on) vars+="<key>$name</key><string>on</string>" ;;
+      off) args+=$'\n'"    <string>$flag</string>" ;;
+      *)
+        say "$name is on or off, not \"${!name}\""
+        return 1
+        ;;
+    esac
+  done
+  for name in ANDROID_HOME ANDROID_SDK_ROOT; do
+    if [[ -n "${!name:-}" ]]; then
+      vars+="<key>$name</key><string>${!name}</string>"
+    fi
+  done
   local env=""
-  if [[ -n "${ANDROID_HOME:-}" ]]; then
-    env="  <key>EnvironmentVariables</key><dict><key>ANDROID_HOME</key><string>$ANDROID_HOME</string></dict>"
+  if [[ -n "$vars" ]]; then
+    env="  <key>EnvironmentVariables</key><dict>$vars</dict>"
   fi
   cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -362,7 +380,7 @@ case "$command" in
   audio-permission) audio_job permission "$@" ;;
   audio-check) audio_job check "$@" ;;
   *)
-    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
     ;;
 esac

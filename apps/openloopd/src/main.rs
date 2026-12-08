@@ -2,53 +2,57 @@
 //! reaches it over NSXPC and a shared-memory region (docs/ARCHITECTURE.md § Runtime ↔ openloopd);
 //! `scripts/openloopd.sh` builds, signs and installs it.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod adb;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod audio;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod cli;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod control;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod convert;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod daemon;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod icon;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod launch;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod library;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod log;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod media;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod ncm;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod permission;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod process;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod report;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod session;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod stage;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod telemetry;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod usb;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod wifi;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() -> std::process::ExitCode {
-    macos::main()
+    agent::main()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn main() {}
 
-#[cfg(target_os = "macos")]
-mod macos {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod agent {
     use std::path::PathBuf;
     use std::process::ExitCode;
     use std::sync::Arc;
@@ -69,15 +73,19 @@ mod macos {
     use crate::launch::{self as launcher, Launcher};
     use crate::library::Library;
     use crate::log;
+    use crate::media;
     use crate::ncm::QuestInterfaces;
     use crate::permission::{self, Jobs};
     use crate::stage::Stage;
     use crate::telemetry::{self, Telemetry};
+    use crate::wifi::Wifi;
 
     const USAGE: &str = "\
 usage: openloopd [--service NAME] [--usb-port PORT] [--no-adb] [--no-ncm]
-               [--ncm-interface NAME] [--reports DIR] [--audio tap|synthetic|off]
-               [--play-on-mac] [--audio-state DIR] [--app-logs DIR]
+               [--ncm-interface NAME] [--no-wifi] [--wifi-port PORT] [--reports DIR]
+               [--audio tap|synthetic|off] [--play-on-mac] [--audio-state DIR]
+               [--app-logs DIR]
+       openloopd wifi [pair [KEY] | forget KEY]
        openloopd audio-permission|audio-check --out DIR [--audio-state DIR]
        openloopd apps list
        openloopd apps register --id ID --name NAME [--icon PATH] [--no-openloop-runtime]
@@ -85,16 +93,21 @@ usage: openloopd [--service NAME] [--usb-port PORT] [--no-adb] [--no-ncm]
                  [-- ARGS...]
        openloopd apps remove|launch|stop ID
 
-Owns the headset for every OpenXR app on this Mac. launchd runs it from
-~/Library/LaunchAgents/dev.openloop.openloopd.plist (scripts/openloopd.sh install).
+Owns the headset for every OpenXR app on this computer. On macOS launchd runs it from
+~/Library/LaunchAgents/dev.openloop.openloopd.plist, on Linux systemd from the user unit
+~/.config/systemd/user/openloopd.service; scripts/openloopd.sh install sets either up.
 
-It starts from the settings the OpenLoop app saves (OPENLOOP_SETTINGS, else
-~/Library/Application Support/OpenLoop/settings.json); the environment variables below and then
-the flags override them for this run. The app reaches it on the control socket
-(OPENLOOP_CONTROL_SOCKET, else control.sock beside the settings).
+STATE below is ~/Library/Application Support/OpenLoop on macOS and $XDG_STATE_HOME/openloop
+(else ~/.local/state/openloop) on Linux; LOGS is ~/Library/Logs/OpenLoop on macOS and STATE/logs
+on Linux.
 
-  --service NAME     the Mach service to check in for (default dev.openloop.openloopd); it must be
-                     one of the launchd plist's MachServices
+It starts from the settings the OpenLoop app saves (OPENLOOP_SETTINGS, else STATE/settings.json);
+the environment variables below and then the flags override them for this run. The app reaches
+it on the control socket (OPENLOOP_CONTROL_SOCKET, else control.sock beside the settings).
+
+  --service NAME     the service runtimes reach it as (default dev.openloop.openloopd): on macOS
+                     a Mach service, one of the launchd plist's MachServices; on Linux the name of
+                     its socket in $XDG_RUNTIME_DIR/openloop, or the socket's path
   --usb-port PORT    the port the headset connects to, on loopback through its adb reverse
                      tunnel and on its USB network (default OPENLOOP_USB_PORT, else the saved
                      usb_port, 47800 unless changed); 0 picks a free one
@@ -108,23 +121,34 @@ the flags override them for this run. The app reaches it on the control socket
                      (lo0) or a Quest the check misses. The headset protocol has no
                      authentication, so anything on NAME's link can then take the headset's
                      place: never name a shared network such as Wi-Fi
-  --reports DIR      where session reports go (default ~/Library/Logs/OpenLoop/sessions)
+  --no-wifi          do not serve headsets over Wi-Fi (also OPENLOOP_WIFI=off); on any USB port
+                     but 47800 it is off anyway, unless --wifi-port is given
+  --wifi-port PORT   the UDP port paired headsets reach it on over Wi-Fi (default the saved
+                     wifi_port, 47801 unless changed; any free one if it is taken); 0 picks a
+                     free one. Only the instance on USB port 47800 advertises itself over mDNS
+                     and listens beyond loopback
+  --reports DIR      where session reports go (default LOGS/sessions)
   --audio SOURCE     the app's sound in the headset (default OPENLOOP_AUDIO, else the saved
                      audio, tap unless changed): tap captures the app in front with Core Audio
-                     once audio-permission has passed; synthetic sends a test tone instead; off
-                     leaves sound on the Mac
+                     once audio-permission has passed, on macOS only so far; synthetic sends a
+                     test tone instead; off leaves sound on the computer
   --play-on-mac      with tap, the app is heard on the Mac as well as in the headset
-  --audio-state DIR  where the permission's grant and block files live (default
-                     ~/Library/Application Support/OpenLoop)
-  --app-logs DIR     where each library app's output goes, as ID.log (default
-                     ~/Library/Logs/OpenLoop/apps)
+  --audio-state DIR  where the permission's grant and block files live (default STATE)
+  --app-logs DIR     where each library app's output goes, as ID.log (default LOGS/apps)
 
-audio-permission asks once for the System Audio Recording permission by tapping a silent
+wifi shows this computer's Wi-Fi key and the headsets paired with it, and those refused lately
+(OPENLOOP_WIFI_STATE, else STATE, keeps the key and the list). A headset is paired as it links up
+over USB, or with pair: by the start of its key, as wifi lists it, or with no KEY the one headset
+refused in the last ten minutes, or else the next to connect within two minutes. forget unpairs
+one and cuts its link.
+
+audio-permission asks once for macOS's System Audio Recording permission by tapping a silent
 afplay; audio-check captures a known tone and measures it. Both run only as a one-shot launchd
 job (scripts/openloopd.sh audio-permission | audio-check), so the grant is openloopd's own.
+Linux asks no such permission.
 
 apps talks to the running openloopd's app library (OPENLOOP_APPS, else apps.json beside the
-settings): the apps the headset lists and can start on this Mac. register adds an app or
+settings): the apps the headset lists and can start on this computer. register adds an app or
 replaces the one with its ID; --bundle starts a .app's executable, --command a program (a bare
 name is looked up on PATH) in --cwd, else the program's folder; ARGS are passed to either. Each
 app gets OpenLoop as its OpenXR runtime (the manifest OPENLOOP_RUNTIME_JSON names, else this
@@ -136,6 +160,8 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
     const AUDIO_VAR: &str = "OPENLOOP_AUDIO";
     /// `off` turns USB networking off, as `--no-ncm` does.
     const NCM_VAR: &str = "OPENLOOP_NCM";
+    /// `off` turns Wi-Fi off, as `--no-wifi` does.
+    const WIFI_VAR: &str = "OPENLOOP_WIFI";
 
     /// What `parse` reads from the environment.
     struct Environment {
@@ -143,6 +169,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
         /// `None` when unset.
         port: Result<Option<u16>, String>,
         ncm: Option<String>,
+        wifi: Option<String>,
     }
 
     impl Environment {
@@ -155,6 +182,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                     None => Ok(None),
                 },
                 ncm: var(NCM_VAR),
+                wifi: var(WIFI_VAR),
             }
         }
     }
@@ -165,6 +193,8 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
         adb: bool,
         ncm: bool,
         ncm_interface: Option<String>,
+        wifi: bool,
+        wifi_port: u16,
         reports: PathBuf,
         audio: audio::Source,
         play_on_mac: bool,
@@ -184,6 +214,8 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                 usb_port: self.port,
                 ncm_interface: self.ncm_interface.clone(),
                 telemetry_cache_mb: self.telemetry_cache_mb,
+                wifi: self.wifi,
+                wifi_port: self.wifi_port,
             }
         }
     }
@@ -214,12 +246,21 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
             Some("off") => false,
             Some(other) => return Err(format!("{NCM_VAR} is on or off, not {other:?}")),
         };
+        let wifi = match env.wifi.as_deref() {
+            None => saved.wifi,
+            Some("on") => true,
+            Some("off") => false,
+            Some(other) => return Err(format!("{WIFI_VAR} is on or off, not {other:?}")),
+        };
+        let mut wifi_port_given = false;
         let mut options = Options {
             service: openloop_ipc::SERVICE_NAME.to_owned(),
             port: env.port.clone()?.unwrap_or(saved.usb_port),
             adb: saved.adb,
             ncm,
             ncm_interface: saved.ncm_interface.clone(),
+            wifi,
+            wifi_port: saved.wifi_port,
             reports: logs_dir().join("sessions"),
             audio,
             play_on_mac: saved.play_on_mac,
@@ -240,6 +281,14 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                 "--no-adb" => options.adb = false,
                 "--no-ncm" => options.ncm = false,
                 "--ncm-interface" => options.ncm_interface = Some(value()?),
+                "--no-wifi" => options.wifi = false,
+                "--wifi-port" => {
+                    let text = value()?;
+                    options.wifi_port = text
+                        .parse()
+                        .map_err(|_| format!("--wifi-port needs a port, not {text:?}"))?;
+                    wifi_port_given = true;
+                }
                 "--reports" => options.reports = PathBuf::from(value()?),
                 "--audio" => options.audio = audio_source(&value()?)?,
                 "--play-on-mac" => options.play_on_mac = true,
@@ -251,14 +300,19 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
         }
         options.adb &= options.port == USB_PORT;
         options.ncm &= options.port == USB_PORT || options.ncm_interface.is_some();
+        options.wifi &= options.port == USB_PORT || wifi_port_given;
         Ok(options)
     }
 
+    /// LOGS in the usage.
     fn logs_dir() -> PathBuf {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join("Library/Logs/OpenLoop")
+        if cfg!(target_os = "macos") {
+            return std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join("Library/Logs/OpenLoop");
+        }
+        openloop_control::state_dir().join("logs")
     }
 
     pub fn main() -> ExitCode {
@@ -266,6 +320,10 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
         if args.peek().map(String::as_str) == Some("apps") {
             args.next();
             return crate::cli::run(args, USAGE);
+        }
+        if args.peek().map(String::as_str) == Some("wifi") {
+            args.next();
+            return crate::cli::wifi(args, USAGE);
         }
         if let Some(mode) = args.peek().and_then(|a| permission::Mode::parse(a)) {
             args.next();
@@ -281,7 +339,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
             );
             Settings::default()
         });
-        let options = match parse(args.iter().cloned(), &env, &saved) {
+        let mut options = match parse(args.iter().cloned(), &env, &saved) {
             Ok(options) => options,
             Err(e) => {
                 if !e.is_empty() {
@@ -292,7 +350,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
             }
         };
         log!(
-            "openloopd {} (pid {}) serving {}, audio {}{}, USB networking {}",
+            "openloopd {} (pid {}) serving {}, audio {}{}, USB networking {}, Wi-Fi {}",
             env!("CARGO_PKG_VERSION"),
             std::process::id(),
             options.service,
@@ -302,7 +360,8 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
             } else {
                 ""
             },
-            if options.ncm { "on" } else { "off" }
+            if options.ncm { "on" } else { "off" },
+            if options.wifi { "on" } else { "off" }
         );
         if options.ncm
             && let Some(name) = &options.ncm_interface
@@ -322,6 +381,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
         });
         let usb_network = ncm.as_ref().map(QuestInterfaces::current);
         let headset = Headset::observed(Some(hub.clone()));
+        hub.watch_media(media::start(headset.clone(), hub.media_playing()));
         let stage = Arc::new(Stage::new(headset.clone(), hub.clone()));
         let permission = Permission::in_dir(options.audio_state.clone());
         let audio = Audio::start(
@@ -371,9 +431,42 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
             || std::env::var_os(openloop_control::LATENCY_VAR).is_some_and(|v| !v.is_empty()))
         .then(openloop_control::latency_path);
         telemetry.start(hub.clone(), headset.clone(), latency);
+        // Before the USB listeners, so a headset that links up over USB can be paired at once.
+        let wifi = if options.wifi {
+            match Wifi::start(&headset, options.wifi_port, options.port == USB_PORT) {
+                Ok(wifi) => {
+                    hub.watch_wifi(wifi.clone());
+                    wifi.serve();
+                    Some(wifi)
+                }
+                Err(e) => {
+                    log!("no Wi-Fi: {e}");
+                    // What runs is off; the saved setting stays on, so a restart tries again.
+                    options.wifi = false;
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let seen = options.adb.then(|| Arc::new(Seen::default()));
         listen(headset.clone(), options.port, seen.clone(), ncm);
+        #[cfg(target_os = "macos")]
         let _listener = Listener::mach_service(&options.service, daemon);
+        #[cfg(target_os = "linux")]
+        let _listener = match Listener::service(&options.service, daemon) {
+            Ok(listener) => {
+                log!("runtimes connect on {}", listener.path().display());
+                listener
+            }
+            Err(e) => {
+                log!(
+                    "cannot serve runtimes on {} ({e})",
+                    openloop_ipc::socket_path(&options.service).display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
 
         let live = Live {
             hub,
@@ -383,6 +476,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
             usb_network,
             permission: Some(permission),
             notes,
+            wifi,
         };
         let _control = serve_control(
             &options,
@@ -414,16 +508,15 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
     ) -> Option<Server> {
         let socket = openloop_control::socket_path();
         // SAFETY: getppid has no preconditions.
-        let launchd_job = unsafe { libc::getppid() } == 1;
+        let launchd_job = cfg!(target_os = "macos") && unsafe { libc::getppid() } == 1;
+        // systemd gives each run of a unit an INVOCATION_ID.
+        let systemd_unit = std::env::var_os("INVOCATION_ID").is_some_and(|id| !id.is_empty());
         let jobs = match std::env::current_exe() {
             Ok(binary) if launchd_job => Some(Jobs {
                 binary,
                 label: options.service.clone(),
                 state: options.audio_state.clone(),
-                logs: std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_default()
-                    .join("Library/Logs/OpenLoop/audio"),
+                logs: logs_dir().join("audio"),
             }),
             _ => None,
         };
@@ -435,6 +528,8 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                     "restarting at the control API's request{}",
                     if launchd_job {
                         "; launchd starts openloopd again"
+                    } else if systemd_unit {
+                        "; systemd starts openloopd again"
                     } else {
                         ""
                     }
@@ -516,7 +611,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                         }
                         .spawn(),
                         None => log!(
-                            "no adb in $ANDROID_HOME, ~/Library/Android/sdk or PATH; the headset \
+                            "no adb in $ANDROID_HOME, Android Studio's SDK or PATH; the headset \
                              needs `adb reverse tcp:{USB_PORT} tcp:{bound}` set by hand"
                         ),
                     }
@@ -537,6 +632,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                 audio: None,
                 port: Ok(Some(port)),
                 ncm: ncm.map(str::to_owned),
+                wifi: None,
             }
         }
 
@@ -545,6 +641,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                 audio: None,
                 port: Ok(None),
                 ncm: None,
+                wifi: None,
             }
         }
 
@@ -570,6 +667,8 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                 usb_port: 47801,
                 ncm_interface: Some("en7".into()),
                 telemetry_cache_mb: 50,
+                wifi: false,
+                wifi_port: 47900,
             };
             let from_file = saved_then(&saved, &[], unset()).unwrap();
             assert_eq!(from_file.settings(), saved);
@@ -592,6 +691,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                 audio: Some("synthetic".into()),
                 port: Ok(Some(USB_PORT)),
                 ncm: Some("on".into()),
+                wifi: None,
             };
             let from_env = saved_then(&saved, &[], env).unwrap();
             assert_eq!(from_env.audio, audio::Source::Synthetic);
@@ -603,6 +703,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                 audio: Some("synthetic".into()),
                 port: Ok(Some(USB_PORT)),
                 ncm: None,
+                wifi: None,
             };
             let from_flags = saved_then(
                 &Settings::default(),
@@ -620,6 +721,33 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
             assert_eq!(from_flags.audio, audio::Source::Tap);
             assert_eq!(from_flags.port, 0);
             assert!(from_flags.play_on_mac && !from_flags.adb && !from_flags.ncm);
+        }
+
+        #[test]
+        fn wifi_is_on_only_for_the_real_port_or_a_wifi_port_given() {
+            let real = parsed(&[], env(USB_PORT, None)).unwrap();
+            assert!(real.wifi);
+            assert_eq!(real.wifi_port, openloop_wifi::PORT);
+            assert_eq!(openloop_control::DEFAULT_WIFI_PORT, openloop_wifi::PORT);
+            assert!(!parsed(&["--no-wifi"], env(USB_PORT, None)).unwrap().wifi);
+            let off = Environment {
+                wifi: Some("off".into()),
+                ..env(USB_PORT, None)
+            };
+            assert!(!parsed(&[], off).unwrap().wifi);
+            let unclear = Environment {
+                wifi: Some("maybe".into()),
+                ..env(USB_PORT, None)
+            };
+            assert!(parsed(&[], unclear).is_err());
+
+            assert!(
+                !parsed(&[], env(0, None)).unwrap().wifi,
+                "a test instance runs without Wi-Fi"
+            );
+            let test = parsed(&["--wifi-port", "0"], env(0, None)).unwrap();
+            assert!(test.wifi && test.wifi_port == 0);
+            assert!(parsed(&["--wifi-port", "x"], env(0, None)).is_err());
         }
 
         #[test]

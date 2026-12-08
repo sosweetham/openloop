@@ -1,0 +1,1052 @@
+{
+ "streams": [
+  {
+   "index": 0,
+   "codec_name": "hevc",
+   "profile": "Main 10",
+   "codec_type": "video",
+   "width": 3840,
+   "height": 1608,
+   "pix_fmt": "yuv420p10le",
+   "color_transfer": "smpte2084",
+   "disposition": {
+    "default": 1,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "eng",
+    "title": "Spider-Man Into the Spider-Verse 2018 UHD HYBRID BluRay 2160p HDR10+ TrueHD 7.1 Atmos H.265-MgB"
+   }
+  },
+  {
+   "index": 1,
+   "codec_name": "truehd",
+   "profile": "Dolby TrueHD + Dolby Atmos",
+   "codec_type": "audio",
+   "channels": 8,
+   "channel_layout": "7.1",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "eng",
+    "title": "English TrueHD Atmos 7.1 @ 3267 Kbps - Original"
+   }
+  },
+  {
+   "index": 2,
+   "codec_name": "ac3",
+   "codec_type": "audio",
+   "channels": 6,
+   "channel_layout": "5.1(side)",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "eng",
+    "title": "English AC3 5.1 @ 640 Kbps"
+   }
+  },
+  {
+   "index": 3,
+   "codec_name": "eac3",
+   "codec_type": "audio",
+   "channels": 6,
+   "channel_layout": "5.1(side)",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "eng",
+    "title": "English DDP 5.1 @ 1024 Kbps"
+   }
+  },
+  {
+   "index": 4,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "eng",
+    "title": "English"
+   }
+  },
+  {
+   "index": 5,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "eng",
+    "title": "English (SDH)"
+   }
+  },
+  {
+   "index": 6,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "ara",
+    "title": "Arabic"
+   }
+  },
+  {
+   "index": 7,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "bul",
+    "title": "Bulgarian"
+   }
+  },
+  {
+   "index": 8,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "chi",
+    "title": "Chinese (Cantonese)"
+   }
+  },
+  {
+   "index": 9,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "chi",
+    "title": "Chinese (Mandarin Simplified)"
+   }
+  },
+  {
+   "index": 10,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "chi",
+    "title": "Chinese (Mandarin Traditional)"
+   }
+  },
+  {
+   "index": 11,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "hrv",
+    "title": "Croatian"
+   }
+  },
+  {
+   "index": 12,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "cze",
+    "title": "Czech"
+   }
+  },
+  {
+   "index": 13,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "dan",
+    "title": "Danish"
+   }
+  },
+  {
+   "index": 14,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "dut",
+    "title": "Dutch"
+   }
+  },
+  {
+   "index": 15,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "est",
+    "title": "Estonian"
+   }
+  },
+  {
+   "index": 16,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "fin",
+    "title": "Finnish"
+   }
+  },
+  {
+   "index": 17,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "fre",
+    "title": "French (Canadian)"
+   }
+  },
+  {
+   "index": 18,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "fre",
+    "title": "French (Parisian)"
+   }
+  },
+  {
+   "index": 19,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "ger",
+    "title": "German"
+   }
+  },
+  {
+   "index": 20,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "gre",
+    "title": "Greek"
+   }
+  },
+  {
+   "index": 21,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "heb",
+    "title": "Hebrew"
+   }
+  },
+  {
+   "index": 22,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "hun",
+    "title": "Hungarian"
+   }
+  },
+  {
+   "index": 23,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "ice",
+    "title": "Icelandic"
+   }
+  },
+  {
+   "index": 24,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "ind",
+    "title": "Indonesian"
+   }
+  },
+  {
+   "index": 25,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "ita",
+    "title": "Italian"
+   }
+  },
+  {
+   "index": 26,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "kor",
+    "title": "Korean"
+   }
+  },
+  {
+   "index": 27,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "lav",
+    "title": "Latvian"
+   }
+  },
+  {
+   "index": 28,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "lit",
+    "title": "Lithuanian"
+   }
+  },
+  {
+   "index": 29,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "may",
+    "title": "Malay"
+   }
+  },
+  {
+   "index": 30,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "nob",
+    "title": "Norwegian"
+   }
+  },
+  {
+   "index": 31,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "pol",
+    "title": "Polish"
+   }
+  },
+  {
+   "index": 32,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "por",
+    "title": "Portuguese (Iberian)"
+   }
+  },
+  {
+   "index": 33,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "rum",
+    "title": "Romanian"
+   }
+  },
+  {
+   "index": 34,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "rus",
+    "title": "Russian"
+   }
+  },
+  {
+   "index": 35,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "srp",
+    "title": "Serbian"
+   }
+  },
+  {
+   "index": 36,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "slo",
+    "title": "Slovak"
+   }
+  },
+  {
+   "index": 37,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "slv",
+    "title": "Slovenian"
+   }
+  },
+  {
+   "index": 38,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "spa",
+    "title": "Spanish (Castilian)"
+   }
+  },
+  {
+   "index": 39,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "spa",
+    "title": "Spanish (Latin American)"
+   }
+  },
+  {
+   "index": 40,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "swe",
+    "title": "Swedish"
+   }
+  },
+  {
+   "index": 41,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "tha",
+    "title": "Thai"
+   }
+  },
+  {
+   "index": 42,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "tur",
+    "title": "Turkish"
+   }
+  },
+  {
+   "index": 43,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "ukr",
+    "title": "Ukrainian"
+   }
+  },
+  {
+   "index": 44,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "width": 1920,
+   "height": 1080,
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "eng",
+    "title": "English (Commentary)"
+   }
+  },
+  {
+   "index": 45,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "width": 1920,
+   "height": 1080,
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "chi",
+    "title": "Chinese (Cantonese) (Commentary)"
+   }
+  },
+  {
+   "index": 46,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "width": 1920,
+   "height": 1080,
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "chi",
+    "title": "Chinese (Mandarin Simplified) (Commentary)"
+   }
+  },
+  {
+   "index": 47,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "width": 1920,
+   "height": 1080,
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "chi",
+    "title": "Chinese (Mandarin Traditional) (Commentary)"
+   }
+  },
+  {
+   "index": 48,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "width": 1920,
+   "height": 1080,
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "dut",
+    "title": "Dutch (Commentary)"
+   }
+  },
+  {
+   "index": 49,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "width": 1920,
+   "height": 1080,
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "fre",
+    "title": "French (Parisian) (Commentary)"
+   }
+  },
+  {
+   "index": 50,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "width": 1920,
+   "height": 1080,
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "ger",
+    "title": "German (Commentary)"
+   }
+  },
+  {
+   "index": 51,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "width": 1920,
+   "height": 1080,
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "ita",
+    "title": "Italian (Commentary)"
+   }
+  },
+  {
+   "index": 52,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "width": 1920,
+   "height": 1080,
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "kor",
+    "title": "Korean (Commentary)"
+   }
+  },
+  {
+   "index": 53,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "width": 1920,
+   "height": 1080,
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "spa",
+    "title": "Spanish (Castilian) (Commentary)"
+   }
+  },
+  {
+   "index": 54,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "width": 1920,
+   "height": 1080,
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "spa",
+    "title": "Spanish (Latin American) (Commentary)"
+   }
+  },
+  {
+   "index": 55,
+   "codec_name": "hdmv_pgs_subtitle",
+   "codec_type": "subtitle",
+   "width": 1920,
+   "height": 1080,
+   "disposition": {
+    "default": 0,
+    "original": 0,
+    "comment": 0,
+    "forced": 0,
+    "hearing_impaired": 0,
+    "visual_impaired": 0,
+    "attached_pic": 0
+   },
+   "tags": {
+    "language": "tha",
+    "title": "Thai (Commentary)"
+   }
+  }
+ ],
+ "format": {
+  "start_time": "0.000000",
+  "duration": "7010.048000"
+ }
+}

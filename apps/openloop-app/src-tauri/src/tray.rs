@@ -153,6 +153,7 @@ fn describe(status: &Result<Status, CallError>) -> String {
         let route = match link.route {
             Route::Adb => "adb",
             Route::UsbNetwork => "USB networking",
+            Route::Wifi => "Wi-Fi",
         };
         return format!("{name} linked over {route}");
     }

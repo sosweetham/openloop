@@ -14,6 +14,7 @@ fontdue = "0.9"
 glam = "0.34"
 log = "0.4"
 openloop-protocol = { path = "../../packages/rust/protocol" }
+zune-jpeg = "0.5"
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }
@@ -27,6 +28,10 @@ ndk-context = "0.1"
 ndk-sys = { version = "0.6", features = ["audio"] }
 openxr = { version = "0.22", features = ["loaded"] }
 openloop-playout = { path = "../../packages/rust/playout" }
+openloop-wifi = { path = "../../packages/rust/wifi" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+jpeg-encoder = "0.7"

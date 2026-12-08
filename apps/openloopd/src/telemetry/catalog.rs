@@ -126,7 +126,12 @@ fn scalars() -> Vec<Series> {
     use SeriesGroup::{Audio, Link, Tracking, Video};
     let list = vec![
         series("link.up", "Headset linked", "", Link),
-        series("link.route", "Route (1 adb, 2 USB networking)", "", Link),
+        series(
+            "link.route",
+            "Route (1 adb, 2 USB networking, 3 Wi-Fi)",
+            "",
+            Link,
+        ),
         series("link.rtt_ms", "Clock ping round trip", "ms", Link),
         series(
             "link.rtt_best_ms",
@@ -399,7 +404,11 @@ fn headset() -> Vec<Series> {
             "Thermal status (0 none ... 6 shutdown)",
             "",
         ),
-        ("headset.route", "Route (1 adb, 2 USB networking)", ""),
+        (
+            "headset.route",
+            "Route (1 adb, 2 USB networking, 3 Wi-Fi)",
+            "",
+        ),
     ]
     .into_iter()
     .map(|(id, name, unit)| series(id, name, unit, Headset))

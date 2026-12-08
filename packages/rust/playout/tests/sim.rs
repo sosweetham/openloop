@@ -569,7 +569,7 @@ fn run(s: &Scenario) -> Report {
         report.extra_ms_max = report.extra_ms_max.max(extra_ms);
         report.extra_ms_final = extra_ms;
 
-        for (i, frame) in out.chunks_exact(2).enumerate() {
+        for (i, frame) in out.as_chunks::<2>().0.iter().enumerate() {
             let t = dac.heard((written + i as i64) as f64);
             let (l, r) = (f64::from(frame[0]), f64::from(frame[1]));
             let amplitude = (l * l + r * r).sqrt() / AMPLITUDE;

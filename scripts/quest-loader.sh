@@ -4,7 +4,11 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-ndk="${ANDROID_NDK_HOME:-$(ls -d "$HOME"/Library/Android/sdk/ndk/* | sort -V | tail -1)}"
+case "$(uname -s)" in
+  Darwin) default_sdk="$HOME/Library/Android/sdk" ;;
+  *) default_sdk="$HOME/Android/Sdk" ;;
+esac
+ndk="${ANDROID_NDK_HOME:-$(ls -d "${ANDROID_HOME:-$default_sdk}"/ndk/* | sort -V | tail -1)}"
 out="$root/build/quest-loader"
 
 cmake -S "$root/third_party/OpenXR-SDK-Source" -B "$out" -G Ninja \

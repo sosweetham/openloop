@@ -80,6 +80,11 @@ pub struct DeviceProfile {
     pub audio_sample_rate: u32,
     /// At most [`MAX_AUDIO_CHANNELS`].
     pub audio_channels: u8,
+    /// The hardware video decoders the client has. Empty for a client that predates the list:
+    /// the Mac then goes by `supports_hevc`.
+    pub video_decoders: Vec<VideoDecoder>,
+    /// The high dynamic range transfers the client tone-maps itself, [`hdr`] flags.
+    pub hdr: u8,
 }
 
 /// The client's first message on every link. `version` leads the payload in every protocol
@@ -269,6 +274,592 @@ impl ClientStats {
     pub const UNKNOWN: u8 = u8::MAX;
 }
 
+/// A wire code this build does not know. Only decoding makes one, so a known code always
+/// arrives as its own variant and every value survives a round trip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Unknown(u8);
+
+impl Unknown {
+    pub fn code(self) -> u8 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for Unknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// What a [`MediaEntry`] is. A kind this build does not know arrives as `Other`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MediaKind {
+    Folder,
+    /// A removable drive's top folder.
+    Drive,
+    Video,
+    Audio,
+    Image,
+    Other(Unknown),
+}
+
+impl MediaKind {
+    pub fn code(self) -> u8 {
+        match self {
+            MediaKind::Folder => 1,
+            MediaKind::Drive => 2,
+            MediaKind::Video => 3,
+            MediaKind::Audio => 4,
+            MediaKind::Image => 5,
+            MediaKind::Other(unknown) => unknown.code(),
+        }
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => MediaKind::Folder,
+            2 => MediaKind::Drive,
+            3 => MediaKind::Video,
+            4 => MediaKind::Audio,
+            5 => MediaKind::Image,
+            code => MediaKind::Other(Unknown(code)),
+        }
+    }
+
+    /// Opening it lists what it holds.
+    pub fn is_folder(self) -> bool {
+        matches!(self, MediaKind::Folder | MediaKind::Drive)
+    }
+}
+
+/// One thing in a folder of the Mac's (docs/ARCHITECTURE.md § Media).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaEntry {
+    pub name: String,
+    /// The Mac's own name for it, which the client sends back as is to open it.
+    pub path: String,
+    pub kind: MediaKind,
+    /// Bytes; 0 for folders.
+    pub size: u64,
+}
+
+/// The answer to [`Message::BrowseMedia`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaListing {
+    pub request: u32,
+    /// The folder listed, as the Mac names it; empty for the places (home, drives).
+    pub path: String,
+    /// What to call it.
+    pub title: String,
+    /// The folder above it, or empty for the places.
+    pub parent: String,
+    /// Folders first, then by name.
+    pub entries: Vec<MediaEntry>,
+    /// For the wearer: why the folder could not be listed or was cut short; empty when it was
+    /// listed whole.
+    pub note: String,
+}
+
+/// The answer to [`Message::FetchPicture`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaPicture {
+    pub request: u32,
+    /// A baseline JPEG, upright, at most the size asked for on its longer side; empty when the
+    /// entry has no picture.
+    pub jpeg: Vec<u8>,
+    /// Why there is none; empty when there is one.
+    pub note: String,
+}
+
+/// A coding format a [`MediaVideoFormat`] carries. The Mac converts anything else to one of
+/// these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+    Other(Unknown),
+}
+
+impl VideoCodec {
+    pub fn code(self) -> u8 {
+        match self {
+            VideoCodec::H264 => 1,
+            VideoCodec::Hevc => 2,
+            VideoCodec::Other(unknown) => unknown.code(),
+        }
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => VideoCodec::H264,
+            2 => VideoCodec::Hevc,
+            code => VideoCodec::Other(Unknown(code)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaVideoFormat {
+    pub codec: VideoCodec,
+    pub width: u32,
+    pub height: u32,
+    /// The parameter sets the decoder is configured with, Annex-B.
+    pub config: Vec<u8>,
+}
+
+/// A movie or a song started playing (docs/ARCHITECTURE.md § Media). Its sound comes as an
+/// ordinary audio stream; its pictures as [`Message::MediaFrame`]s.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaStarted {
+    /// Names this playback in every message about it; it counts up across links.
+    pub session: u32,
+    pub path: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// 0 when unknown.
+    pub duration_ms: u64,
+    /// `None` for sound alone.
+    pub video: Option<MediaVideoFormat>,
+    /// Which of the folder's tracks this is, from 1, and how many there are; 0 for a movie.
+    pub track: u16,
+    pub tracks: u16,
+    /// About `video`, which is segment 1's.
+    pub video_info: VideoInfo,
+}
+
+/// One access unit of a playing movie, Annex-B, or a piece of one: a unit larger than
+/// [`MAX_MEDIA_CHUNK`] is cut into pieces so sound and clock pings are not held up behind it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaFrame {
+    pub session: u32,
+    /// Counts the times the Mac restarted the stream, at a seek; a segment's first unit is a
+    /// keyframe, and units of an older segment are stale.
+    pub segment: u32,
+    /// Media time, microseconds.
+    pub pts_us: i64,
+    pub keyframe: bool,
+    /// Where `data` starts in the unit, and the unit's whole length.
+    pub offset: u32,
+    pub total: u32,
+    pub data: Vec<u8>,
+}
+
+/// Where a playback is: media time `position_us` is shown and heard at client time `at`, and
+/// from there runs at rate 1 unless `paused`. Sent at every start, seek, pause and resume, and
+/// about once a second between.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MediaClock {
+    pub session: u32,
+    pub segment: u32,
+    pub position_us: i64,
+    pub at: ClientTime,
+    pub paused: bool,
+}
+
+/// A subtitle: `text` is shown from media time `start_us` until `end_us`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaCue {
+    pub session: u32,
+    pub segment: u32,
+    pub start_us: i64,
+    pub end_us: i64,
+    pub text: String,
+}
+
+/// What the wearer asks of the playing media.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaControl {
+    Pause,
+    Resume,
+    Seek {
+        position_ms: u64,
+    },
+    /// The folder's next or previous track.
+    Next,
+    Previous,
+    Stop,
+}
+
+/// An enum carried as a `u8` wire code, with `Other` for a code this build does not know.
+macro_rules! coded {
+    ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident = $code:literal,)+ }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $($(#[$vmeta])* $variant,)+
+            Other(Unknown),
+        }
+
+        impl $name {
+            pub fn code(self) -> u8 {
+                match self {
+                    $($name::$variant => $code,)+
+                    $name::Other(unknown) => unknown.code(),
+                }
+            }
+
+            pub fn from_code(code: u8) -> Self {
+                match code {
+                    $($code => $name::$variant,)+
+                    code => $name::Other(Unknown(code)),
+                }
+            }
+        }
+    };
+}
+
+coded! {
+    /// What a [`MediaTrack`] carries.
+    #[derive(Default)]
+    TrackKind {
+        #[default]
+        Audio = 1,
+        Subtitle = 2,
+    }
+}
+
+/// [`MediaTrack::flags`].
+pub mod track_flag {
+    pub const DEFAULT: u16 = 1 << 0;
+    /// The disposition says forced, or the title "forced".
+    pub const FORCED: u16 = 1 << 1;
+    /// The disposition says so, or the title "SDH" or "CC".
+    pub const HEARING_IMPAIRED: u16 = 1 << 2;
+    /// The disposition says comment, or the title "commentary".
+    pub const COMMENTARY: u16 = 1 << 3;
+    /// The disposition says original, or the title "original".
+    pub const ORIGINAL: u16 = 1 << 4;
+    /// A file beside the movie.
+    pub const EXTERNAL: u16 = 1 << 5;
+    /// PGS, VobSub or DVB: sent as [`super::MediaImageCue`]s.
+    pub const BITMAP: u16 = 1 << 6;
+    /// Listed, but cannot be chosen.
+    pub const UNSUPPORTED: u16 = 1 << 7;
+    /// Audio description.
+    pub const VISUAL_IMPAIRED: u16 = 1 << 8;
+}
+
+/// [`TrackChoice::subtitle`] for none.
+pub const NO_TRACK: u32 = u32::MAX;
+/// Ids of files beside the movie start here; below it an id is the file's stream index.
+pub const EXTERNAL_TRACK_BASE: u32 = 0x4000_0000;
+/// The most tracks of one kind a [`MediaTracks`] lists.
+pub const MAX_MEDIA_TRACKS: usize = 256;
+
+/// An audio or subtitle stream a movie can play (not a song's number in its folder).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MediaTrack {
+    pub id: u32,
+    pub kind: TrackKind,
+    /// `ffprobe`'s `codec_name`: "truehd", "eac3", "hdmv_pgs_subtitle", "subrip".
+    pub codec: String,
+    /// As the file says: ISO 639-2, B or T form, or two letters; empty when unknown.
+    pub language: String,
+    /// The stream's title tag, or the external file's name.
+    pub title: String,
+    /// 0 for subtitles.
+    pub channels: u8,
+    /// "7.1", "5.1(side)"; empty for subtitles.
+    pub layout: String,
+    /// [`track_flag`]s.
+    pub flags: u16,
+}
+
+coded! {
+    /// How a movie's sound is mixed down to the headset's channels.
+    #[derive(Default)]
+    AudioMix {
+        #[default]
+        Standard = 0,
+        Night = 1,
+        Dialogue = 2,
+    }
+}
+
+/// Which tracks a movie plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrackChoice {
+    /// A [`MediaTrack::id`].
+    pub audio: u32,
+    /// A [`MediaTrack::id`], or [`NO_TRACK`] for none.
+    pub subtitle: u32,
+    /// Of `subtitle`, only what the stream marks forced (bitmap tracks).
+    pub forced_only: bool,
+    pub mix: AudioMix,
+}
+
+impl Default for TrackChoice {
+    fn default() -> Self {
+        Self {
+            audio: NO_TRACK,
+            subtitle: NO_TRACK,
+            forced_only: false,
+            mix: AudioMix::Standard,
+        }
+    }
+}
+
+/// Mac → client, right after [`MediaStarted`] for a movie and after every change of choice.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MediaTracks {
+    pub session: u32,
+    pub audio: Vec<MediaTrack>,
+    pub subtitles: Vec<MediaTrack>,
+    pub chosen: TrackChoice,
+    /// For the wearer: why a choice was not taken; empty otherwise.
+    pub note: String,
+}
+
+/// A remembered track, matched again by id, else by codec, language and title.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrackKey {
+    pub id: u32,
+    pub codec: String,
+    pub language: String,
+    pub title: String,
+}
+
+/// A movie's last choice of tracks, kept by the headset.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrackMemory {
+    pub audio: TrackKey,
+    /// Id [`NO_TRACK`]: off.
+    pub subtitle: TrackKey,
+    pub forced_only: bool,
+}
+
+coded! {
+    /// When a movie's subtitles show unless the wearer chose otherwise.
+    #[derive(Default)]
+    SubtitlePolicy {
+        /// When the sound is not in a language of the wearer's.
+        #[default]
+        Foreign = 0,
+        Always = 1,
+        ForcedOnly = 2,
+        Off = 3,
+    }
+}
+
+/// A subtitle drawn by the Mac: `rects` over a `canvas_width` x `canvas_height` frame (PGS: the
+/// disc's 1920x1080), shown from `start_us` until `end_us`, or with `end_us == i64::MAX` until the
+/// segment's next image cue starts. No rects clears.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MediaImageCue {
+    pub session: u32,
+    pub segment: u32,
+    pub start_us: i64,
+    pub end_us: i64,
+    pub canvas_width: u16,
+    pub canvas_height: u16,
+    /// Straight-alpha RGBA, at most 256.
+    pub palette: Vec<[u8; 4]>,
+    pub rects: Vec<CueRect>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CueRect {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    /// Rows top first, as (count 1..=255, palette index) byte pairs; a run never crosses a row.
+    pub runs: Vec<u8>,
+}
+
+/// The most entries a [`MediaImageCue::palette`] holds.
+pub const MAX_CUE_PALETTE: usize = 256;
+/// The most bytes of runs one [`MediaImageCue`] carries.
+pub const MAX_IMAGE_CUE_BYTES: usize = 2 << 20;
+
+/// ITU-T H.273 code points; 0 is unspecified.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoColor {
+    pub primaries: u8,
+    pub transfer: u8,
+    pub matrix: u8,
+    pub full_range: bool,
+    pub bit_depth: u8,
+}
+
+/// SMPTE ST 2086 mastering display colour volume.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mastering {
+    /// R, G, B, then white, as (x, y); units of 0.00002.
+    pub primaries: [[u16; 2]; 4],
+    /// Units of 0.0001 cd/m².
+    pub max_luminance: u32,
+    pub min_luminance: u32,
+}
+
+coded! {
+    /// The most a movie's pictures are sent at: the width of each rung, its aspect kept.
+    #[derive(Default)]
+    Resolution {
+        /// The Mac picks and changes it as the link and the headset keep up.
+        #[default]
+        Auto = 0,
+        /// The file's own pictures.
+        Original = 1,
+        P2160 = 2,
+        P1440 = 3,
+        P1080 = 4,
+        P720 = 5,
+    }
+}
+
+/// What the wearer asks of a movie's stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamQuality {
+    pub resolution: Resolution,
+    /// 0: no cap.
+    pub max_kbps: u32,
+}
+
+coded! {
+    /// Why a movie's pictures are sent as they are.
+    #[derive(Default)]
+    QualityReason {
+        #[default]
+        Chosen = 1,
+        /// The rung asked for cannot be decoded by the headset.
+        Undecodable = 2,
+        LinkSlow = 3,
+        HeadsetBehind = 4,
+        MacBehind = 5,
+        /// Back up after a fall.
+        Recovered = 6,
+    }
+}
+
+/// What a movie's pictures are, beyond their format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoInfo {
+    /// (num, den); (0, 1) unknown.
+    pub frame_rate: (u32, u32),
+    pub color: VideoColor,
+    pub mastering: Option<Mastering>,
+    /// cd/m²; 0 unknown.
+    pub max_cll: u16,
+    pub max_fall: u16,
+    /// Its units carry ST 2094-40 SEI.
+    pub hdr10plus: bool,
+    /// The Mac re-encoded it.
+    pub transcoded: bool,
+    /// [`Resolution::P2160`] to [`Resolution::P720`], or [`Resolution::Original`] when sent as it
+    /// is.
+    pub rung: Resolution,
+    /// Average of what is sent; 0 unknown.
+    pub kbps: u32,
+    pub reason: QualityReason,
+}
+
+/// Mac → client: from `segment` on, the movie's pictures are `format`; the client replaces its
+/// decoder at that segment. Sent before the segment's first [`MediaFrame`], only when format or
+/// info differ from the last.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaVideo {
+    pub session: u32,
+    pub segment: u32,
+    pub format: MediaVideoFormat,
+    pub info: VideoInfo,
+}
+
+/// Client → Mac about once a second while a movie plays; covers `interval_ns` ending at `at`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MediaHealth {
+    pub session: u32,
+    pub segment: u32,
+    pub at: ClientTime,
+    pub interval_ns: i64,
+    pub received: u32,
+    pub fed: u32,
+    pub decoded: u32,
+    pub shown: u32,
+    /// Decoded, let go unseen because a newer one was due.
+    pub passed: u32,
+    /// First shown more than half a display period after its time.
+    pub late: u32,
+    /// Came out of the decoder after its own due time.
+    pub late_out: u32,
+    /// Loop turns with nothing ready and the first in the decoder due.
+    pub starved: u32,
+    /// Units waiting for the decoder.
+    pub waiting_max: u32,
+    /// Units in the decoder.
+    pub ahead_max: u32,
+    /// The newest received unit's time minus media now.
+    pub buffered_ms: i32,
+    pub decode_ms_mean: f32,
+    pub decode_ms_max: f32,
+    pub bytes: u64,
+    pub display_period_ms: f32,
+    /// Render-loop display frames missed.
+    pub frames_missed: u32,
+    pub thermal_status: u8,
+}
+
+/// [`DeviceProfile::hdr`] flags: what the client tone-maps itself.
+pub mod hdr {
+    pub const PQ: u8 = 1;
+    pub const HLG: u8 = 2;
+    pub const HDR10PLUS: u8 = 4;
+}
+
+/// A hardware decoder of the client's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoDecoder {
+    pub codec: VideoCodec,
+    pub ten_bit: bool,
+    pub max_width: u32,
+    pub max_height: u32,
+    /// Luma samples a second at most.
+    pub max_pixel_rate: u64,
+    pub max_kbps: u32,
+}
+
+/// The most decoders a [`DeviceProfile`] lists.
+pub const MAX_VIDEO_DECODERS: usize = 16;
+/// The most languages a [`MediaPrefs`] lists.
+pub const MAX_LANGUAGES: usize = 32;
+
+/// What the wearer wants of a movie, sent with [`Message::PlayMedia`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MediaPrefs {
+    /// The wearer's, most wanted first (ISO 639-2/B).
+    pub languages: Vec<String>,
+    pub subtitles: SubtitlePolicy,
+    /// This file's last choice, kept by the headset.
+    pub remembered: Option<TrackMemory>,
+    pub mix: AudioMix,
+    pub quality: StreamQuality,
+}
+
+/// A Mac the headset can reach over Wi-Fi.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WifiHost {
+    /// The key its Wi-Fi node is known by.
+    pub key: [u8; 32],
+    /// What the wearer knows it by: its host name.
+    pub name: String,
+    /// Where it listens on the local network, as `ip:port`; mDNS finds it again once these
+    /// change.
+    pub addresses: Vec<String>,
+}
+
+/// The most addresses one [`WifiHost`] carries.
+pub const MAX_WIFI_ADDRESSES: usize = 32;
+/// The most entries one [`MediaListing`] carries.
+pub const MAX_MEDIA_ENTRIES: usize = 20_000;
+/// The most bytes the entries of one [`MediaListing`] take on the wire: room to spare inside a
+/// framed message, however long their names.
+pub const MAX_MEDIA_LISTING_BYTES: usize = 16 << 20;
+/// The largest piece of an access unit one [`Message::MediaFrame`] carries.
+pub const MAX_MEDIA_CHUNK: usize = 256 << 10;
+/// The largest JPEG one [`MediaPicture`] carries.
+pub const MAX_PICTURE_BYTES: usize = 16 << 20;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
     ClientHello(ClientHello),
@@ -331,4 +922,72 @@ pub enum Message {
     },
     /// Client → Mac, about once a second.
     ClientStats(ClientStats),
+    /// Client → Mac: list folder `path`, or the places (home, drives) for an empty one. Only
+    /// folders and media are listed, and only under the places (docs/ARCHITECTURE.md § Media).
+    BrowseMedia {
+        request: u32,
+        path: String,
+    },
+    /// Mac → client.
+    MediaListing(MediaListing),
+    /// Client → Mac: a picture of entry `path` at most `size` pixels on a side: the photo
+    /// itself, a movie's poster or a frame of it, a song's album art.
+    FetchPicture {
+        request: u32,
+        path: String,
+        size: u16,
+    },
+    /// Mac → client.
+    MediaPicture(MediaPicture),
+    /// Client → Mac: play movie or song `path` from `start_ms`, replacing whatever plays; a song
+    /// is followed by the rest of its folder's.
+    PlayMedia {
+        path: String,
+        start_ms: u64,
+        prefs: MediaPrefs,
+    },
+    /// Client → Mac: about playback `session`; ignored for any other.
+    ControlMedia {
+        session: u32,
+        control: MediaControl,
+    },
+    /// Mac → client.
+    MediaStarted(MediaStarted),
+    /// Mac → client.
+    MediaFrame(MediaFrame),
+    /// Mac → client.
+    MediaClock(MediaClock),
+    /// Mac → client.
+    MediaCue(MediaCue),
+    /// Mac → client: playback `session` is over; `note` says why when it did not just end.
+    MediaEnded {
+        session: u32,
+        note: String,
+    },
+    /// Client → Mac, after its hello on every route: the key the headset's Wi-Fi node is known
+    /// by. The Mac answers with [`Message::WifiHost`]; over USB it also pairs the key
+    /// (docs/ARCHITECTURE.md § Wi-Fi).
+    PairWifi {
+        key: [u8; 32],
+    },
+    /// Mac → client: how to reach the Mac over Wi-Fi.
+    WifiHost(WifiHost),
+    /// Mac → client.
+    MediaTracks(MediaTracks),
+    /// Client → Mac: play these tracks of movie `session` from where it is.
+    ChooseTracks {
+        session: u32,
+        choice: TrackChoice,
+    },
+    /// Mac → client.
+    MediaImageCue(MediaImageCue),
+    /// Mac → client.
+    MediaVideo(MediaVideo),
+    /// Client → Mac: stream movie `session` at this quality from now on.
+    SetMediaQuality {
+        session: u32,
+        quality: StreamQuality,
+    },
+    /// Client → Mac.
+    MediaHealth(MediaHealth),
 }

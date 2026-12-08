@@ -970,10 +970,13 @@ mod tests {
             Some("exited with status 3")
         );
         let log = fs::read_to_string(dir.join("logs/quick.log")).unwrap();
+        // /bin is a link to /usr/bin on some Linux systems, and the shell reports where it is.
+        let bin = fs::canonicalize("/bin").unwrap();
         assert!(
             log.contains(&format!(
-                "runtime={} value=seven service=dev.openloop.test dir=/bin",
-                dir.join("runtime.json").display()
+                "runtime={} value=seven service=dev.openloop.test dir={}",
+                dir.join("runtime.json").display(),
+                bin.display()
             )),
             "{log}"
         );

@@ -4,7 +4,8 @@
 #   in-process: the headset link runs inside hello_xr (OPENLOOP_INPROCESS=1).
 #   openloopd:    this checkout's openloopd runs under a throwaway launchd label and Mach
 #               service, with a synthetic tone for each app's sound; one hello_xr is
-#               killed mid-stream and a second takes over the same headset link.
+#               killed mid-stream and a second takes over the same headset link and
+#               stalls for 1.5 s, which the stream must ride out without a keyframe.
 # Fails unless the video arrives at the headset's refresh rate, every stream starts with
 # a keyframe and has no gaps or errors; in openloopd mode also unless the tone arrives
 # intact in continuous packets, spaced by their frames and due about the pipeline latency
