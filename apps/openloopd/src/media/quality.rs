@@ -69,9 +69,11 @@ const BAD_WINDOWS: u32 = 2;
 const UP_AFTER_MS: i64 = 30_000;
 /// An upgrade that goes bad this soon is undone.
 const UPGRADE_TRIAL_MS: i64 = 20_000;
-/// A downgrade for the headset's sake whose rung is as bad once settled, this soon, as the one
-/// it left did not help: it is undone. A lower rung always asks less of the link and the Mac.
+/// A downgrade for the headset's sake whose rung is, this soon and for [`NO_BETTER_WINDOWS`]
+/// settled windows in a row, as far behind as the window that moved it did not help: it is
+/// undone. A move restarts the segment, so an undo waits for more than one window.
 const DOWNGRADE_TRIAL_MS: i64 = 25_000;
+const NO_BETTER_WINDOWS: u32 = 2;
 /// A rung an upgrade or a downgrade failed at is not tried again for this long, doubling each
 /// time up to [`MOST_BACKOFF_MS`].
 const FIRST_BACKOFF_MS: i64 = 5 * 60_000;
@@ -93,6 +95,8 @@ pub struct Sample {
     pub sent_kbps: u32,
     /// The Mac converted slower than the movie plays.
     pub mac_behind: bool,
+    /// The headset's menu was open: its render loop may miss display frames for it.
+    pub menu_open: bool,
 }
 
 /// How a window went.
@@ -125,9 +129,7 @@ pub struct Auto {
     switched_at_ms: Option<i64>,
     /// An upgrade on trial: the rung it came from and when.
     trial: Option<(usize, i64)>,
-    /// A downgrade on trial: the rung it came from, when, and whether the window that moved it
-    /// was severe.
-    down_trial: Option<(usize, i64, bool)>,
+    down_trial: Option<DownTrial>,
     /// Per ladder rung: not tried before this time, and the wait the next failure gets; for
     /// going up to it, and for going down to it.
     blocked: Vec<(i64, i64)>,
@@ -135,6 +137,19 @@ pub struct Auto {
     reason: QualityReason,
     /// The last window judged, for the log.
     judged: Window,
+    /// The last move undid one that did not help.
+    undid: bool,
+}
+
+/// A downgrade for the headset's sake, on trial.
+#[derive(Clone, Copy, Debug)]
+struct DownTrial {
+    from: usize,
+    since_ms: i64,
+    /// [`Window::behind`] of the window that moved it.
+    behind: f64,
+    /// Settled windows in a row since, as far behind.
+    no_better: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -143,11 +158,10 @@ struct Window {
     decoded: u32,
     /// Came out of the decoder after their time: the decoder, the link or the Mac is behind.
     late_out: u32,
-    /// Passed over or shown late in reports with no display frame missed. A render loop that
-    /// misses frames (the menu open, a decoder being made) shows pictures late at any rung.
+    /// Passed over or shown late in reports with the menu closed. The menu open makes the render
+    /// loop miss display frames, which shows pictures late at any rung.
     shown_late: u32,
     starved: u32,
-    frames_missed: u32,
     buffered_min_ms: Option<i32>,
     link_slow: bool,
     mac_behind: bool,
@@ -160,10 +174,9 @@ impl Window {
         self.reports += 1;
         self.decoded += h.decoded;
         self.late_out += h.late_out;
-        if h.frames_missed == 0 {
+        if !s.menu_open {
             self.shown_late += h.passed + h.late;
         }
-        self.frames_missed += h.frames_missed;
         self.starved += h.starved;
         self.buffered_min_ms = Some(
             self.buffered_min_ms
@@ -172,6 +185,12 @@ impl Window {
         self.link_slow |= s.link_kbps.is_some_and(|k| k < rate_kbps);
         self.mac_behind |= s.mac_behind;
         self.thermal = self.thermal.max(h.thermal_status);
+    }
+
+    /// How far behind the headset is: its pictures late or passed over, and its stretches
+    /// starved, per picture decoded.
+    fn behind(&self) -> f64 {
+        f64::from(self.late_out + self.shown_late + self.starved) / f64::from(self.decoded.max(1))
     }
 
     fn verdict(&self) -> Verdict {
@@ -245,6 +264,7 @@ impl Auto {
             down_trial: None,
             reason: QualityReason::Chosen,
             judged: Window::default(),
+            undid: false,
         };
         auto.at = auto.starting_rung();
         auto
@@ -319,6 +339,7 @@ impl Auto {
         self.trial = None;
         self.down_trial = None;
         self.reason = QualityReason::Chosen;
+        self.undid = false;
         self.moved(now_ms);
         self.rung()
     }
@@ -336,6 +357,11 @@ impl Auto {
         format!("{:?}", self.judged)
     }
 
+    /// The last move undid an upgrade or a downgrade that did not help.
+    pub fn undid(&self) -> bool {
+        self.undid
+    }
+
     /// Takes in a second of the stream; a rung to switch to, and why, when Auto moves.
     pub fn observe(&mut self, now_ms: i64, sample: &Sample) -> Option<(Resolution, QualityReason)> {
         self.learn_link(sample);
@@ -343,31 +369,35 @@ impl Auto {
         if self.window.reports < WINDOW_REPORTS {
             return None;
         }
-        let verdict = self.window.verdict();
         self.judged = std::mem::take(&mut self.window);
+        let verdict = self.judged.verdict();
         if !self.is_auto() {
             return None;
         }
         // The windows of a segment's start, or of the first seconds after a switch, say little
-        // of the rung: only an upgrade on trial is judged by them.
+        // of the rung: the lead and the buffer are still filling. Only an upgrade on trial is
+        // judged by them, and only when the headset cannot show the rung at all.
         let settled = now_ms - self.settled_at_ms >= SETTLE_MS;
         let may_switch = settled
             && self
                 .switched_at_ms
                 .is_none_or(|at| now_ms - at >= BETWEEN_SWITCHES_MS);
-        if let Some((_, since, _)) = self.down_trial
-            && now_ms - since >= DOWNGRADE_TRIAL_MS
+        if self
+            .down_trial
+            .is_some_and(|t| now_ms - t.since_ms >= DOWNGRADE_TRIAL_MS)
         {
             self.down_trial = None;
+        }
+        if self
+            .trial
+            .is_some_and(|(_, since)| now_ms - since >= UPGRADE_TRIAL_MS)
+        {
+            self.trial = None;
         }
         match verdict {
             Verdict::Good => {
                 self.bad_in_a_row = 0;
-                if let Some((_, since)) = self.trial
-                    && now_ms - since >= UPGRADE_TRIAL_MS
-                {
-                    self.trial = None;
-                }
+                self.down_trial = None;
                 let up = self.at.checked_sub(1)?;
                 let headroom = f64::from(self.rate_of(self.ladder[up])) <= 0.6 * self.link_kbps;
                 let passed = sample.health.passed * 100 < sample.health.decoded.max(1);
@@ -378,32 +408,42 @@ impl Auto {
                     && now_ms >= self.blocked[up].0
                 {
                     self.trial = Some((self.at, now_ms));
-                    return Some(self.switch(up, QualityReason::Recovered, now_ms));
+                    return Some(self.switch(up, QualityReason::Recovered, now_ms, false));
                 }
                 None
             }
             Verdict::Bad(reason) | Verdict::Severe(reason) => {
                 self.good_since_ms = now_ms;
-                if let Some((from, since)) = self.trial.take()
-                    && now_ms - since < UPGRADE_TRIAL_MS
+                let severe = matches!(verdict, Verdict::Severe(_));
+                if let Some((from, _)) = self.trial
+                    && (settled || (severe && reason == QualityReason::HeadsetBehind))
                 {
+                    self.trial = None;
                     let (_, wait) = self.blocked[self.at];
                     self.blocked[self.at] = (now_ms + wait, (wait * 2).min(MOST_BACKOFF_MS));
-                    return Some(self.switch(from, reason, now_ms));
+                    return Some(self.switch(from, reason, now_ms, true));
                 }
                 if !settled {
                     return None;
                 }
-                let severe = matches!(verdict, Verdict::Severe(_));
-                if let Some((from, _, was_severe)) = self.down_trial.take()
-                    && (severe || !was_severe)
-                {
-                    // As bad a rung lower: the rung was not what held the movie back.
-                    let (_, wait) = self.down_blocked[self.at];
-                    for blocked in &mut self.down_blocked[self.at..] {
-                        *blocked = (now_ms + wait, (wait * 2).min(MOST_BACKOFF_MS));
+                if let Some(trial) = &mut self.down_trial {
+                    if reason == QualityReason::HeadsetBehind
+                        && self.judged.behind() >= trial.behind
+                    {
+                        trial.no_better += 1;
+                        if trial.no_better < NO_BETTER_WINDOWS {
+                            return None;
+                        }
+                        // As far behind a rung lower: the rung was not what held the movie back.
+                        let from = trial.from;
+                        self.down_trial = None;
+                        let (_, wait) = self.down_blocked[self.at];
+                        for blocked in &mut self.down_blocked[self.at..] {
+                            *blocked = (now_ms + wait, (wait * 2).min(MOST_BACKOFF_MS));
+                        }
+                        return Some(self.switch(from, QualityReason::Recovered, now_ms, true));
                     }
-                    return Some(self.switch(from, QualityReason::Recovered, now_ms));
+                    trial.no_better = 0;
                 }
                 self.bad_in_a_row += 1;
                 if !may_switch || !(severe || self.bad_in_a_row >= BAD_WINDOWS) {
@@ -415,10 +455,15 @@ impl Auto {
                     .rev()
                     .find(|&i| now_ms >= self.down_blocked[i].0)?;
                 let from = self.at;
-                let switched = self.switch(to, reason, now_ms);
-                if reason == QualityReason::HeadsetBehind {
-                    self.down_trial = Some((from, now_ms, severe));
-                }
+                let behind = self.judged.behind();
+                let switched = self.switch(to, reason, now_ms, false);
+                self.down_trial = (reason == QualityReason::HeadsetBehind && behind > 0.0)
+                    .then_some(DownTrial {
+                        from,
+                        since_ms: now_ms,
+                        behind,
+                        no_better: 0,
+                    });
                 Some(switched)
             }
         }
@@ -429,9 +474,11 @@ impl Auto {
         to: usize,
         reason: QualityReason,
         now_ms: i64,
+        undo: bool,
     ) -> (Resolution, QualityReason) {
         self.at = to;
         self.reason = reason;
+        self.undid = undo;
         self.switched_at_ms = Some(now_ms);
         self.moved(now_ms);
         (self.rung(), reason)
@@ -565,12 +612,13 @@ mod tests {
         let mut a2 = Auto::new(StreamQuality::default(), 3840, 23_000, true, 300_000, 0);
         run(&mut a2, 0, 12, |_| sample(8, 600));
         assert_eq!(run(&mut a2, 12, up_at - 11, |_| sample(0, 600)).len(), 1);
-        // It goes bad at once: undone, and the rung is not tried again for five minutes.
-        let back = run(&mut a2, up_at + 1, 8, |_| sample(3, 600));
+        // It goes bad at once: undone once settled, and the rung is not tried again for five
+        // minutes.
+        let back = run(&mut a2, up_at + 1, 16, |_| sample(3, 600));
         assert_eq!(back[0].1, Resolution::P1080, "{back:?}");
-        let later = run(&mut a2, up_at + 9, 200, |_| sample(0, 600));
+        let later = run(&mut a2, up_at + 17, 200, |_| sample(0, 600));
         assert!(later.is_empty(), "blocked: {later:?}");
-        let much_later = run(&mut a2, up_at + 9 + 200, 200, |_| sample(0, 600));
+        let much_later = run(&mut a2, up_at + 17 + 200, 200, |_| sample(0, 600));
         assert_eq!(
             much_later[0].1,
             Resolution::P1440,
@@ -640,26 +688,52 @@ mod tests {
         assert_eq!(a.ask(fixed, 5_000), Resolution::P1440);
     }
 
-    /// A second of a movie as the headset reported it while its menu was open: pictures shown
-    /// late or passed over because display frames were missed, none out of the decoder late.
-    fn menu_open(late: u32, frames_missed: u32) -> Sample {
+    /// A second of a movie as the headset reported it with display frames missed: pictures
+    /// shown late or passed over, none out of the decoder late.
+    fn frames_missed(late: u32, frames_missed: u32, menu_open: bool) -> Sample {
         let mut s = sample(1, 400);
         s.health.late = late;
         s.health.frames_missed = frames_missed;
+        s.menu_open = menu_open;
         s
     }
 
     #[test]
-    fn pictures_late_for_missed_display_frames_do_not_lower_the_rung() {
+    fn pictures_late_while_the_menu_is_open_do_not_lower_the_rung() {
         // As at 18:26 with the menu open: 12-13 of 96 late or passed a window, 1-20 frames
         // missed a second, the decoder never behind.
         let mut a = auto();
-        let switches = run(&mut a, 0, 120, |s| menu_open(2, 1 + (s % 20) as u32));
+        let switches = run(&mut a, 0, 120, |s| {
+            frames_missed(2, 1 + (s % 20) as u32, true)
+        });
         assert!(switches.is_empty(), "{switches:?}");
-        // The same lateness with every display frame on time is the headset's decoding.
+        // The same with the menu closed is a render loop too slow for the rung, as is the same
+        // lateness with every display frame on time.
+        for missed in [0, 6] {
+            let mut a = auto();
+            let switches = run(&mut a, 0, 30, |_| frames_missed(2, missed, false));
+            assert_eq!(switches[0].2, QualityReason::HeadsetBehind, "{switches:?}");
+        }
+    }
+
+    #[test]
+    fn an_upgrade_is_not_judged_by_its_segments_start() {
         let mut a = auto();
-        let switches = run(&mut a, 0, 30, |_| menu_open(2, 0));
-        assert_eq!(switches[0].2, QualityReason::HeadsetBehind, "{switches:?}");
+        assert_eq!(
+            run(&mut a, 0, 12, |_| sample(8, 600))[0].1,
+            Resolution::P1080
+        );
+        let up = run(&mut a, 12, 40, |_| sample(0, 600));
+        assert_eq!(up[0].1, Resolution::P1440, "{up:?}");
+        let up_at = up[0].0;
+        // A converted segment's clock starts with a short lead, and run-up fills its buffer.
+        let start = |s: i64| Sample {
+            mac_behind: s < up_at + 5,
+            ..sample(0, if s < up_at + 5 { 200 } else { 600 })
+        };
+        let after = run(&mut a, up_at + 1, 25, start);
+        assert!(after.is_empty(), "the upgrade stays: {after:?}");
+        assert_eq!(a.rung(), Resolution::P1440);
     }
 
     #[test]
@@ -731,14 +805,53 @@ mod tests {
             first,
             [(11, Resolution::P1080, QualityReason::HeadsetBehind)]
         );
-        let second = run(&mut a, 12, 30, |_| sample(2, 600));
+        let second = run(&mut a, 12, 34, |_| sample(2, 600));
         assert_eq!(
             second,
             [
                 (27, Resolution::P720, QualityReason::HeadsetBehind),
-                (39, Resolution::P1080, QualityReason::Recovered)
+                (43, Resolution::P1080, QualityReason::Recovered)
             ],
-            "better at 1080p, but still bad; as bad at 720p"
+            "better at 1080p, but still bad; as bad at 720p for two settled windows"
+        );
+        assert!(a.undid());
+    }
+
+    #[test]
+    fn a_downgrade_that_helped_is_kept_through_a_later_bad_window() {
+        let behind = |_| {
+            let mut s = sample(0, 400);
+            s.health.late_out = 3;
+            s
+        };
+        let mut a = auto();
+        assert_eq!(
+            run(&mut a, 0, 16, behind),
+            [(15, Resolution::P1440, QualityReason::HeadsetBehind)]
+        );
+        // Good once settled, then one window starved and one hot, both within the trial.
+        let after = run(&mut a, 16, 24, |s| match s {
+            28..=31 => Sample {
+                health: MediaHealth {
+                    starved: 2,
+                    ..sample(0, 600).health
+                },
+                ..sample(0, 600)
+            },
+            32..=35 => Sample {
+                health: MediaHealth {
+                    thermal_status: 3,
+                    ..sample(0, 600).health
+                },
+                ..sample(0, 600)
+            },
+            _ => sample(0, 600),
+        });
+        assert!(
+            after
+                .iter()
+                .all(|&(_, rung, _)| rung != Resolution::Original),
+            "{after:?}"
         );
     }
 

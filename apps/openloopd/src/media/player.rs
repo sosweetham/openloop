@@ -1608,6 +1608,8 @@ struct Pacer<'a> {
     send_ns: i64,
     window_ns: i64,
     lead_min_us: Option<i64>,
+    /// The headset's menu was open at the last health report.
+    menu_was_open: bool,
     /// The file's own rate, measured in stretches of [`PEAK_SPAN_US`] of its pictures.
     peak: Peak,
 }
@@ -1703,6 +1705,7 @@ impl<'a> Pacer<'a> {
             send_ns: 0,
             window_ns: now_ns(),
             lead_min_us: None,
+            menu_was_open: false,
             peak: Peak::default(),
         };
         pacer.take_external(start_us);
@@ -2402,7 +2405,12 @@ impl<'a> Pacer<'a> {
                 }
                 let (rung, reason) = self.auto.observe(now / 1_000_000, &sample)?;
                 log!(
-                    "media: {reason:?}: to {rung:?} after a window of {}; last {health:?}",
+                    "media: {reason:?}: to {rung:?}{} after a window of {}; last {health:?}",
+                    if self.auto.undid() {
+                        ", undoing a move that did not help,"
+                    } else {
+                        ""
+                    },
                     self.auto.judged()
                 );
                 self.end_sound();
@@ -2457,13 +2465,16 @@ impl<'a> Pacer<'a> {
             u32::try_from(bytes * 8 * 1_000_000 / ns.max(1) as u64).unwrap_or(u32::MAX)
         };
         let converted = !matches!(self.plan.video, Some((_, Video::Copy)) | None);
+        let menu_open = !self.headset().state().app_focused();
         let sample = Sample {
             health: *health,
             link_kbps: (self.send_ns as f64 >= LINK_BOUND * window as f64)
                 .then(|| kbps(self.sent_bytes, self.send_ns)),
             sent_kbps: kbps(self.sent_bytes, window),
             mac_behind: converted && self.lead_min_us.is_some_and(|l| l < VIDEO_LEAD_US / 2),
+            menu_open: menu_open || self.menu_was_open,
         };
+        self.menu_was_open = menu_open;
         self.sent_bytes = 0;
         self.send_ns = 0;
         self.window_ns = now;

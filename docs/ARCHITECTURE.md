@@ -709,11 +709,17 @@ playback has its own.
   severe one (a fifth of pictures out of the decoder late, or passed or shown late, or under
   100 ms buffered); up after 30 s good with the link at most 0.6 of its measured rate and under
   1% passed; an upgrade gone bad within 20 s is undone and not tried again for 5 min, doubling to
-  40 min. Pictures passed or shown late count only in reports with no display frame missed: a
-  render loop that misses frames (the menu open, a decoder being made) shows them late at any
-  rung. Pictures out of the decoder late with under 250 ms buffered are the Mac's or the link's,
-  not the headset's. A downgrade for the headset's sake whose rung is no better once settled,
-  within 25 s, is undone, and that rung and those below wait as an upgrade's would. It settles
+  40 min. An upgrade is judged by its settled windows, or before that only by a severe one of the
+  headset's: a converted segment starts with a short lead and its run-up fills the buffer.
+  Pictures passed or shown late count only in reports with the headset's menu closed (its
+  `InputFocus`, at the report or the one before): the menu makes the render loop miss frames at
+  any rung, while frames missed with it closed are a render loop too slow for the rung. Run-up
+  pictures, before the clock's position, are never counted late out of the decoder nor passed.
+  Pictures out of the decoder late with under 250 ms buffered are the Mac's or the link's,
+  not the headset's. A downgrade for the headset's sake whose rung is, in two settled windows in
+  a row within 25 s, at least as far behind (pictures late or passed and stretches starved, per
+  picture decoded) as the window that moved it is undone, and that rung and those below wait as
+  an upgrade's would; a good window ends its trial. It settles
   10 s after a start, seek, change of tracks or move, the windows before that not counting, and
   moves at most once each 15 s; a move is logged with the window's sums. A rung the headset's decoders (`DeviceProfile` lists them,
   from MediaCodecList) cannot take is never sent. A fixed rung at least as wide as the film is the
