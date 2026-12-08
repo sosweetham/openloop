@@ -725,18 +725,20 @@ playback has its own.
   from MediaCodecList) cannot take is never sent. A fixed rung at least as wide as the film is the
   film's own. A headset that lists no decoders sends no `MediaHealth`, so its Auto is Original.
 - **HDR.** HEVC Main 10 in PQ (HDR10, HDR10+) or HLG goes as it is when the headset says it
-  tone-maps it (`DeviceProfile::hdr`), with a Dolby Vision RPU stripped; otherwise the Mac
+  tone-maps it (`DeviceProfile::hdr`), with a Dolby Vision RPU stripped; otherwise openloopd
   tone-maps it. A rung converted keeping HDR is tagged with the film's transfer, and its HDR10+
   goes along: the GPU's encoders drop the SEI, so `ffmpeg` also copies the film's prefix SEI out
-  as a second video track and the Mac puts each T.35 one back before the slices of the converted
+  as a second video track and openloopd puts each T.35 one back before the slices of the converted
   picture of the same time. On Linux VA-API converts in place of VideoToolbox, the frames kept on
-  the GPU from its decoder or uploaded to it when it cannot decode them. At start openloopd takes
+  the GPU from its decoder or uploaded to it when it cannot decode them. With no GPU that encodes,
+  a film the headset decodes goes as it is at any rung, and one it cannot is converted on the CPU
+  with libx264, no wider than 1920. At start openloopd takes
   the render node the `gpu` setting names, else tries the nodes in order until one encodes HEVC
   Main 10, and takes that one, else the first that encodes H.264; a node not needed is never
   opened, which would wake its GPU. HDR is kept only when that GPU encodes HEVC Main 10
   (the log's `converts with` line says), and
   `tonemap_vaapi` maps only PQ with a mastering display's light: HLG, or PQ without it, goes as
-  it is to a headset that does not tone-map. The headset ([`hdr.rs`](../apps/quest/src/hdr.rs)) draws each new picture
+  it is to a headset that does not tone-map, and to one that does when keeping its HDR fails. The headset ([`hdr.rs`](../apps/quest/src/hdr.rs)) draws each new picture
   through a shader that takes every tap of its tent from the external texture's R'G'B' to light
   in cd/m² (PQ's EOTF, or HLG's inverse OETF and its OOTF at γ 1.2 for a 1000 cd/m² display),
   weighs the taps, and maps the weighed light once: the BT.2390 EETF on the brightest channel, as a 1024-entry table made on the CPU and kept in an `R16F`
@@ -936,8 +938,9 @@ profiles, and features (hand tracking, passthrough, boundary). `openloopd` confi
 that profile, so another Android OpenXR headset is a profile plus quirks, and Vision Pro is a new
 client with no Mac-side change.
 
-Nor does the headset assume a Mac. Once a link's hello is accepted, before anything else on it,
-the computer sends `Host` (kind 40) with the system it runs: `HostSystem` macOS, Linux or
+Nor does the headset assume a Mac. When it accepts a link's hello, and before it answers it, the
+computer sends `Host` (kind 40) with the system it runs (only the clock pings, sent from the
+link's start, can come before it): `HostSystem` macOS, Linux or
 Windows, a byte that later systems extend. The menu names the computer by it: "the Mac", "the
 Linux PC" or "the Windows PC". Before a link has said, while unlinked, from an openloopd that
 does not send it, or for a code it has no name for, the menu says "the computer".
@@ -1154,8 +1157,8 @@ R2 is at stage S2: `openloopd` owns the headset and plays the app's sound in it.
   `openloopd` into `$XDG_STATE_HOME/openloop/` (`~/.local/state/openloop/` when `XDG_STATE_HOME`
   is unset) as the systemd user service `openloopd.service`, logging to `logs/openloopd.log` there
   (see [Runtime ↔ openloopd](#runtime--openloopd)). There it captures no app's sound, the tap being Core
-  Audio's, and with no runtime it streams no app. Its movies are converted with VA-API (see
-  [Media](#media)). Its tests pass on Linux and it has run as the
+  Audio's, and with no runtime it streams no app. Its movies are converted with VA-API on a GPU
+  that encodes, else on the CPU when the headset cannot decode them (see [Media](#media)). Its tests pass on Linux and it has run as the
   installed service, but no headset has yet linked to it.
 
 ## Repository layout

@@ -227,11 +227,13 @@ above, systemd for openloopd's user service, and for the Quest app the same Andr
 `~/Android/Sdk` or at `ANDROID_HOME`, `cmake` and `ninja` for its Khronos loader, and a JDK with
 `java` and `keytool` on your `PATH` (`scripts/quest-apk.sh` makes the debug keystore with
 `keytool` when there is none). openloopd on Linux also wants `ffmpeg` (with `ffprobe`) for the
-media library and for library app icons that are not PNG; without it only PNG icons show. Sending
-a movie at a lower quality needs a GPU whose VA-API driver encodes H.264 (on Intel,
-`intel-media-driver`), keeping its HDR one that also encodes HEVC Main 10, and tone-mapping it for
-a headset that cannot show HDR an Intel GPU (`tonemap_vaapi`); openloopd's log says what it found
-(`converts with`). The steps
+media library and for library app icons that are not PNG; without it only PNG icons show. It
+converts movies on a GPU whose VA-API driver encodes H.264 (on Intel, `intel-media-driver`): at a
+lower quality, keeping HDR where the GPU also encodes HEVC Main 10, and tone-mapped for a headset
+that cannot show HDR where the driver also tone-maps (`tonemap_vaapi`, as Intel's does).
+openloopd's log says what it found (`converts with`). With no such GPU, a movie the headset
+decodes goes as it is at any quality, and one it cannot is converted on the CPU with libx264, no
+wider than 1920. The steps
 in [Build and run](#build-and-run) are for macOS; Linux has its own, in [On Linux](#on-linux).
 
 On the headset:
@@ -414,7 +416,8 @@ Install the Android SDK packages as in [step 1](#1-install-the-tools), with the 
 
 openloopd keeps its own settings in `~/Library/Application Support/OpenLoop/settings.json`, which
 the [desktop app](#desktop-app) writes; `OPENLOOP_SETTINGS` moves the file. On Linux the file is
-`~/.local/state/openloop/settings.json` (under `$XDG_STATE_HOME` when set), written by hand. A
+`~/.local/state/openloop/settings.json` (under `$XDG_STATE_HOME` when that is an absolute path),
+written by hand. A
 missing file, or a missing field, means the default:
 
 | Field | Default | Effect |

@@ -415,6 +415,8 @@ struct Plan {
     /// The pictures are HDR, which VA-API tone-maps on its own filter where VideoToolbox's
     /// scaler does it in passing.
     hdr: bool,
+    /// The GPU's encoder can tone-map the pictures into SDR BT.709 ([`tone_maps`]).
+    tone_maps: bool,
     /// The GPU's encoder the plan was made for, which converts for [`Video::ToneMapped`] and
     /// [`Video::Hdr`].
     encoder: Option<Encoder>,
@@ -473,7 +475,9 @@ enum Video {
         copyable: bool,
     },
     /// Decoded, scaled and encoded as HEVC Main 10 on the GPU, keeping HDR10 for the headset to
-    /// tone-map; if that fails, [`Video::ToneMapped`].
+    /// tone-map; if that fails, what [`Plan::video`] chooses next: [`Video::ToneMapped`] where the
+    /// GPU tone-maps the pictures, else a copy where the headset decodes them, else
+    /// [`Video::Hardware`].
     Hdr {
         copyable: bool,
     },
@@ -562,6 +566,9 @@ impl Plan {
                 .as_ref()
                 .is_some_and(|v| v.transfer == "arib-std-b67"),
             hdr: probe.video.as_ref().is_some_and(VideoStream::hdr),
+            tone_maps: encoder
+                .zip(probe.video.as_ref())
+                .is_some_and(|(encoder, v)| tone_maps(encoder, v)),
             encoder: encoder.cloned(),
             quality,
         }
@@ -780,7 +787,14 @@ impl Plan {
                 let Video::Hdr { copyable } = *how else {
                     unreachable!()
                 };
-                *how = Video::ToneMapped { copyable };
+                // As `video` chooses without keeping HDR: VA-API maps no HLG, nor PQ without a
+                // mastering display's light, so those go as they are to the headset showing them.
+                *how = match &self.encoder {
+                    _ if self.tone_maps => Video::ToneMapped { copyable },
+                    _ if copyable => Video::Copy,
+                    Some(encoder) => Video::Hardware(encoder.clone()),
+                    None => Video::Software,
+                };
             }
             Some((_, how @ Video::ToneMapped { copyable: true })) => *how = Video::Copy,
             Some((_, how @ Video::ToneMapped { copyable: false })) => *how = Video::Software,
@@ -3821,6 +3835,38 @@ mod tests {
             "setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc -c:v \
                  hevc_vaapi"
         ));
+        assert_eq!(
+            plan.fallback().unwrap().video,
+            Some((0, Video::Copy)),
+            "HLG kept on the GPU in vain goes as it is: VA-API cannot tone-map it"
+        );
+        // Broadcast HLG, interlaced, which the headset does not decode.
+        let mut interlaced = hlg.clone();
+        interlaced.video.as_mut().unwrap().interlaced = true;
+        let plan = plan_at(
+            &interlaced,
+            &quest_3(hdr::HLG),
+            Some(&vaapi(true)),
+            at(Resolution::P1080, 0),
+        );
+        assert_eq!(plan.video, Some((0, Video::Hdr { copyable: false })));
+        assert_eq!(
+            plan.fallback().unwrap().video,
+            Some((0, Video::Hardware(vaapi(true)))),
+            "nor tone-mapped when it cannot be copied"
+        );
+        let hdr10 = plan_at(
+            &probe,
+            &quest_3(hdr::PQ),
+            Some(&vaapi(true)),
+            at(Resolution::P1080, 0),
+        );
+        assert_eq!(hdr10.video, Some((0, Video::Hdr { copyable: true })));
+        assert_eq!(
+            hdr10.fallback().unwrap().video,
+            Some((0, Video::ToneMapped { copyable: true })),
+            "HDR10 kept in vain is tone-mapped on the GPU"
+        );
         let plan = plan_at(
             &hlg,
             &quest_3(0),

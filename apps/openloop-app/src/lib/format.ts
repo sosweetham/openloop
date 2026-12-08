@@ -46,7 +46,8 @@ export function sameSettings(a: Settings, b: Settings): boolean {
     (a.ncm_interface ?? null) === (b.ncm_interface ?? null) &&
     a.telemetry_cache_mb === b.telemetry_cache_mb &&
     a.wifi === b.wifi &&
-    a.wifi_port === b.wifi_port
+    a.wifi_port === b.wifi_port &&
+    (a.gpu ?? null) === (b.gpu ?? null)
   );
 }
 

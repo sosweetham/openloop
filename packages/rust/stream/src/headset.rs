@@ -450,7 +450,8 @@ impl Headset {
         if let Message::ClientHello(hello) = &message
             && hello.version == PROTOCOL_VERSION
         {
-            // Before anything else on the link, so the headset names this computer rightly.
+            // Before the hello is answered, so the headset names this computer before it shows
+            // anything the computer sends; only the clock pings, from the link's start, can lead.
             let _ = link.send(&Message::Host {
                 system: HostSystem::this(),
             });
@@ -714,12 +715,17 @@ mod tests {
     }
 
     #[test]
-    fn a_greeted_link_is_told_first_what_system_the_computer_runs() {
+    fn a_greeted_link_is_told_what_system_the_computer_runs_before_its_hello_is_answered() {
         let host = Message::Host {
             system: HostSystem::this(),
         };
         let (_, sent) = served(vec![hello(PROTOCOL_VERSION)]);
-        assert_eq!(sent.first(), Some(&host));
+        // The clock pings run on their own thread from the link's start.
+        let answers: Vec<&Message> = sent
+            .iter()
+            .filter(|m| !matches!(m, Message::ClockPing { .. }))
+            .collect();
+        assert_eq!(answers.first(), Some(&&host));
         assert_ne!(
             HostSystem::this(),
             HostSystem::from_code(0),

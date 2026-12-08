@@ -587,6 +587,8 @@ impl Recorder {
 
     pub fn link_up(&mut self, at: i64) {
         self.link.connects += 1;
+        // Each link's computer says its system afresh.
+        self.host_system = None;
         self.link_event(at, "connected".into());
     }
 
@@ -1081,6 +1083,19 @@ mod tests {
             ClockModel::default(),
             (0, 1),
         )
+    }
+
+    #[test]
+    fn each_link_reports_the_system_its_own_computer_said() {
+        let mut recorder = recorder();
+        recorder.link_up(0);
+        recorder.host(HostSystem::Linux);
+        assert_eq!(recorder.report(1).host_system.as_deref(), Some("Linux"));
+        recorder.link_down(2, "replugged".into(), true);
+        recorder.link_up(3);
+        assert_eq!(recorder.report(4).host_system, None, "not yet said");
+        recorder.host(HostSystem::Windows);
+        assert_eq!(recorder.report(5).host_system.as_deref(), Some("Windows"));
     }
 
     fn piece(session: u32, pts_us: i64, offset: u32, total: u32, len: usize) -> MediaFrame {
