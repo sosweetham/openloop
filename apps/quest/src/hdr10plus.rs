@@ -11,50 +11,45 @@ const ORIENTED: u32 = 0x0001;
 const APPLICATION: u32 = 4;
 
 /// The brightest of the first window's maxscl in `unit`, an Annex-B access unit, in cd/m², when
-/// it carries HDR10+ metadata.
-pub fn scene_peak(unit: &[u8]) -> Option<f32> {
-    nal_units(unit)
-        .filter(|nal| nal.len() > 2 && (nal[0] >> 1) & 0x3f == PREFIX_SEI)
-        .find_map(|nal| {
-            let rbsp = unescape(&nal[2..]);
-            sei_peak(&rbsp)
-        })
-}
-
-/// The NAL units of an Annex-B access unit, start codes off.
-fn nal_units(unit: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let mut starts = Vec::new();
-    let mut i = 0;
-    while i + 2 < unit.len() {
-        if unit[i] == 0 && unit[i + 1] == 0 && unit[i + 2] == 1 {
-            starts.push(i + 3);
-            i += 3;
-        } else {
-            i += 1;
+/// it carries HDR10+ metadata. Reads only the NAL units before the first slice, where prefix
+/// SEIs are, and unescapes into `scratch`, so a pacer that keeps it does not allocate.
+pub fn scene_peak(unit: &[u8], scratch: &mut Vec<u8>) -> Option<f32> {
+    let mut at = 0;
+    while let Some(start) = after_start_code(unit, at) {
+        let kind = (*unit.get(start)? >> 1) & 0x3f;
+        if kind < 32 {
+            return None;
         }
-    }
-    let ends: Vec<usize> = starts
-        .iter()
-        .skip(1)
-        .map(|&s| {
-            let mut end = s - 3;
-            while end > 0 && unit[end - 1] == 0 {
+        let end = after_start_code(unit, start).map_or(unit.len(), |next| {
+            // Back over the start code and the zero byte of a four-byte one.
+            let mut end = next - 3;
+            while end > start && unit[end - 1] == 0 {
                 end -= 1;
             }
             end
-        })
-        .chain(std::iter::once(unit.len()))
-        .collect();
-    starts
-        .into_iter()
-        .zip(ends)
-        .filter(|(s, e)| s < e)
-        .map(move |(s, e)| &unit[s..e])
+        });
+        if kind == PREFIX_SEI && end > start + 2 {
+            unescape(&unit[start + 2..end], scratch);
+            if let Some(peak) = sei_peak(scratch) {
+                return Some(peak);
+            }
+        }
+        at = end;
+    }
+    None
 }
 
-/// `nal` without its emulation prevention bytes.
-fn unescape(nal: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(nal.len());
+/// Where the NAL unit after the first start code at or after `from` begins.
+fn after_start_code(unit: &[u8], from: usize) -> Option<usize> {
+    unit.get(from..)?
+        .windows(3)
+        .position(|w| w == [0, 0, 1])
+        .map(|i| from + i + 3)
+}
+
+/// `nal` without its emulation prevention bytes, into `out`.
+fn unescape(nal: &[u8], out: &mut Vec<u8>) {
+    out.clear();
     let mut zeros = 0;
     for &b in nal {
         if zeros >= 2 && b == 3 {
@@ -64,7 +59,6 @@ fn unescape(nal: &[u8]) -> Vec<u8> {
         zeros = if b == 0 { zeros + 1 } else { 0 };
         out.push(b);
     }
-    out
 }
 
 /// The SEI messages of an RBSP, until the HDR10+ one.
@@ -220,26 +214,44 @@ mod tests {
     #[test]
     fn the_brightest_maxscl_is_the_scenes_peak() {
         let au = unit(&payload([12_000, 31_520, 9_000]));
-        assert_eq!(scene_peak(&au), Some(3152.0));
+        assert_eq!(scene_peak(&au, &mut Vec::new()), Some(3152.0));
     }
 
     #[test]
     fn other_sei_and_other_providers_give_nothing() {
         let mut dolby = payload([12_000, 31_520, 9_000]);
         dolby[2] = 0x3B;
-        assert_eq!(scene_peak(&unit(&dolby)), None);
+        assert_eq!(scene_peak(&unit(&dolby), &mut Vec::new()), None);
         let bare = [0, 0, 0, 1, 0x02, 0x01, 0xd0, 0x00];
-        assert_eq!(scene_peak(&bare), None);
-        assert_eq!(scene_peak(&unit(&payload([0, 0, 0]))), None);
-        assert_eq!(scene_peak(&unit(&[0xB5, 0x00])), None, "cut short");
+        assert_eq!(scene_peak(&bare, &mut Vec::new()), None);
+        assert_eq!(
+            scene_peak(&unit(&payload([0, 0, 0])), &mut Vec::new()),
+            None
+        );
+        assert_eq!(
+            scene_peak(&unit(&[0xB5, 0x00]), &mut Vec::new()),
+            None,
+            "cut short"
+        );
+    }
+
+    #[test]
+    fn nothing_after_the_first_slice_is_read() {
+        let au = unit(&payload([12_000, 31_520, 9_000]));
+        let sei_at = au.windows(3).skip(4).position(|w| w == [0, 0, 1]).unwrap() + 4;
+        let mut late = vec![0, 0, 1, 0x02, 0x01, 0xd0];
+        late.extend_from_slice(&au[sei_at..]);
+        assert_eq!(scene_peak(&late, &mut Vec::new()), None);
     }
 
     #[test]
     fn emulation_prevention_is_undone() {
-        assert_eq!(unescape(&[0, 0, 3, 1, 0, 0, 3, 0]), [0, 0, 1, 0, 0, 0]);
+        let mut out = Vec::new();
+        unescape(&[0, 0, 3, 1, 0, 0, 3, 0], &mut out);
+        assert_eq!(out, [0, 0, 1, 0, 0, 0]);
         // Peaks whose bits make runs of zeros.
         let au = unit(&payload([0, 0, 40_000]));
         assert!(au.windows(3).any(|w| w == [0, 0, 3]), "escaped");
-        assert_eq!(scene_peak(&au), Some(4000.0));
+        assert_eq!(scene_peak(&au, &mut Vec::new()), Some(4000.0));
     }
 }

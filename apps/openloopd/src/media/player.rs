@@ -359,9 +359,17 @@ impl Caps {
         }
     }
 
-    /// The headset tone-maps `video`'s HDR, so a conversion can keep it.
+    /// The headset tone-maps `video`'s HDR and decodes HEVC Main 10, so a conversion can keep
+    /// it.
     fn keeps_hdr(&self, video: &VideoStream) -> bool {
-        video.hdr() && self.shows(video) && self.hevc
+        video.hdr()
+            && self.shows(video)
+            && self.hevc
+            && (self.decoders.is_empty()
+                || self
+                    .decoders
+                    .iter()
+                    .any(|d| d.codec == VideoCodec::Hevc && d.ten_bit))
     }
 }
 
@@ -396,6 +404,10 @@ struct Plan {
     choice: Choice,
     /// The pictures carry Dolby Vision, whose units are taken out of a copy.
     dolby_vision: bool,
+    /// HEVC whose units carry HDR10+ metadata, which a conversion keeping HDR takes along.
+    hdr10plus: bool,
+    /// HLG, which a conversion keeping HDR keeps.
+    hlg: bool,
     quality: QualityPlan,
 }
 
@@ -522,6 +534,14 @@ impl Plan {
                 .video
                 .as_ref()
                 .is_some_and(|v| v.codec == "hevc" && v.dovi_profile.is_some()),
+            hdr10plus: probe
+                .video
+                .as_ref()
+                .is_some_and(|v| v.codec == "hevc" && v.hdr10plus),
+            hlg: probe
+                .video
+                .as_ref()
+                .is_some_and(|v| v.transfer == "arib-std-b67"),
             quality,
         }
     }
@@ -607,7 +627,7 @@ impl Plan {
             mastering: video.mastering,
             max_cll: video.cll.0,
             max_fall: video.cll.1,
-            hdr10plus: video.hdr10plus && !transcoded,
+            hdr10plus: video.hdr10plus && (!transcoded || self.carries_hdr10plus()),
             transcoded,
             rung: if transcoded {
                 match self.quality.rung {
@@ -752,6 +772,12 @@ impl Plan {
             .is_some_and(|a| a.source_channels > a.channels)
     }
 
+    /// A conversion that keeps HDR, with the file's HDR10+ SEI copied alongside it on a second
+    /// video track for [`Pacer::block`] to put back into its units: VideoToolbox drops them.
+    fn carries_hdr10plus(&self) -> bool {
+        self.hdr10plus && matches!(self.video, Some((_, Video::Hdr { .. })))
+    }
+
     /// The decoder mixes the sound down to stereo itself.
     fn authored(&self) -> bool {
         self.mixes_down()
@@ -780,6 +806,11 @@ impl Plan {
             self.subtitle.map(|s| s.index),
         ];
         for index in streams.into_iter().flatten() {
+            command.args(["-map", &format!("0:{index}")]);
+        }
+        if self.carries_hdr10plus()
+            && let Some((index, _)) = self.video
+        {
             command.args(["-map", &format!("0:{index}")]);
         }
         command.args(video_output);
@@ -854,27 +885,46 @@ impl Plan {
                          color_transfer=bt709"
                     ));
                 }
+                // With the HDR10+ SEI's copy as a second video stream, the filters and the
+                // encoder are the first one's alone.
+                let carry = self.carries_hdr10plus();
+                let (filter, codec) = if carry {
+                    ("-filter:v:0", "-c:v:0")
+                } else {
+                    ("-vf", "-c:v")
+                };
                 if !filters.is_empty() {
-                    out(&["-vf", &filters.join(",")]);
+                    out(&[filter, &filters.join(",")]);
                 }
                 if hdr {
-                    out(&["-c:v", "hevc_videotoolbox", "-profile:v", "main10"]);
+                    out(&[codec, "hevc_videotoolbox", "-profile:v", "main10"]);
                 } else {
                     out(&["-c:v", "h264_videotoolbox"]);
                 }
                 output.extend(self.rate_args(width, hdr));
                 output.extend(["-realtime", "1", "-g", "48"].map(str::to_owned));
                 if hdr {
+                    let transfer = if self.hlg {
+                        "arib-std-b67"
+                    } else {
+                        "smpte2084"
+                    };
                     output.extend(
                         [
                             "-color_primaries",
                             "bt2020",
                             "-color_trc",
-                            "smpte2084",
+                            transfer,
                             "-colorspace",
                             "bt2020nc",
                         ]
                         .map(str::to_owned),
+                    );
+                }
+                if carry {
+                    output.extend(
+                        ["-c:v:1", "copy", "-bsf:v:1", "filter_units=pass_types=39"]
+                            .map(str::to_owned),
                     );
                 }
             }
@@ -921,13 +971,20 @@ impl Plan {
             ]);
             return (input, output);
         }
+        let limiter = "alimiter=limit=0.891:attack=5:release=50:level=0";
         if self.authored() {
             input.extend([specifier("downmix"), "stereo".to_owned()]);
-            let mut output = pcm.to_vec();
-            output.extend(["-ar".to_owned(), rate]);
+            let mut output = vec![
+                "-af".to_owned(),
+                format!(
+                    "aformat=sample_fmts=flt,volume={}dB,{limiter},aresample={}",
+                    authored_makeup_db(&a.codec),
+                    a.rate
+                ),
+            ];
+            output.extend(pcm);
             return (input, output);
         }
-        let limiter = "alimiter=limit=0.891:attack=5:release=50:level=0";
         let Some(pan) = matrix(&a.layout, a.mix) else {
             // A layout the matrix does not know: ffmpeg's own mixdown.
             let mut output = vec![
@@ -974,6 +1031,38 @@ impl Plan {
             filters.push(format!("scale={widest}:-2"));
         }
         filters.join(",")
+    }
+}
+
+/// Puts the file's HDR10+ SEI for the converted picture at `media_us`, from `seis`, into that
+/// picture's `unit`. The copy's times and the converted pictures' can differ by Matroska's
+/// rounding to the millisecond, and both come in decoding order; the copy comes first, as it
+/// waits on no encoder.
+fn carry_seis(seis: &mut VecDeque<(i64, Vec<u8>)>, unit: &mut Vec<u8>, media_us: i64) {
+    const SAME_PICTURE_US: i64 = 2_000;
+    const STALE_US: i64 = 2_000_000;
+    seis.retain(|(at, _)| *at >= media_us - STALE_US);
+    if let Some(at) = seis
+        .iter()
+        .position(|(at, _)| (at - media_us).abs() <= SAME_PICTURE_US)
+        && let Some((_, found)) = seis.remove(at)
+    {
+        nal::insert_before_slices(unit, &found);
+    }
+}
+
+/// What brings a decoder's own stereo up to the matrix's level. (E-)AC-3's decoder scales its
+/// mix so the summed channels cannot clip (by 7.65 dB at the usual -3 dB centre and surround
+/// levels), and a disc's TrueHD stereo is made the same way; DTS's barely. Measured over
+/// 600-720 s of five UHD films' tracks (ITU-R BS.1770 integrated loudness, authored against the
+/// matrix): AC-3 7.6 dB, E-AC-3 7.2 to 7.5, TrueHD 4.9 and 5.6, DTS 0.3 and 1.5. The limiter
+/// after it takes the peaks.
+fn authored_makeup_db(codec: &str) -> f32 {
+    match codec {
+        "ac3" | "eac3" => 7.4,
+        "truehd" | "mlp" => 5.3,
+        "dts" => 0.9,
+        _ => 0.0,
     }
 }
 
@@ -1230,8 +1319,14 @@ impl Playback<'_> {
                 ..TrackChoice::default()
             }
         };
+        // A headset from before the list of decoders sends no health reports, without which
+        // Auto could never come back up from a rung it started lower at: it gets the file's own.
+        let mut asked = self.prefs.quality;
+        if caps.decoders.is_empty() && asked.resolution == Resolution::Auto {
+            asked.resolution = Resolution::Original;
+        }
         let mut auto = Auto::new(
-            self.prefs.quality,
+            asked,
             probe.video.as_ref().map_or(0, |v| v.width),
             probe.video.as_ref().map_or(0, |v| v.kbps),
             probe.video.as_ref().is_some_and(|v| caps.keeps_hdr(v)),
@@ -1424,6 +1519,9 @@ struct Stream {
 #[derive(Default)]
 struct Tracks {
     video: Option<u64>,
+    /// The copy of the file's prefix SEI that [`Plan::carries_hdr10plus`] adds, and its units'
+    /// length prefix.
+    seis: Option<(u64, usize)>,
     audio: Option<u64>,
     subtitle: Option<u64>,
     /// Parameter sets, Annex-B, and the size of the units' length prefixes.
@@ -1482,6 +1580,9 @@ struct Pacer<'a> {
     sound_sent_until: Option<i64>,
     last_clock_ns: i64,
     scratch: Vec<u8>,
+    /// The file's HDR10+ SEI by media time, Annex-B, until the converted picture of that time
+    /// takes it.
+    seis: VecDeque<(i64, Vec<u8>)>,
     /// When `ffmpeg` was started, and how long after it the tracks and the first picture came,
     /// for the log of the segment's start.
     spawned: Instant,
@@ -1579,6 +1680,7 @@ impl<'a> Pacer<'a> {
             sound_sent_until: None,
             last_clock_ns: 0,
             scratch: Vec::new(),
+            seis: VecDeque::new(),
             spawned: Instant::now(),
             tracks_after: None,
             picture_after: None,
@@ -1810,6 +1912,19 @@ impl<'a> Pacer<'a> {
             };
             let (config, prefix) = parsed.unwrap_or((Vec::new(), 4));
             found.video = Some(video.number);
+            found.seis = self
+                .plan
+                .carries_hdr10plus()
+                .then(|| {
+                    tracks
+                        .iter()
+                        .find(|t| t.kind == TrackKind::Video && t.number != video.number)
+                })
+                .flatten()
+                .map(|t| {
+                    let prefix = nal::hevc_config(&t.private).map_or(4, |(_, prefix)| prefix);
+                    (t.number, prefix)
+                });
             found.prefix = prefix;
             found.hevc = codec == VideoCodec::Hevc;
             found.config = config.clone();
@@ -1913,6 +2028,9 @@ impl<'a> Pacer<'a> {
                 if copied && let Some(peak) = self.peak.add(media_us, self.scratch.len()) {
                     self.auto.measured_original(peak);
                 }
+                if tracks.seis.is_some() {
+                    carry_seis(&mut self.seis, &mut self.scratch, media_us);
+                }
                 let keyframe = self.keys.keyframe(
                     nal::random_access(&self.scratch, tracks.hevc),
                     block.keyframe,
@@ -1934,6 +2052,17 @@ impl<'a> Pacer<'a> {
             self.first_video_us.get_or_insert(media_us);
             self.picture_after.get_or_insert(self.spawned.elapsed());
             self.end_us = self.end_us.max(media_us + FRAME_US);
+        } else if let Some((track, prefix)) = tracks.seis
+            && block.track == track
+        {
+            let mut annex_b = Vec::new();
+            for frame in &block.frames {
+                nal::to_annex_b(frame, prefix, &mut annex_b);
+                let seis = nal::t35_seis(&annex_b);
+                if !seis.is_empty() {
+                    self.seis.push_back((media_us, seis));
+                }
+            }
         } else if Some(block.track) == tracks.audio {
             let (rate, channels) = (tracks.rate, tracks.channels);
             for frame in &block.frames {
@@ -2958,6 +3087,17 @@ mod tests {
                     left > 0.05 && right > 0.05,
                     "{codec}: the centre on both sides: {left} {right}"
                 );
+                // Its level is the matrix's, so a change of track keeps the loudness.
+                let mut by_matrix = plan.clone();
+                by_matrix.audio.as_mut().unwrap().downmix = Downmix::Matrix;
+                let matrix = mixed(&by_matrix, &file);
+                for hz in [300.0, 1000.0] {
+                    let off = db(tone(&pcm, 0, hz) / tone(&matrix, 0, hz));
+                    assert!(
+                        off.abs() < 1.0,
+                        "{codec} {hz} Hz: {off:.2} dB off the matrix"
+                    );
+                }
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -3150,11 +3290,16 @@ mod tests {
         );
         assert!(
             args.contains(
-                "-vf scale_vt=w=1920:h=-2 -c:v hevc_videotoolbox -profile:v main10 -b:v 12000k \
-                 -maxrate 18000k -bufsize 24000k -realtime 1 -g 48 -color_primaries bt2020 \
-                 -color_trc smpte2084 -colorspace bt2020nc"
+                "-filter:v:0 scale_vt=w=1920:h=-2 -c:v:0 hevc_videotoolbox -profile:v main10 \
+                 -b:v 12000k -maxrate 18000k -bufsize 24000k -realtime 1 -g 48 \
+                 -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc \
+                 -c:v:1 copy -bsf:v:1 filter_units=pass_types=39"
             ),
             "{args}"
+        );
+        assert!(
+            args.contains("-map 0:0 -map 0:1 -map 0:0 "),
+            "the pictures, the sound, then the SEI's copy: {args}"
         );
         assert!(
             !args.contains("dovi"),
@@ -3163,8 +3308,8 @@ mod tests {
         let info = plan.video_info(video);
         assert_eq!((info.rung, info.kbps), (Resolution::P1080, 12_000));
         assert!(
-            info.transcoded && !info.hdr10plus,
-            "HDR10+ is lost in the conversion"
+            info.transcoded && info.hdr10plus,
+            "HDR10+ goes along with the conversion"
         );
         assert_eq!(info.mastering, video.mastering, "the static metadata stays");
         assert!(plan.describe(video).ends_with(
@@ -3190,7 +3335,49 @@ mod tests {
             fallback.video,
             Some((0, Video::ToneMapped { copyable: true }))
         );
+        assert!(!fallback.carries_hdr10plus());
+        let args = args_of(&fallback.command(&mac, 0));
+        assert!(
+            args.contains("-vf ")
+                && !args.contains("-c:v:1")
+                && !args.contains("-map 0:0 -map 0:1 -map 0:0"),
+            "{args}"
+        );
+        assert!(!fallback.video_info(video).hdr10plus);
         assert_eq!(fallback.fallback().unwrap().video, Some((0, Video::Copy)));
+    }
+
+    #[test]
+    fn hlg_kept_in_a_conversion_is_tagged_hlg() {
+        let mut probe = spider_verse();
+        let video = probe.video.as_mut().unwrap();
+        video.transfer = "arib-std-b67".into();
+        video.color.transfer = 18;
+        video.hdr10plus = false;
+        let plan = plan_at(
+            &probe,
+            &quest_3(hdr::HLG),
+            Some(&Encoder::VideoToolbox),
+            at(Resolution::P1080, 0),
+        );
+        assert_eq!(plan.video, Some((0, Video::Hdr { copyable: true })));
+        let args = args_of(&plan.command(&tools(), 0));
+        assert!(args.contains("-color_trc arib-std-b67"), "{args}");
+        assert!(args.contains("-vf ") && !args.contains("-c:v:1"), "{args}");
+    }
+
+    #[test]
+    fn hdr_is_kept_only_for_a_headset_that_decodes_hevc_main_10() {
+        let probe = spider_verse();
+        let mut caps = quest_3(hdr::PQ);
+        caps.decoders[0].ten_bit = false;
+        let plan = plan_at(
+            &probe,
+            &caps,
+            Some(&Encoder::VideoToolbox),
+            at(Resolution::P1080, 0),
+        );
+        assert_eq!(plan.video, Some((0, Video::ToneMapped { copyable: false })));
     }
 
     #[test]

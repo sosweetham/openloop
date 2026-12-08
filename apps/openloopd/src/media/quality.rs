@@ -105,6 +105,7 @@ enum Verdict {
 #[derive(Clone, Debug)]
 pub struct Auto {
     asked: StreamQuality,
+    source_width: u32,
     ladder: Vec<Resolution>,
     /// Index into `ladder`.
     at: usize,
@@ -197,6 +198,7 @@ impl Auto {
         let ladder = ladder(source_width);
         let mut auto = Self {
             asked,
+            source_width,
             at: 0,
             blocked: vec![(i64::MIN, FIRST_BACKOFF_MS); ladder.len()],
             ladder,
@@ -260,9 +262,12 @@ impl Auto {
             .unwrap_or(self.ladder.len() - 1)
     }
 
-    /// The ladder's rung for a fixed choice: that rung, or the nearest narrower one the source
-    /// has.
+    /// The ladder's rung for a fixed choice: that rung, the file's own when it is no wider than
+    /// the rung, else the nearest narrower one the source has.
     fn fixed_index(&self, asked: Resolution) -> usize {
+        if width(asked).is_some_and(|w| w >= self.source_width) {
+            return 0;
+        }
         let want = RUNGS.iter().position(|&r| r == asked).unwrap_or(0);
         self.ladder
             .iter()
@@ -537,7 +542,31 @@ mod tests {
             300_000,
             0,
         );
-        assert_eq!(small.rung(), Resolution::P720, "no 2160p of a 1080p film");
+        assert_eq!(
+            small.rung(),
+            Resolution::Original,
+            "a 1080p film's 2160p is its own"
+        );
+        for (asked, rung) in [
+            (Resolution::P2160, Resolution::Original),
+            (Resolution::P1440, Resolution::P1440),
+            (Resolution::P720, Resolution::P720),
+        ] {
+            let quality = StreamQuality {
+                resolution: asked,
+                max_kbps: 0,
+            };
+            let film = Auto::new(quality, 3840, 23_000, true, 300_000, 0);
+            assert_eq!(film.rung(), rung, "{asked:?} of a 3840-wide film");
+        }
+        let hd = StreamQuality {
+            resolution: Resolution::P1080,
+            max_kbps: 0,
+        };
+        assert_eq!(
+            Auto::new(hd, 1920, 8_000, false, 300_000, 0).rung(),
+            Resolution::Original
+        );
         let mut a = auto();
         assert_eq!(a.ask(fixed, 5_000), Resolution::P1440);
     }

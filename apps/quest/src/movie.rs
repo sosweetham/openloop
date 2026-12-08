@@ -56,6 +56,8 @@ const CALM: Duration = Duration::from_secs(2);
 const STARVED: Duration = Duration::from_millis(40);
 /// HDR10+ scene peaks kept for the pictures in the decoder and ready.
 const PEAKS: usize = 64;
+/// Room for an HDR10+ SEI with others beside it: a UHD disc's are under 3 KB.
+const SEI_CAPACITY: usize = 4096;
 const DUE_SOON_NS: i64 = 20_000_000;
 /// Until the render thread has measured its own.
 const FIRST_LEAD_NS: i64 = 30_000_000;
@@ -444,6 +446,8 @@ struct Pacer {
     /// HDR10+ scene peaks by time, oldest overwritten.
     peaks: [(i64, f32); PEAKS],
     next_peak: usize,
+    /// An SEI's unescaped bytes, kept so reading peaks does not allocate.
+    sei: Vec<u8>,
     /// The display frames pictures are given to.
     cadence: Cadence,
     started: Instant,
@@ -511,6 +515,7 @@ impl Pacer {
             hdr10plus: false,
             peaks: [(i64::MIN, 0.0); PEAKS],
             next_peak: 0,
+            sei: Vec::with_capacity(SEI_CAPACITY),
             cadence: Cadence::default(),
             started,
             told: Told::default(),
@@ -733,7 +738,7 @@ impl Pacer {
             return;
         }
         if self.hdr10plus
-            && let Some(peak) = hdr10plus::scene_peak(&unit.data)
+            && let Some(peak) = hdr10plus::scene_peak(&unit.data, &mut self.sei)
         {
             self.peaks[self.next_peak] = (unit.pts_us, peak);
             self.next_peak = (self.next_peak + 1) % PEAKS;

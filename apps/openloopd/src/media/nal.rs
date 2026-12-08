@@ -128,6 +128,39 @@ pub fn strip_dolby_vision(annex_b: &mut Vec<u8>) -> bool {
     true
 }
 
+/// HEVC's prefix SEI NAL unit type.
+const PREFIX_SEI: u8 = 39;
+/// `user_data_registered_itu_t_t35`, the SEI message HDR10+'s ST 2094-40 metadata rides in.
+const T35: u32 = 4;
+
+/// The prefix SEI NAL units of `annex_b`, an HEVC access unit, that carry an ITU-T T.35
+/// message, as Annex-B; empty when there are none.
+pub fn t35_seis(annex_b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for nal in units(annex_b).filter(|nal| nal.len() > 2 && (nal[0] >> 1) & 0x3f == PREFIX_SEI) {
+        if sei_types(&rbsp(&nal[2..])).any(|t| t == T35) {
+            out.extend_from_slice(&START);
+            out.extend_from_slice(nal);
+        }
+    }
+    out
+}
+
+/// Puts `nals`, Annex-B, into `annex_b`, an HEVC access unit, before its first slice: where a
+/// prefix SEI belongs (H.265 §7.4.2.4.4).
+pub fn insert_before_slices(annex_b: &mut Vec<u8>, nals: &[u8]) {
+    let base = annex_b.as_ptr() as usize;
+    let at = match units(annex_b).find(|nal| (nal[0] >> 1) & 0x3f < 32) {
+        // Back over its start code, four bytes or three.
+        Some(nal) => {
+            let code = nal.as_ptr() as usize - base - 3;
+            code - usize::from(code > 0 && annex_b[code - 1] == 0)
+        }
+        None => annex_b.len(),
+    };
+    annex_b.splice(at..at, nals.iter().copied());
+}
+
 /// Whether a decoder can start at `unit`, an Annex-B access unit of H.264, or HEVC when `hevc`,
 /// and show what follows it without referring to anything before it, its leading pictures aside
 /// (the headset shows none earlier than the unit it starts at, and drops an HEVC CRA's RASL
@@ -231,6 +264,29 @@ impl Bits<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr10_plus_seis_move_into_a_converted_unit_before_its_slices() {
+        // A prefix SEI with a T.35 message (type 4, 3 bytes), one with mastering display
+        // colour volume (type 137) alone, and a slice.
+        let t35 = [0x4e, 0x01, 0x04, 0x03, 0xb5, 0x00, 0x3c, 0x80];
+        let mastering = [0x4e, 0x01, 0x89, 0x01, 0x00, 0x80];
+        let source = annex_b(&[&t35, &mastering, &[0x02, 0x01, 0xaa]]);
+        let seis = t35_seis(&source);
+        assert_eq!(seis, annex_b(&[&t35]));
+        let mut converted = annex_b(&[&[0x40, 0x01, 0x0c], &[0x26, 0x01, 0xbb], &[0x02, 0x01]]);
+        insert_before_slices(&mut converted, &seis);
+        assert_eq!(
+            converted,
+            annex_b(&[
+                &[0x40, 0x01, 0x0c],
+                &t35,
+                &[0x26, 0x01, 0xbb],
+                &[0x02, 0x01]
+            ])
+        );
+        assert!(t35_seis(&annex_b(&[&mastering])).is_empty());
+    }
 
     #[test]
     fn dolby_visions_units_are_taken_out_of_hevc() {

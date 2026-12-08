@@ -352,7 +352,12 @@ pub struct MediaFrameEvent {
     pub keyframe: bool,
     pub bytes: usize,
     pub pieces: u32,
+    /// Its first piece carries HDR10+'s T.35 header.
+    pub hdr10plus: bool,
 }
+
+/// ST 2094-40's T.35 country, provider, oriented code and application, as an SEI carries them.
+const HDR10PLUS_T35: [u8; 6] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ClockEvent {
@@ -389,6 +394,7 @@ struct Assembling {
     head: MediaFrame,
     received: u32,
     pieces: u32,
+    hdr10plus: bool,
 }
 
 impl Assembling {
@@ -774,6 +780,7 @@ impl Recorder {
                 );
                 return;
             }
+            let hdr10plus = piece.data.windows(6).any(|w| w == HDR10PLUS_T35);
             self.assembling = Some(Assembling {
                 head: MediaFrame {
                     data: Vec::new(),
@@ -781,6 +788,7 @@ impl Recorder {
                 },
                 received: 0,
                 pieces: 0,
+                hdr10plus,
             });
         }
         let assembling = self.assembling.as_mut().expect("set above");
@@ -800,6 +808,7 @@ impl Recorder {
             keyframe: done.head.keyframe,
             bytes: done.received as usize,
             pieces: done.pieces,
+            hdr10plus: done.hdr10plus,
         });
     }
 

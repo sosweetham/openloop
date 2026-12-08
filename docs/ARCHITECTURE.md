@@ -542,9 +542,11 @@ playback has its own.
   movie cannot play (an unknown id, DVB or XSUB subtitles, which are listed but unsupported) keeps
   what plays and says why in the echo's note. Surround sound is mixed down to stereo as the disc
   authored it (`-downmix stereo` for TrueHD, AC-3, E-AC-3 and DTS, with `-drc_scale 0`, 1 for the
-  Night mix); where a decoder gives other than two channels the segment is made again with a
-  fixed matrix (centre -3 dB, surrounds -6 dB, LFE -10 dB), then a limiter at -1 dBFS that never
-  raises the level. Night compresses; Clear dialogue keeps the centre whole. Picture subtitles
+  Night mix), raised to the matrix's level (decoders scale their mix down so it cannot clip:
+  +7.4 dB for (E-)AC-3, +5.3 for TrueHD, +0.9 for DTS, measured on five UHD films) so a change of
+  track keeps the loudness; where a decoder gives other than two channels the segment is made
+  again with a fixed matrix (centre -3 dB, surrounds -6 dB, LFE -10 dB). Either way a limiter at
+  -1 dBFS takes the peaks. Night compresses; Clear dialogue keeps the centre whole. Picture subtitles
   (PGS, VobSub) are copied out by `ffmpeg` and decoded on the Mac, as `ffmpeg` cannot send a
   subtitle's picture down a pipe, into a palette of at most 256 straight-alpha colours and
   (count, index) runs per rectangle, at most 2 MB a cue; each shows until the next. A file beside
@@ -699,10 +701,14 @@ playback has its own.
   with the link at most 0.6 of its measured rate and under 1% passed; an upgrade gone bad within
   20 s is undone and not tried again for 5 min, doubling to 40 min; it settles 10 s after a move
   and moves at most once each 15 s. A rung the headset's decoders (`DeviceProfile` lists them,
-  from MediaCodecList) cannot take is never sent.
+  from MediaCodecList) cannot take is never sent. A fixed rung at least as wide as the film is the
+  film's own. A headset that lists no decoders sends no `MediaHealth`, so its Auto is Original.
 - **HDR.** HEVC Main 10 in PQ (HDR10, HDR10+) or HLG goes as it is when the headset says it
   tone-maps it (`DeviceProfile::hdr`), with a Dolby Vision RPU stripped; otherwise the Mac
-  tone-maps it. The headset ([`hdr.rs`](../apps/quest/src/hdr.rs)) draws each new picture
+  tone-maps it. A rung converted keeping HDR is tagged with the film's transfer, and its HDR10+
+  goes along: VideoToolbox drops the SEI, so `ffmpeg` also copies the film's prefix SEI out as a
+  second video track and the Mac puts each T.35 one back before the slices of the converted
+  picture of the same time. The headset ([`hdr.rs`](../apps/quest/src/hdr.rs)) draws each new picture
   through a shader that takes every tap of its tent from the external texture's R'G'B' to light:
   PQ's EOTF, or HLG's inverse OETF and its OOTF at γ 1.2 for a 1000 cd/m² display; the BT.2390
   EETF on the brightest channel, as a 1024-entry table made on the CPU and kept in an `R16F`

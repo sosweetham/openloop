@@ -1328,12 +1328,20 @@ fn a_film_of_the_wearers_goes_as_it_is_then_at_1080p() {
         .collect();
     let bytes: usize = frames.iter().map(|f| f.bytes).sum();
     let span = frames.last().unwrap().pts_us - frames[0].pts_us;
+    let hdr10plus = frames.iter().filter(|f| f.hdr10plus).count();
     eprintln!(
-        "segment 2: {} pictures over {:.2} s, {:.1} Mb/s",
+        "segment 2: {} pictures over {:.2} s, {:.1} Mb/s, {hdr10plus} with HDR10+",
         frames.len(),
         span as f64 / 1e6,
         bytes as f64 * 8.0 / span.max(1) as f64
     );
+    if report.media.videos.last().is_some_and(|v| v.info.hdr10plus) {
+        assert!(
+            hdr10plus * 10 >= frames.len() * 9,
+            "the converted pictures carry the film's HDR10+: {hdr10plus} of {}",
+            frames.len()
+        );
+    }
     let log = fs::read_to_string(dir.join("openloopd.log")).unwrap();
     for line in log.lines().filter(|l| l.contains("media:")) {
         eprintln!("{line}");
