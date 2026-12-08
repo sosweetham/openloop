@@ -1593,6 +1593,10 @@ struct Pacer<'a> {
     spawned: Instant,
     tracks_after: Option<Duration>,
     picture_after: Option<Duration>,
+    /// Bytes of pictures written before the clock, and the time the writes took: a long run-up
+    /// written to the link ahead of the segment's first sound.
+    run_up_bytes: u64,
+    run_up_send_ns: i64,
     /// Pictures the file marks as keyframes that a decoder cannot start at.
     not_random_access: u32,
     /// Which units go to the headset as keyframes.
@@ -1690,6 +1694,8 @@ impl<'a> Pacer<'a> {
             spawned: Instant::now(),
             tracks_after: None,
             picture_after: None,
+            run_up_bytes: 0,
+            run_up_send_ns: 0,
             not_random_access: 0,
             keys: Keys::default(),
             auto,
@@ -1886,13 +1892,16 @@ impl<'a> Pacer<'a> {
         let ms = |d: Option<Duration>| d.map_or(-1, |d| d.as_millis() as i64);
         log!(
             "media: segment {} from {:.3} s: tracks {} ms, first picture {} ms, clock {} ms after \
-             ffmpeg started, shown {} ms on; {} keyframes passed over as no random access",
+             ffmpeg started, shown {} ms on; run-up {} KB written in {} ms; {} keyframes passed \
+             over as no random access",
             self.segment,
             self.start_us as f64 / 1e6,
             ms(self.tracks_after),
             ms(self.picture_after),
             self.spawned.elapsed().as_millis(),
             preroll / 1000,
+            self.run_up_bytes / 1000,
+            self.run_up_send_ns / 1_000_000,
             self.not_random_access
         );
         self.clock = Clock::Running {
@@ -2207,7 +2216,12 @@ impl<'a> Pacer<'a> {
         let started = now_ns();
         self.sent_bytes += unit.data.len() as u64;
         self.send_pieces(unit);
-        self.send_ns += now_ns() - started;
+        let took = now_ns() - started;
+        self.send_ns += took;
+        if self.clock == Clock::Unset {
+            self.run_up_bytes += unit.data.len() as u64;
+            self.run_up_send_ns += took;
+        }
     }
 
     fn send_pieces(&self, unit: &VideoUnit) {
