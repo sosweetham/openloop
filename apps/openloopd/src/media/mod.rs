@@ -63,20 +63,25 @@ pub enum Event {
 
 /// Starts the media service. `playing` is the playback that holds the headset's sound, 0 for
 /// none, which the apps' sound waits for.
-pub fn start(headset: Arc<Headset>, playing: Arc<AtomicU32>) -> Sender<Event> {
+pub fn start(headset: Arc<Headset>, playing: Arc<AtomicU32>, gpu: Option<String>) -> Sender<Event> {
     let (events, receiver) = mpsc::channel();
     let spawned = thread::Builder::new()
         .name("openloopd-media".into())
-        .spawn(move || serve(&headset, playing, &receiver));
+        .spawn(move || serve(&headset, playing, &receiver, gpu.as_deref()));
     if let Err(e) = spawned {
         log!("cannot start the media service: {e}");
     }
     events
 }
 
-fn serve(headset: &Arc<Headset>, playing: Arc<AtomicU32>, events: &Receiver<Event>) {
+fn serve(
+    headset: &Arc<Headset>,
+    playing: Arc<AtomicU32>,
+    events: &Receiver<Event>,
+    gpu: Option<&str>,
+) {
     let places = Places::for_user().map_err(|e| format!("The home folder cannot be found: {e}"));
-    let tools = Tools::find();
+    let tools = Tools::find(gpu);
     match &tools {
         Ok(tools) => log!(
             "media: {} converts with {}",

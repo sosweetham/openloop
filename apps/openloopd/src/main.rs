@@ -135,6 +135,9 @@ it on the control socket (OPENLOOP_CONTROL_SOCKET, else control.sock beside the 
   --play-on-mac      with tap, the app is heard on the Mac as well as in the headset
   --audio-state DIR  where the permission's grant and block files live (default STATE)
   --app-logs DIR     where each library app's output goes, as ID.log (default LOGS/apps)
+  --gpu NAME         on Linux, the GPU that converts movies: a render node (/dev/dri/renderD129)
+                     or its maker (intel, amd, nvidia); default the saved gpu, else the one that
+                     keeps HDR, else any that encodes H.264. One that cannot convert is passed over
 
 wifi shows this computer's Wi-Fi key and the headsets paired with it, and those refused lately
 (OPENLOOP_WIFI_STATE, else STATE, keeps the key and the list). A headset is paired as it links up
@@ -201,6 +204,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
         audio_state: PathBuf,
         app_logs: PathBuf,
         telemetry_cache_mb: u32,
+        gpu: Option<String>,
     }
 
     impl Options {
@@ -216,6 +220,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                 telemetry_cache_mb: self.telemetry_cache_mb,
                 wifi: self.wifi,
                 wifi_port: self.wifi_port,
+                gpu: self.gpu.clone(),
             }
         }
     }
@@ -267,6 +272,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
             audio_state: Permission::default_dir(),
             app_logs: logs_dir().join("apps"),
             telemetry_cache_mb: saved.telemetry_cache_mb,
+            gpu: saved.gpu.clone(),
         };
         while let Some(arg) = args.next() {
             let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -294,6 +300,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                 "--play-on-mac" => options.play_on_mac = true,
                 "--audio-state" => options.audio_state = PathBuf::from(value()?),
                 "--app-logs" => options.app_logs = PathBuf::from(value()?),
+                "--gpu" => options.gpu = Some(value()?),
                 "-h" | "--help" => return Err(String::new()),
                 other => return Err(format!("unknown argument {other:?}")),
             }
@@ -381,7 +388,11 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
         });
         let usb_network = ncm.as_ref().map(QuestInterfaces::current);
         let headset = Headset::observed(Some(hub.clone()));
-        hub.watch_media(media::start(headset.clone(), hub.media_playing()));
+        hub.watch_media(media::start(
+            headset.clone(),
+            hub.media_playing(),
+            options.gpu.clone(),
+        ));
         let stage = Arc::new(Stage::new(headset.clone(), hub.clone()));
         let permission = Permission::in_dir(options.audio_state.clone());
         let audio = Audio::start(
@@ -669,6 +680,7 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
                 telemetry_cache_mb: 50,
                 wifi: false,
                 wifi_port: 47900,
+                gpu: Some("amd".into()),
             };
             let from_file = saved_then(&saved, &[], unset()).unwrap();
             assert_eq!(from_file.settings(), saved);
@@ -721,6 +733,13 @@ otherwise. remove refuses a running app; stop sends SIGTERM, then SIGKILL after 
             assert_eq!(from_flags.audio, audio::Source::Tap);
             assert_eq!(from_flags.port, 0);
             assert!(from_flags.play_on_mac && !from_flags.adb && !from_flags.ncm);
+
+            let chosen = saved_then(&saved, &["--gpu", "renderD128"], unset()).unwrap();
+            assert_eq!(
+                chosen.gpu.as_deref(),
+                Some("renderD128"),
+                "the flag wins over the saved gpu"
+            );
         }
 
         #[test]

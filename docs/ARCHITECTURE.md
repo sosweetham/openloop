@@ -730,8 +730,10 @@ playback has its own.
   goes along: the GPU's encoders drop the SEI, so `ffmpeg` also copies the film's prefix SEI out
   as a second video track and the Mac puts each T.35 one back before the slices of the converted
   picture of the same time. On Linux VA-API converts in place of VideoToolbox, the frames kept on
-  the GPU from its decoder or uploaded to it when it cannot decode them. HDR is kept there only
-  when the GPU encodes HEVC Main 10 (tried at start; the log's `converts with` line says), and
+  the GPU from its decoder or uploaded to it when it cannot decode them. At start openloopd tries
+  each render node and takes the one the `gpu` setting names, else the first that encodes HEVC
+  Main 10, else the first that encodes H.264. HDR is kept only when that GPU encodes HEVC Main 10
+  (the log's `converts with` line says), and
   `tonemap_vaapi` maps only PQ with a mastering display's light: HLG, or PQ without it, goes as
   it is to a headset that does not tone-map. The headset ([`hdr.rs`](../apps/quest/src/hdr.rs)) draws each new picture
   through a shader that takes every tap of its tent from the external texture's R'G'B' to light

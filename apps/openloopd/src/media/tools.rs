@@ -3,6 +3,7 @@
 //! [`super::places::open`], and they may open nothing else: the `fd` protocol is the only one
 //! allowed, so a playlist or a reference inside a file cannot lead them to another path.
 
+use crate::log;
 use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
@@ -37,7 +38,9 @@ pub enum Encoder {
 impl Tools {
     /// Looks on `PATH`, then where Homebrew and distributions install them, since a service's
     /// `PATH` is short.
-    pub fn find() -> Result<Tools, String> {
+    /// The tools on `PATH`, and the GPU encoder that converts: on Linux the one the `gpu`
+    /// setting names (see [`Tools::working_encoder`]).
+    pub fn find(gpu: Option<&str>) -> Result<Tools, String> {
         let dirs: Vec<PathBuf> = std::env::var_os("PATH")
             .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
             .unwrap_or_default()
@@ -55,7 +58,7 @@ impl Tools {
             ffprobe: find("ffprobe")?,
             encoder: None,
         };
-        tools.encoder = tools.working_encoder();
+        tools.encoder = tools.working_encoder(gpu);
         Ok(tools)
     }
 
@@ -72,43 +75,83 @@ impl Tools {
         command
     }
 
-    /// A GPU encoder that works, found by encoding two frames with each; for VA-API, two more
-    /// as HEVC Main 10 say whether a conversion can keep HDR.
-    fn working_encoder(&self) -> Option<Encoder> {
-        let mut candidates = Vec::new();
+    /// The GPU encoder that converts. On macOS it is VideoToolbox, when it encodes two frames.
+    /// On Linux each render node is tried with VA-API: two frames as H.264, then two as HEVC
+    /// Main 10, which a conversion keeping HDR needs. The node `gpu` names is taken when it
+    /// encodes H.264; else the first that keeps HDR, else the first that encodes H.264. The log
+    /// says what each node did.
+    fn working_encoder(&self, gpu: Option<&str>) -> Option<Encoder> {
         if cfg!(target_os = "macos") {
-            candidates.push(Encoder::VideoToolbox);
-        } else if let Ok(entries) = std::fs::read_dir("/dev/dri") {
-            let mut nodes: Vec<PathBuf> = entries
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| {
-                    p.file_name()
-                        .is_some_and(|n| n.to_string_lossy().starts_with("renderD"))
-                })
-                .collect();
-            nodes.sort();
-            candidates.extend(nodes.into_iter().map(|node| Encoder::Vaapi {
-                node,
-                main10: false,
-            }));
+            let encoder = Encoder::VideoToolbox;
+            let works = self.encodes(&encoder, &encoder.encode_args("", 256));
+            return works.then_some(encoder);
         }
-        let found = candidates
+        let (named, others): (Vec<Node>, Vec<Node>) = Node::all()
             .into_iter()
-            .find(|encoder| self.encodes(encoder, &encoder.encode_args("", 256)))?;
+            .partition(|node| gpu.is_some_and(|gpu| node.named(gpu)));
+        if let Some(gpu) = gpu {
+            if named.is_empty() {
+                log!("media: no GPU here is {gpu:?}; the setting names a render node or its maker");
+            }
+            if let Some(encoder) = named.into_iter().find_map(|node| self.vaapi(node)) {
+                return Some(encoder);
+            }
+            log!("media: {gpu:?} does not convert, so the GPU that does the most converts");
+        }
+        best(
+            others
+                .into_iter()
+                .filter_map(|node| self.vaapi(node))
+                .collect(),
+        )
+    }
+
+    /// VA-API on `node`, when it encodes H.264, and whether it encodes HEVC Main 10 as well.
+    fn vaapi(&self, node: Node) -> Option<Encoder> {
+        let h264 = Encoder::Vaapi {
+            node: node.path.clone(),
+            main10: false,
+        };
+        if let Err(e) = self.try_encode(&h264, &h264.encode_args("", 256)) {
+            // `-vaapi_device` is a global option: it failing means VA-API never started there,
+            // as on a GPU with no video engine or no VA-API driver.
+            let why = if e.contains("global options") {
+                format!("VA-API does not start on it ({e})")
+            } else {
+                e
+            };
+            log!(
+                "media: {} ({}) does not convert: {why}",
+                node.path.display(),
+                node.maker
+            );
+            return None;
+        }
         let main10 = ["-vf", "format=p010,hwupload", "-c:v", "hevc_vaapi"]
             .into_iter()
             .chain(["-profile:v", "main10"])
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        let main10 = matches!(found, Encoder::Vaapi { .. }) && self.encodes(&found, &main10);
-        Some(match found {
-            Encoder::Vaapi { node, .. } => Encoder::Vaapi { node, main10 },
-            other => other,
+        let main10 = self.encodes(&h264, &main10);
+        log!(
+            "media: {} ({}) encodes H.264{}",
+            node.path.display(),
+            node.maker,
+            if main10 { " and HEVC Main 10" } else { "" }
+        );
+        Some(Encoder::Vaapi {
+            node: node.path,
+            main10,
         })
     }
 
     /// Whether `encoder` encodes two frames of a test picture with `args`.
     fn encodes(&self, encoder: &Encoder, args: &[String]) -> bool {
+        self.try_encode(encoder, args).is_ok()
+    }
+
+    /// Two frames of a test picture encoded by `encoder` with `args`, or why not.
+    fn try_encode(&self, encoder: &Encoder, args: &[String]) -> Result<(), String> {
         let mut command = self.ffmpeg();
         encoder.device_args(&mut command);
         command
@@ -123,8 +166,67 @@ impl Tools {
             .args(args)
             .args(["-f", "null", "-"])
             .stdin(Stdio::null());
-        run(command, None, 0, Duration::from_secs(10)).is_ok()
+        run(command, None, 0, Duration::from_secs(10)).map(drop)
     }
+}
+
+/// A render node, and who made its GPU.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Node {
+    path: PathBuf,
+    maker: String,
+}
+
+impl Node {
+    /// The render nodes in `/dev/dri`, in order, with their makers as sysfs gives them.
+    fn all() -> Vec<Node> {
+        let Ok(entries) = std::fs::read_dir("/dev/dri") else {
+            return Vec::new();
+        };
+        let mut nodes: Vec<Node> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter_map(|path| {
+                let name = path.file_name()?.to_str()?.to_owned();
+                name.starts_with("renderD").then(|| {
+                    let vendor = format!("/sys/class/drm/{name}/device/vendor");
+                    let vendor = std::fs::read_to_string(vendor).unwrap_or_default();
+                    Node {
+                        path,
+                        maker: maker(vendor.trim()),
+                    }
+                })
+            })
+            .collect();
+        nodes.sort_by(|a, b| a.path.cmp(&b.path));
+        nodes
+    }
+
+    /// Whether the `gpu` setting names this node: by its path, its file name or its maker.
+    fn named(&self, gpu: &str) -> bool {
+        let gpu = gpu.trim();
+        self.path == Path::new(gpu)
+            || self
+                .path
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(gpu))
+            || self.maker.eq_ignore_ascii_case(gpu)
+    }
+}
+
+/// Who made a GPU, by its PCI vendor id.
+fn maker(vendor: &str) -> String {
+    match vendor {
+        "0x8086" => "Intel".to_owned(),
+        "0x1002" => "AMD".to_owned(),
+        "0x10de" => "NVIDIA".to_owned(),
+        "" => "maker unknown".to_owned(),
+        other => format!("vendor {other}"),
+    }
+}
+
+/// Of the encoders that work, in order, the first that keeps HDR, else the first.
+fn best(encoders: Vec<Encoder>) -> Option<Encoder> {
+    encoders.into_iter().min_by_key(|e| !e.keeps_hdr())
 }
 
 /// A file someone may run, as a search of `PATH` takes it.
@@ -303,6 +405,49 @@ fn program_name(program: &std::ffi::OsStr) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn vaapi(node: &str, main10: bool) -> Encoder {
+        Encoder::Vaapi {
+            node: node.into(),
+            main10,
+        }
+    }
+
+    #[test]
+    fn the_gpu_setting_names_a_node_by_its_path_its_name_or_its_maker() {
+        let amd = Node {
+            path: "/dev/dri/renderD129".into(),
+            maker: maker("0x1002"),
+        };
+        for name in [
+            "/dev/dri/renderD129",
+            "renderD129",
+            "renderd129",
+            "amd",
+            " AMD ",
+        ] {
+            assert!(amd.named(name), "{name}");
+        }
+        for name in ["/dev/dri/renderD128", "intel", "nvidia", "", "D129"] {
+            assert!(!amd.named(name), "{name}");
+        }
+        assert_eq!(maker("0x8086"), "Intel");
+        assert_eq!(maker("0x1234"), "vendor 0x1234");
+    }
+
+    #[test]
+    fn the_gpu_that_keeps_hdr_wins_then_the_first() {
+        let h264 = vaapi("/dev/dri/renderD128", false);
+        let main10 = vaapi("/dev/dri/renderD129", true);
+        assert_eq!(
+            best(vec![h264.clone(), main10.clone()]),
+            Some(main10.clone())
+        );
+        let other = vaapi("/dev/dri/renderD130", true);
+        assert_eq!(best(vec![main10.clone(), other]), Some(main10));
+        assert_eq!(best(vec![h264.clone()]), Some(h264));
+        assert_eq!(best(Vec::new()), None);
+    }
 
     #[test]
     fn a_run_returns_its_output_or_its_last_error_line() {
