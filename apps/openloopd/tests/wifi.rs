@@ -16,7 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use openloop_fake_headset::{Config, FakeHeadset, Report};
-use openloop_protocol::{MediaKind, Message};
+use openloop_protocol::{MediaKind, MediaPrefs, Message};
 use openloop_wifi::{Key, Node, Options};
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -342,6 +342,7 @@ fn a_headset_paired_over_usb_plays_the_wearers_media_over_wifi() {
     assert!(headset.send(&Message::PlayMedia {
         path: clip,
         start_ms: 0,
+        prefs: MediaPrefs::default(),
     }));
     let report = waited(&headset, "the movie never ended", |r| {
         !r.media.ended.is_empty()

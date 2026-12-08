@@ -15,6 +15,7 @@ use openloop_protocol::{
 use openxr as xr;
 
 use crate::audio::{Audio, Granted};
+use crate::choices::{self, Choices};
 use crate::cinema::{Cinema, ScreenLayer, Seats};
 use crate::decoder::Decoder;
 use crate::egl::Egl;
@@ -324,6 +325,8 @@ pub struct Headset {
     missed: bool,
     /// Writes the wearer's choice of screen to the app's storage, off the render thread.
     keeper: Option<std::sync::mpsc::Sender<String>>,
+    /// The same for what the wearer chose for media, by file.
+    media_keepers: Option<[(&'static str, std::sync::mpsc::Sender<String>); 2]>,
     started: Instant,
     last_frame: Option<Instant>,
     // Declared last so it is dropped after the session that uses it.
@@ -539,7 +542,23 @@ impl Headset {
             .and_then(|path| std::fs::read_to_string(path).ok())
             .map_or_else(ScreenView::default, |text| ScreenView::parse(&text));
         cinema.set_view(screen_view);
-        let keeper = screen_file.map(keeper);
+        let keeper = screen_file.map(|path| keeper(path, "screen"));
+        let mut media = Media::default();
+        media.languages = crate::device::languages();
+        log::info!("languages: {:?}", media.languages);
+        let kept = |name: &str| {
+            data.as_ref()
+                .and_then(|dir| std::fs::read_to_string(dir.join(name)).ok())
+                .unwrap_or_default()
+        };
+        media.restore(
+            Choices::parse(&kept(choices::CHOICES_FILE)),
+            choices::parse_quality(&kept(choices::QUALITY_FILE)),
+        );
+        let media_keepers = data.as_ref().map(|dir| {
+            [choices::CHOICES_FILE, choices::QUALITY_FILE]
+                .map(|name| (name, self::keeper(dir.join(name), name)))
+        });
         let panel = Panel::new(&session, &renderer.gl, format, menu::PIXELS)?;
         let beam = Panel::new(&session, &renderer.gl, format, pointer::BEAM_TEXELS)?;
         let (beam_width, beam_height) = pointer::BEAM_TEXELS;
@@ -578,6 +597,7 @@ impl Headset {
             supports_hevc: true,
             audio_sample_rate,
             audio_channels,
+            ..DeviceProfile::default()
         };
         Ok(Self {
             renderer,
@@ -637,7 +657,8 @@ impl Headset {
             stats,
             last_display_ns: None,
             head: None,
-            media: Media::default(),
+            media,
+            media_keepers,
             assembler: Assembler::default(),
             cinema,
             visualizer,
@@ -759,6 +780,30 @@ impl Headset {
                 }
                 Event::Message(Message::MediaCue(cue)) => {
                     self.media.cued(cue, ClientTime(now_ns()));
+                }
+                Event::Message(Message::MediaImageCue(cue)) => {
+                    self.media.image_cued(cue, ClientTime(now_ns()));
+                }
+                Event::Message(Message::MediaTracks(tracks)) => {
+                    log::info!(
+                        "media session {}: {} sounds, {} subtitles; playing {:?}",
+                        tracks.session,
+                        tracks.audio.len(),
+                        tracks.subtitles.len(),
+                        tracks.chosen
+                    );
+                    self.media.tracked(tracks);
+                }
+                Event::Message(Message::MediaVideo(video)) => {
+                    log::info!(
+                        "media session {} segment {}: {:?} {}x{}",
+                        video.session,
+                        video.segment,
+                        video.format.codec,
+                        video.format.width,
+                        video.format.height
+                    );
+                    self.media.video(video);
                 }
                 Event::Message(Message::MediaEnded { session, note }) => {
                     log::info!("media session {session} ended");
@@ -1072,6 +1117,10 @@ impl Headset {
         if let Some(caption) = &caption {
             layers.push(caption.base());
         }
+        let image_caption = self.cinema.image_caption(&self.space);
+        if let Some(caption) = &image_caption {
+            layers.push(caption.base());
+        }
         let Some(panel_pose) = self.menu.panel() else {
             let ended = self
                 .frame_stream
@@ -1275,6 +1324,18 @@ impl Headset {
         }
     }
 
+    fn keep_media_choices(&mut self) {
+        for (file, text) in self.media.to_keep.drain(..) {
+            let keeper = self
+                .media_keepers
+                .as_ref()
+                .and_then(|k| k.iter().find(|(name, _)| *name == file));
+            if let Some((_, keeper)) = keeper {
+                let _ = keeper.send(text);
+            }
+        }
+    }
+
     fn toggle_passthrough(&mut self) {
         if self.passthrough.take().is_some() {
             log::info!("passthrough off");
@@ -1323,6 +1384,7 @@ impl Headset {
         if let Some(intent) = outcome.media {
             self.media.act(intent, ClientTime(now_ns()), Instant::now());
         }
+        self.keep_media_choices();
         if self.menu.shows_files() {
             self.media.show_files();
             self.media.fetch_pictures(Instant::now());
@@ -1405,8 +1467,8 @@ fn ease(x: f32) -> f32 {
 }
 
 /// A thread that writes each text it is sent to `path`, whole: through a file beside it and a
-/// rename, so that a write cut short leaves the last one.
-fn keeper(path: std::path::PathBuf) -> std::sync::mpsc::Sender<String> {
+/// rename, so that a write cut short leaves the last one. `what` names it in the log.
+fn keeper(path: std::path::PathBuf, what: &'static str) -> std::sync::mpsc::Sender<String> {
     let (sender, texts) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
         while let Ok(mut text) = texts.recv() {
@@ -1418,7 +1480,7 @@ fn keeper(path: std::path::PathBuf) -> std::sync::mpsc::Sender<String> {
             let kept =
                 std::fs::write(&partial, text).and_then(|()| std::fs::rename(&partial, &path));
             if let Err(e) = kept {
-                log::warn!("cannot keep the screen's settings: {e}");
+                log::warn!("cannot keep {what}: {e}");
             }
         }
     });

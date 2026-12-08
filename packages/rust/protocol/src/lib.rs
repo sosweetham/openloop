@@ -10,6 +10,7 @@
 //! Any other change bumps [`PROTOCOL_VERSION`].
 
 mod codec;
+pub mod language;
 mod message;
 
 pub use codec::{

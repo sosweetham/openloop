@@ -242,6 +242,8 @@ pub struct Layout {
     pub lift_m: f32,
     /// Of its cylinder; `None` when flat.
     pub radius_m: Option<f32>,
+    /// How far right of the screen's middle a part of it is, along its surface.
+    across_m: f32,
 }
 
 impl Layout {
@@ -258,6 +260,7 @@ impl Layout {
             placed_y: anchor.position[1] - BELOW_EYES_M,
             lift_m: 0.0,
             radius_m: (bend > 0.0).then(|| size.distance_m / bend),
+            across_m: 0.0,
         }
     }
 
@@ -290,10 +293,31 @@ impl Layout {
     /// The layer's pose: the middle of a quad, or the centre of a cylinder, whose picture is on
     /// its inside around -Z (XR_KHR_composition_layer_cylinder).
     pub fn pose(&self) -> Pose {
-        let behind = self.radius_m.unwrap_or(0.0);
-        Pose {
-            position: (self.middle() - self.forward() * behind).to_array(),
-            orientation: self.anchor.orientation,
+        let turn = Quat::from_array(self.anchor.orientation);
+        match self.radius_m {
+            Some(radius) => Pose {
+                position: (self.middle() - self.forward() * radius).to_array(),
+                // A part to the right is further round the cylinder, clockwise from above.
+                orientation: (turn * Quat::from_rotation_y(-self.across_m / radius)).to_array(),
+            },
+            None => Pose {
+                position: (self.middle() + turn * Vec3::X * self.across_m).to_array(),
+                orientation: self.anchor.orientation,
+            },
+        }
+    }
+
+    /// The part of the screen at `[u, v, width, height]` of it, v down, on its surface.
+    pub fn part(&self, [u, v, w, h]: [f32; 4]) -> Self {
+        let (width, height) = self.size_m;
+        let across = (u + w / 2.0 - 0.5) * width;
+        let down = (v + h / 2.0 - 0.5) * height;
+        Self {
+            size_m: (w * width, h * height),
+            middle_y: self.middle_y - down,
+            placed_y: self.placed_y - down,
+            across_m: self.across_m + across,
+            ..*self
         }
     }
 
@@ -829,6 +853,44 @@ mod tests {
             assert_eq!(caption.central_angle(), screen.central_angle());
             let (a, b) = (caption.pose().position, screen.pose().position);
             assert!((a[0] - b[0]).abs() < 1e-5 && (a[2] - b[2]).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn a_part_of_the_screen_sits_on_its_surface_where_its_uv_says() {
+        let head = Pose {
+            position: [0.0, 1.55, 0.0],
+            orientation: Quat::IDENTITY.to_array(),
+        };
+        let anchor = anchor(&head);
+        for curves in [false, true] {
+            let view = View::default().bent(2);
+            let screen = Layout::new(&anchor, view, 16.0 / 9.0, curves);
+            let (w, h) = screen.size_m;
+            // The right half's lower quarter.
+            let part = screen.part([0.5, 0.75, 0.5, 0.25]);
+            assert!(
+                (part.size_m.0 - w / 2.0).abs() < 1e-5 && (part.size_m.1 - h / 4.0).abs() < 1e-5
+            );
+            assert!((part.middle_y - (screen.middle_y - h * 0.375)).abs() < 1e-5);
+            // The part's middle, a quarter of the width right of the screen's, on its surface.
+            let pose = part.pose();
+            let turn = Quat::from_array(pose.orientation);
+            let middle = match part.radius_m {
+                Some(radius) => Vec3::from_array(pose.position) + turn * Vec3::NEG_Z * radius,
+                None => Vec3::from_array(pose.position),
+            };
+            let along = match part.radius_m {
+                Some(radius) => {
+                    let centre = Vec3::from_array(screen.pose().position);
+                    (middle - centre).with_y(0.0).angle_between(Vec3::NEG_Z) * radius
+                }
+                None => middle.x,
+            };
+            assert!(middle.x > 0.0, "to the right: {middle}");
+            assert!((along - w / 4.0).abs() < 1e-3, "{along} {}", w / 4.0);
+            let whole = screen.part([0.0, 0.0, 1.0, 1.0]);
+            assert_eq!(whole.pose(), screen.pose());
         }
     }
 

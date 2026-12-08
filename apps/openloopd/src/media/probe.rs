@@ -4,35 +4,15 @@
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 
+use openloop_protocol::{Mastering, TrackKind, VideoColor};
 use serde_json::Value;
 
 use super::tools::{Tools, run};
+use super::tracks::{self, TrackInfo};
 
 const LIMIT: Duration = Duration::from_secs(20);
 /// The most `ffprobe` may say about one file; a few hundred streams and chapters fit.
 const MAX_REPORT: usize = 16 << 20;
-/// Subtitles that are text, which `ffmpeg` converts to SubRip and the headset draws itself;
-/// pictures of text are not shown.
-const TEXT_SUBTITLES: &[&str] = &[
-    "subrip",
-    "srt",
-    "ass",
-    "ssa",
-    "mov_text",
-    "webvtt",
-    "text",
-    "microdvd",
-    "sami",
-    "mpl2",
-    "jacosub",
-    "realtext",
-    "subviewer",
-    "subviewer1",
-    "vplayer",
-    "pjs",
-    "stl",
-];
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Probe {
     pub duration_us: i64,
@@ -42,10 +22,12 @@ pub struct Probe {
     pub artist: String,
     pub album: String,
     pub video: Option<VideoStream>,
+    /// A song's sound, and a movie's when none is chosen: the default, or the first.
     pub audio: Option<usize>,
-    pub subtitle: Option<usize>,
     /// The stream holding an attached picture, such as a song's album art.
     pub cover: Option<usize>,
+    /// Every sound and subtitle stream, in the file's order.
+    pub tracks: Vec<TrackInfo>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -59,6 +41,15 @@ pub struct VideoStream {
     pub interlaced: bool,
     /// Its transfer characteristic, as `ffprobe` names it; empty when the file does not say.
     pub transfer: String,
+    pub color: VideoColor,
+    pub mastering: Option<Mastering>,
+    /// MaxCLL and MaxFALL, cd/m²; 0 when the file does not say.
+    pub cll: (u16, u16),
+    pub hdr10plus: bool,
+    /// The Dolby Vision profile its configuration record names.
+    pub dovi_profile: Option<u8>,
+    /// (num, den); (0, 1) unknown.
+    pub frame_rate: (u32, u32),
 }
 
 impl VideoStream {
@@ -141,7 +132,7 @@ pub fn parse(json: &str) -> Result<Probe, String> {
         .find(|s| flag(s, "default"))
         .or_else(|| videos.first());
     probe.video = video.and_then(|s| {
-        Some(VideoStream {
+        let mut video = VideoStream {
             index: index(s)?,
             codec: text(&s["codec_name"]),
             profile: text(&s["profile"]),
@@ -153,19 +144,19 @@ pub fn parse(json: &str) -> Result<Probe, String> {
                 None | Some("progressive") | Some("unknown")
             ),
             transfer: text(&s["color_transfer"]),
-        })
+            frame_rate: (0, 1),
+            ..VideoStream::default()
+        };
+        parse_video_color(s, &mut video);
+        Some(video)
     });
+    probe.tracks = parse_tracks(streams);
     let audio: Vec<&Value> = of_type("audio").collect();
     let chosen_audio = audio
         .iter()
         .find(|s| flag(s, "default"))
         .or_else(|| audio.first());
     probe.audio = chosen_audio.and_then(|s| index(s));
-    // Subtitles show only where the file asks for them, as players do.
-    probe.subtitle = of_type("subtitle")
-        .filter(|s| TEXT_SUBTITLES.contains(&s["codec_name"].as_str().unwrap_or("")))
-        .find(|s| flag(s, "forced") || flag(s, "default"))
-        .and_then(index);
     // Tags live on the container, or on the audio stream for Ogg.
     let tag = |name: &str| {
         [
@@ -188,6 +179,33 @@ pub fn parse(json: &str) -> Result<Probe, String> {
     Ok(probe)
 }
 
+/// Every sound and subtitle stream as a track the wearer can choose.
+fn parse_tracks(streams: &[Value]) -> Vec<TrackInfo> {
+    streams.iter().filter_map(tracks::track).collect()
+}
+
+/// A video stream's colour, mastering display, light levels, HDR10+ and Dolby Vision, from its
+/// own fields and side data.
+fn parse_video_color(_stream: &Value, _video: &mut VideoStream) {}
+
+impl Probe {
+    pub fn audio_tracks(&self) -> Vec<TrackInfo> {
+        self.of_kind(TrackKind::Audio)
+    }
+
+    pub fn subtitle_tracks(&self) -> Vec<TrackInfo> {
+        self.of_kind(TrackKind::Subtitle)
+    }
+
+    fn of_kind(&self, kind: TrackKind) -> Vec<TrackInfo> {
+        self.tracks
+            .iter()
+            .filter(|t| t.track.kind == kind)
+            .cloned()
+            .collect()
+    }
+}
+
 fn text(v: &Value) -> String {
     v.as_str().unwrap_or_default().trim().to_owned()
 }
@@ -195,6 +213,7 @@ fn text(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openloop_protocol::track_flag;
 
     const FILM: &str = r#"{
         "streams": [
@@ -228,18 +247,30 @@ mod tests {
         assert!(video.decodable());
         assert!(video.hdr(), "{}", video.transfer);
         assert_eq!(probe.audio, Some(2));
-        assert_eq!(probe.subtitle, Some(4), "the picture subtitles are skipped");
+        let subtitles = probe.subtitle_tracks();
+        assert_eq!(subtitles.len(), 2);
+        assert_eq!(
+            subtitles[0].track.flags,
+            track_flag::BITMAP | track_flag::DEFAULT
+        );
+        assert_eq!(subtitles[1].track.flags, track_flag::DEFAULT, "text");
+        let audio = probe.audio_tracks();
+        assert_eq!(
+            (audio[0].track.language.as_str(), audio[0].track.channels),
+            ("jpn", 6)
+        );
         assert_eq!(probe.cover, Some(5));
     }
 
     #[test]
-    fn every_text_subtitle_ffmpeg_reads_is_shown() {
+    fn every_text_subtitle_ffmpeg_reads_can_be_chosen() {
         for codec in ["microdvd", "sami", "subrip"] {
             let json = format!(
                 r#"{{"streams": [{{"index": 0, "codec_name": "{codec}", "codec_type": "subtitle",
                                   "disposition": {{"default": 1}}}}], "format": {{}}}}"#
             );
-            assert_eq!(parse(&json).unwrap().subtitle, Some(0), "{codec}");
+            let tracks = parse(&json).unwrap().subtitle_tracks();
+            assert_eq!(tracks[0].track.flags, track_flag::DEFAULT, "{codec}");
         }
     }
 

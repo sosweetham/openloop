@@ -12,6 +12,7 @@ use glow::HasContext;
 use openloop_protocol::{ClientTime, MediaClock, MediaStarted, Pose};
 use openxr as xr;
 
+use crate::caption_image::{self, IMAGE_PIXELS};
 use crate::debug::{self, Switches};
 use crate::gpu::Pass;
 use crate::hall::{self, Lift};
@@ -420,6 +421,12 @@ pub struct Cinema {
     caption_canvas: Canvas,
     /// The subtitle drawn into the caption's swapchain; empty for none.
     caption_text: String,
+    /// Picture subtitles' layer, and where on the picture it goes while one shows.
+    image_caption: Panel,
+    image_canvas: Canvas,
+    /// The picture subtitle drawn, by session, segment and start.
+    image_drawn: Option<(u32, u32, i64)>,
+    image_uv: Option<[f32; 4]>,
     switches: Switches,
 }
 
@@ -461,6 +468,10 @@ impl Cinema {
             caption: Panel::new(session, &renderer.gl, format, CAPTION_PIXELS)?,
             caption_canvas: Canvas::new(width, height, 1.0),
             caption_text: String::new(),
+            image_caption: Panel::new(session, &renderer.gl, format, IMAGE_PIXELS)?,
+            image_canvas: Canvas::new(IMAGE_PIXELS.0, IMAGE_PIXELS.1, 1.0),
+            image_drawn: None,
+            image_uv: None,
             switches: Switches::default(),
         })
     }
@@ -675,6 +686,23 @@ impl Cinema {
                 self.caption.draw(&renderer.gl, None)?;
             }
         }
+        let image = match self.showing {
+            Showing::Movie(_) => media.playback().and_then(|p| p.image_cue(now)),
+            _ => None,
+        };
+        let drawn = image.map(|c| (c.session, c.segment, c.start_us));
+        if drawn != self.image_drawn {
+            self.image_drawn = drawn;
+            self.image_uv = None;
+            if let Some(cue) = image
+                && let Some(painted) =
+                    caption_image::paint(&mut self.image_canvas, cue, self.aspect)
+            {
+                self.image_caption.upload(&renderer.gl, &self.image_canvas);
+                self.image_caption.draw(&renderer.gl, None)?;
+                self.image_uv = Some(painted.uv);
+            }
+        }
         Ok(())
     }
 
@@ -842,6 +870,24 @@ impl Cinema {
                 caption.aspect(),
             )),
             _ => ScreenLayer::Quad(self.caption.quad(space, pose, caption.size_m)),
+        })
+    }
+}
+
+impl Cinema {
+    /// The picture subtitles' layer, while one shows: over its place on the movie's picture.
+    pub fn image_caption<'a>(&'a self, space: &'a xr::Space) -> Option<ScreenLayer<'a>> {
+        let part = self.layout()?.part(self.image_uv?);
+        let pose = posef(&part.pose());
+        Some(match (part.radius_m, part.central_angle()) {
+            (Some(radius), Some(angle)) => ScreenLayer::Cylinder(self.image_caption.cylinder(
+                space,
+                pose,
+                radius,
+                angle,
+                part.aspect(),
+            )),
+            _ => ScreenLayer::Quad(self.image_caption.quad(space, pose, part.size_m)),
         })
     }
 }

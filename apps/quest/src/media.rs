@@ -8,10 +8,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use openloop_protocol::{
-    ClientTime, MediaClock, MediaControl, MediaCue, MediaEntry, MediaFrame, MediaKind,
-    MediaListing, MediaStarted, MediaVideoFormat, Message,
+    ClientTime, MediaClock, MediaControl, MediaCue, MediaEntry, MediaFrame, MediaImageCue,
+    MediaKind, MediaListing, MediaPrefs, MediaStarted, MediaTrack, MediaTracks, MediaVideo,
+    MediaVideoFormat, Message, StreamQuality, SubtitlePolicy, TrackChoice, TrackKey, TrackMemory,
+    VideoInfo,
 };
 
+use crate::choices::{self, Choices};
 use crate::pictures::{self, Colour, Picture};
 
 /// Entries on one page of a folder.
@@ -30,6 +33,8 @@ const PICTURE_WAIT: Duration = Duration::from_secs(30);
 const MAX_THUMBS: usize = 240;
 /// Subtitles kept ahead of where a movie is.
 const MAX_CUES: usize = 64;
+/// Picture subtitles kept: each lasts until the next, and is larger than text.
+const MAX_IMAGE_CUES: usize = 16;
 /// The largest access unit put back together.
 const MAX_UNIT: usize = 64 << 20;
 /// A step back or forward with the thumbstick.
@@ -53,6 +58,11 @@ pub enum Intent {
     Skip(i64),
     /// To this share of the playback's length.
     SeekTo(f32),
+    /// The movie's sound, subtitles and mix.
+    Tracks(TrackChoice),
+    /// When subtitles show by themselves, for the movies played from now on.
+    Subtitles(SubtitlePolicy),
+    Quality(StreamQuality),
 }
 
 /// A picture the headset waits for.
@@ -98,6 +108,13 @@ pub struct Playback {
     clock: Option<MediaClock>,
     /// The current segment's, by start.
     cues: VecDeque<MediaCue>,
+    /// The current segment's, by start; each shows until the next.
+    image_cues: VecDeque<MediaImageCue>,
+    /// What the movie has to choose from, and what plays; `None` until the Mac says.
+    pub streams: Option<MediaTracks>,
+    /// The choice asked of the Mac and not yet answered.
+    pub switching: Option<TrackChoice>,
+    pub info: VideoInfo,
     pub art: Option<Arc<Picture>>,
     /// The colours a visualizer takes from the album art.
     pub palette: [Colour; 3],
@@ -119,6 +136,10 @@ impl Playback {
             tracks: started.tracks,
             clock: None,
             cues: VecDeque::new(),
+            image_cues: VecDeque::new(),
+            streams: None,
+            switching: None,
+            info: started.video_info,
             art: None,
             palette: pictures::DEFAULT_PALETTE,
         }
@@ -156,8 +177,52 @@ impl Playback {
             .map(|c| c.text.as_str())
     }
 
+    /// The picture subtitle showing at `now`.
+    pub fn image_cue(&self, now: ClientTime) -> Option<&MediaImageCue> {
+        let at = self.position_us(now);
+        let cue = self.image_cues.iter().rev().find(|c| c.start_us <= at)?;
+        (at < cue.end_us && !cue.rects.is_empty()).then_some(cue)
+    }
+
     pub fn is_movie(&self) -> bool {
         self.video.is_some()
+    }
+
+    pub fn track(&self, id: u32) -> Option<&MediaTrack> {
+        let tracks = self.streams.as_ref()?;
+        tracks
+            .audio
+            .iter()
+            .chain(&tracks.subtitles)
+            .find(|t| t.id == id)
+    }
+
+    /// What plays now, or what was asked for while the Mac switches to it.
+    pub fn choice(&self) -> Option<TrackChoice> {
+        self.switching.or(self.streams.as_ref().map(|t| t.chosen))
+    }
+
+    /// The choice, kept so that the movie plays it again however its tracks are numbered then.
+    fn memory(&self, choice: &TrackChoice) -> TrackMemory {
+        let key = |id: u32| {
+            self.track(id).map_or(
+                TrackKey {
+                    id,
+                    ..TrackKey::default()
+                },
+                |t| TrackKey {
+                    id,
+                    codec: t.codec.clone(),
+                    language: t.language.clone(),
+                    title: t.title.clone(),
+                },
+            )
+        };
+        TrackMemory {
+            audio: key(choice.audio),
+            subtitle: key(choice.subtitle),
+            forced_only: choice.forced_only,
+        }
     }
 }
 
@@ -190,6 +255,12 @@ pub struct Media {
     playback: Option<Playback>,
     note: Option<Note>,
     notes: u64,
+    /// The wearer's languages, most wanted first.
+    pub languages: Vec<String>,
+    choices: Choices,
+    quality: StreamQuality,
+    /// What to write to [`choices::CHOICES_FILE`] and [`choices::QUALITY_FILE`], once changed.
+    pub to_keep: Vec<(&'static str, String)>,
 }
 
 impl Media {
@@ -250,6 +321,28 @@ impl Media {
 
     pub fn note(&self) -> Option<&Note> {
         self.note.as_ref()
+    }
+
+    pub fn policy(&self) -> SubtitlePolicy {
+        self.choices.policy
+    }
+
+    pub fn quality(&self) -> StreamQuality {
+        self.quality
+    }
+
+    /// What was kept from the last run.
+    pub fn restore(&mut self, choices: Choices, quality: StreamQuality) {
+        self.choices = choices;
+        self.quality = quality;
+        self.changed();
+    }
+
+    fn keep_choices(&mut self) {
+        self.to_keep
+            .retain(|(file, _)| *file != choices::CHOICES_FILE);
+        self.to_keep
+            .push((choices::CHOICES_FILE, self.choices.text()));
     }
 
     fn say(&mut self, text: String) {
@@ -451,9 +544,17 @@ impl Media {
                     kind if kind.is_folder() => self.browse(entry.path),
                     MediaKind::Image => self.view(index, instant),
                     MediaKind::Video | MediaKind::Audio => {
+                        let prefs = MediaPrefs {
+                            languages: self.languages.clone(),
+                            subtitles: self.choices.policy,
+                            remembered: self.choices.remembered(&entry.path).cloned(),
+                            mix: self.choices.mix,
+                            quality: self.quality,
+                        };
                         self.outbox.push(Message::PlayMedia {
                             path: entry.path,
                             start_ms: 0,
+                            prefs,
                         });
                     }
                     _ => {}
@@ -508,6 +609,36 @@ impl Media {
                         (playback.duration_us as f64 * f64::from(share.clamp(0.0, 1.0))) as u64;
                     self.control(MediaControl::Seek {
                         position_ms: to / 1000,
+                    });
+                }
+            }
+            Intent::Tracks(choice) => {
+                if self.choices.mix != choice.mix {
+                    self.choices.mix = choice.mix;
+                    self.keep_choices();
+                }
+                if let Some(playback) = self.playback.as_mut().filter(|p| p.streams.is_some()) {
+                    playback.switching = Some(choice);
+                    self.outbox.push(Message::ChooseTracks {
+                        session: playback.session,
+                        choice,
+                    });
+                }
+            }
+            Intent::Subtitles(policy) => {
+                self.choices.policy = policy;
+                self.keep_choices();
+            }
+            Intent::Quality(quality) => {
+                self.quality = quality;
+                self.to_keep
+                    .retain(|(file, _)| *file != choices::QUALITY_FILE);
+                self.to_keep
+                    .push((choices::QUALITY_FILE, choices::quality_text(&quality)));
+                if let Some(playback) = &self.playback {
+                    self.outbox.push(Message::SetMediaQuality {
+                        session: playback.session,
+                        quality,
                     });
                 }
             }
@@ -579,6 +710,7 @@ impl Media {
         };
         if playback.clock.is_some_and(|c| c.segment != clock.segment) {
             playback.cues.retain(|c| c.segment == clock.segment);
+            playback.image_cues.retain(|c| c.segment == clock.segment);
         }
         let paused_changed = playback.paused() != clock.paused;
         playback.clock = Some(clock);
@@ -604,6 +736,73 @@ impl Media {
         playback.cues.truncate(MAX_CUES);
     }
 
+    pub fn image_cued(&mut self, cue: MediaImageCue, now: ClientTime) {
+        let Some(playback) = self.playback.as_mut().filter(|p| p.session == cue.session) else {
+            return;
+        };
+        if playback.clock.is_some_and(|c| c.segment != cue.segment) {
+            return;
+        }
+        let at = playback.position_us(now);
+        // Each shows until the next: one whose successor has begun is over.
+        while playback.image_cues.len() > 1 && playback.image_cues[1].start_us <= at {
+            playback.image_cues.pop_front();
+        }
+        let place = playback
+            .image_cues
+            .partition_point(|c| c.start_us <= cue.start_us);
+        playback.image_cues.insert(place, cue);
+        while playback.image_cues.len() > MAX_IMAGE_CUES {
+            playback.image_cues.pop_back();
+        }
+    }
+
+    /// The Mac listed the movie's tracks, or answered a choice of them.
+    pub fn tracked(&mut self, tracks: MediaTracks) {
+        let Some(playback) = self
+            .playback
+            .as_mut()
+            .filter(|p| p.session == tracks.session)
+        else {
+            return;
+        };
+        let before = playback.streams.as_ref().map(|t| t.chosen);
+        if before.is_some_and(|b| {
+            b.subtitle != tracks.chosen.subtitle || b.forced_only != tracks.chosen.forced_only
+        }) {
+            playback.cues.clear();
+            playback.image_cues.clear();
+        }
+        let asked = playback.switching.take();
+        let note = tracks.note.clone();
+        playback.streams = Some(tracks);
+        if asked.is_some() {
+            let chosen = playback.streams.as_ref().map(|t| t.chosen);
+            if let Some(chosen) = chosen {
+                let memory = playback.memory(&chosen);
+                self.choices.remember(playback.path.clone(), memory);
+                self.keep_choices();
+            }
+        }
+        if !note.is_empty() {
+            self.say(note);
+        }
+        self.changed();
+    }
+
+    /// The movie's picture is sent differently from this segment on.
+    pub fn video(&mut self, video: MediaVideo) {
+        if let Some(playback) = self
+            .playback
+            .as_mut()
+            .filter(|p| p.session == video.session)
+        {
+            playback.video = Some(video.format);
+            playback.info = video.info;
+            self.changed();
+        }
+    }
+
     /// Playback `session` is over; `note` says why when it did not just end.
     pub fn ended(&mut self, session: u32, note: String) -> bool {
         if self.playback.as_ref().is_none_or(|p| p.session != session) {
@@ -620,7 +819,14 @@ impl Media {
     /// The link went down: what the Mac named belongs to it.
     pub fn reset(&mut self) {
         let revision = self.revision;
+        let kept = (
+            std::mem::take(&mut self.languages),
+            std::mem::take(&mut self.choices),
+            self.quality,
+            std::mem::take(&mut self.to_keep),
+        );
         *self = Self::default();
+        (self.languages, self.choices, self.quality, self.to_keep) = kept;
         self.revision = revision + 1;
     }
 }
@@ -912,7 +1118,8 @@ mod tests {
             sent(&mut media),
             [Message::PlayMedia {
                 path: "/home/me/film.mkv".into(),
-                start_ms: 0
+                start_ms: 0,
+                prefs: MediaPrefs::default(),
             }]
         );
     }
@@ -1132,7 +1339,218 @@ mod tests {
             }),
             track: u16::from(!video),
             tracks: 3,
+            video_info: VideoInfo::default(),
         }
+    }
+
+    fn track(id: u32, kind: openloop_protocol::TrackKind, language: &str) -> MediaTrack {
+        MediaTrack {
+            id,
+            kind,
+            codec: "subrip".into(),
+            language: language.into(),
+            title: format!("Track {id}"),
+            ..MediaTrack::default()
+        }
+    }
+
+    fn listed(session: u32, chosen: TrackChoice, note: &str) -> MediaTracks {
+        use openloop_protocol::TrackKind::{Audio, Subtitle};
+        MediaTracks {
+            session,
+            audio: vec![track(1, Audio, "eng"), track(2, Audio, "spa")],
+            subtitles: vec![track(3, Subtitle, "eng"), track(4, Subtitle, "fre")],
+            chosen,
+            note: note.into(),
+        }
+    }
+
+    fn image_cue(segment: u32, start_s: i64, shows: bool) -> MediaImageCue {
+        MediaImageCue {
+            session: 1,
+            segment,
+            start_us: start_s * 1_000_000,
+            end_us: i64::MAX,
+            canvas_width: 1920,
+            canvas_height: 1080,
+            palette: vec![[255; 4]],
+            rects: if shows {
+                vec![openloop_protocol::CueRect {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                    runs: vec![1, 0],
+                }]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    #[test]
+    fn a_choice_of_tracks_is_asked_answered_and_remembered_for_the_file() {
+        let mut media = Media {
+            languages: vec!["eng".into()],
+            ..Media::default()
+        };
+        let mut movie = started(1, true);
+        movie.path = "/home/me/film.mkv".into();
+        media.started(movie, Instant::now());
+        let choice = TrackChoice {
+            audio: 2,
+            subtitle: 4,
+            ..TrackChoice::default()
+        };
+        media.act(Intent::Tracks(choice), T0, Instant::now());
+        assert!(
+            sent(&mut media).is_empty(),
+            "nothing to choose before the list"
+        );
+        media.tracked(listed(
+            1,
+            TrackChoice {
+                audio: 1,
+                subtitle: 3,
+                ..TrackChoice::default()
+            },
+            "",
+        ));
+        media.act(Intent::Tracks(choice), T0, Instant::now());
+        assert_eq!(
+            sent(&mut media),
+            [Message::ChooseTracks { session: 1, choice }]
+        );
+        let playback = media.playback().unwrap();
+        assert_eq!(
+            playback.choice(),
+            Some(choice),
+            "shown as chosen while it switches"
+        );
+        media.tracked(listed(1, choice, ""));
+        assert!(media.playback().unwrap().switching.is_none());
+        let kept = media
+            .to_keep
+            .iter()
+            .find(|(f, _)| *f == choices::CHOICES_FILE)
+            .unwrap();
+        let back = Choices::parse(&kept.1);
+        let memory = back.remembered("/home/me/film.mkv").unwrap();
+        assert_eq!(
+            (
+                memory.audio.language.as_str(),
+                memory.subtitle.title.as_str()
+            ),
+            ("spa", "Track 4")
+        );
+
+        // The next play of the film asks for it again.
+        let mut media = Media {
+            languages: vec!["eng".into()],
+            ..Media::default()
+        };
+        media.restore(back, StreamQuality::default());
+        media.listing = Some(Arc::new(listing(
+            1,
+            "/home/me",
+            "",
+            vec![entry("film.mkv", MediaKind::Video)],
+        )));
+        media.act(Intent::Open(0), T0, Instant::now());
+        let Some(Message::PlayMedia { prefs, .. }) = sent(&mut media).pop() else {
+            panic!("plays");
+        };
+        assert_eq!(prefs.languages, ["eng"]);
+        assert_eq!(prefs.remembered.unwrap().audio.id, 2);
+    }
+
+    #[test]
+    fn a_choice_the_mac_turns_down_says_why_and_subtitles_go_with_a_new_choice() {
+        let mut media = Media::default();
+        media.started(started(1, true), Instant::now());
+        media.clocked(clock(1, 1, 0, false));
+        let english = TrackChoice {
+            audio: 1,
+            subtitle: 3,
+            ..TrackChoice::default()
+        };
+        media.tracked(listed(1, english, ""));
+        media.cued(
+            MediaCue {
+                session: 1,
+                ..cue(1, 0, 100, "Hello")
+            },
+            T0,
+        );
+        media.image_cued(image_cue(1, 0, true), T0);
+        assert!(media.playback().unwrap().image_cue(T0).is_some());
+        media.tracked(listed(1, english, "DVB subtitles cannot be shown yet"));
+        assert_eq!(
+            media.note().unwrap().text,
+            "DVB subtitles cannot be shown yet"
+        );
+        assert_eq!(
+            media.playback().unwrap().cue(T0),
+            Some("Hello"),
+            "the same subtitles stay"
+        );
+        media.tracked(listed(
+            1,
+            TrackChoice {
+                subtitle: 4,
+                ..english
+            },
+            "",
+        ));
+        let playback = media.playback().unwrap();
+        assert_eq!(playback.cue(T0), None);
+        assert!(playback.image_cue(T0).is_none());
+    }
+
+    #[test]
+    fn a_picture_subtitle_shows_until_the_next_and_an_empty_one_clears_it() {
+        let mut media = Media::default();
+        media.started(started(1, true), Instant::now());
+        media.clocked(clock(1, 1, 0, true));
+        media.image_cued(image_cue(1, 0, true), T0);
+        media.image_cued(image_cue(1, 2, false), T0);
+        media.image_cued(image_cue(2, 0, true), T0);
+        assert!(media.playback().unwrap().image_cue(T0).is_some());
+        media.clocked(clock(1, 1, 3_000_000, true));
+        assert!(
+            media.playback().unwrap().image_cue(T0).is_none(),
+            "cleared at 2 s"
+        );
+        media.clocked(clock(1, 2, 3_000_000, true));
+        assert!(
+            media.playback().unwrap().image_cue(T0).is_none(),
+            "the old segment's go"
+        );
+    }
+
+    #[test]
+    fn quality_and_when_subtitles_show_are_kept_and_sent() {
+        let mut media = Media::default();
+        media.started(started(1, true), Instant::now());
+        let quality = StreamQuality {
+            resolution: openloop_protocol::Resolution::P1080,
+            max_kbps: 0,
+        };
+        media.act(Intent::Quality(quality), T0, Instant::now());
+        media.act(Intent::Subtitles(SubtitlePolicy::Off), T0, Instant::now());
+        assert_eq!(
+            sent(&mut media),
+            [Message::SetMediaQuality {
+                session: 1,
+                quality
+            }]
+        );
+        assert_eq!(media.quality(), quality);
+        assert_eq!(media.policy(), SubtitlePolicy::Off);
+        media.reset();
+        assert_eq!(media.quality(), quality, "kept over a lost link");
+        let files: Vec<&str> = media.to_keep.iter().map(|(f, _)| *f).collect();
+        assert_eq!(files, [choices::QUALITY_FILE, choices::CHOICES_FILE]);
     }
 
     fn clock(session: u32, segment: u32, position_us: i64, paused: bool) -> MediaClock {

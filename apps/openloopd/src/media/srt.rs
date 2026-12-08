@@ -1,60 +1,11 @@
-//! Subtitles from a SubRip file beside a movie, `<movie>.srt` or `<movie>.<language>.srt`, for a
-//! movie with none of its own.
-
-use std::io::Read;
-
-use super::places::{self, Allowed, Places, natural};
-
-/// The longest subtitle file read.
-const MAX_BYTES: u64 = 4 << 20;
+//! SubRip subtitles: a movie's text subtitles as `ffmpeg` converts them, and SubRip files beside
+//! it (`super::sidecar`).
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cue {
     pub start_us: i64,
     pub end_us: i64,
     pub text: String,
-}
-
-/// The cues of the SubRip file beside `movie`, in time order; empty when there is none.
-pub fn beside(places: &Places, movie: &Allowed) -> Vec<Cue> {
-    let Some(file) = sidecar(places, movie) else {
-        return Vec::new();
-    };
-    let Ok(fd) = places::open(&file, false) else {
-        return Vec::new();
-    };
-    let mut bytes = Vec::new();
-    if std::fs::File::from(fd)
-        .take(MAX_BYTES)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return Vec::new();
-    }
-    parse(&String::from_utf8_lossy(&bytes))
-}
-
-fn sidecar(places: &Places, movie: &Allowed) -> Option<Allowed> {
-    let dir = places
-        .resolve(&movie.path.parent()?.to_string_lossy())
-        .ok()?;
-    let stem = movie.path.file_stem()?.to_string_lossy().to_lowercase();
-    let mut names: Vec<String> = places
-        .names_in(&dir)
-        .ok()?
-        .into_iter()
-        .filter(|n| {
-            let n = n.to_lowercase();
-            n.strip_suffix(".srt").is_some_and(|s| {
-                s == stem
-                    || s.strip_prefix(&stem)
-                        .is_some_and(|rest| rest.starts_with('.'))
-            })
-        })
-        .collect();
-    names.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| natural(a, b)));
-    let name = names.first()?;
-    places.resolve(&dir.path.join(name).to_string_lossy()).ok()
 }
 
 /// SubRip: numbered blocks of a time line and text, separated by blank lines.
