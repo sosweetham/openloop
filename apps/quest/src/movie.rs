@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -56,6 +56,9 @@ const CALM: Duration = Duration::from_secs(2);
 const STARVED: Duration = Duration::from_millis(40);
 /// HDR10+ scene peaks kept for the pictures in the decoder and ready.
 const PEAKS: usize = 64;
+/// HDR10+ scene peaks kept of the pictures last released to the reader, which holds at most
+/// a few images.
+const RELEASED_PEAKS: usize = 8;
 /// Room for an HDR10+ SEI with others beside it: a UHD disc's are under 3 KB.
 const SEI_CAPACITY: usize = 4096;
 const DUE_SOON_NS: i64 = 20_000_000;
@@ -89,6 +92,11 @@ struct Shared {
     /// The HDR10+ peak of the picture last released to be shown, cd/m², as `f32` bits; 0 for
     /// none.
     scene_peak: AtomicU32,
+    /// The pictures last released, each its time's low 32 bits of microseconds over its peak's
+    /// `f32` bits, so the render thread takes the peak of the picture it acquired, not of one
+    /// released since.
+    released_peaks: [AtomicU64; RELEASED_PEAKS],
+    next_released: AtomicUsize,
     counts: Counts,
 }
 
@@ -205,6 +213,8 @@ impl Movie {
             crop: AtomicU64::new(NO_CROP),
             reader_full: AtomicBool::new(false),
             scene_peak: AtomicU32::new(0),
+            released_peaks: std::array::from_fn(|_| AtomicU64::new(0)),
+            next_released: AtomicUsize::new(0),
             counts: Counts::default(),
         });
         let theirs = shared.clone();
@@ -298,9 +308,19 @@ impl Movie {
         image
     }
 
-    /// The HDR10+ peak of the newest picture released to be shown, cd/m².
-    pub fn scene_peak(&self) -> Option<f32> {
-        let bits = self.shared.scene_peak.load(Ordering::Relaxed);
+    /// The HDR10+ peak of the picture acquired with the reader's timestamp `timestamp_ns`
+    /// (its presentation time), else of the newest picture released to be shown, cd/m².
+    pub fn scene_peak(&self, timestamp_ns: Option<i64>) -> Option<f32> {
+        let released = timestamp_ns.and_then(|ns| {
+            let key = released_key(ns / 1000);
+            self.shared
+                .released_peaks
+                .iter()
+                .map(|entry| entry.load(Ordering::Acquire))
+                .find(|entry| (entry >> 32) as u32 == key)
+                .map(|entry| entry as u32)
+        });
+        let bits = released.unwrap_or_else(|| self.shared.scene_peak.load(Ordering::Relaxed));
         (bits != 0).then(|| f32::from_bits(bits))
     }
 
@@ -405,6 +425,11 @@ fn pack(rect: Option<Rect>) -> u64 {
     .map_or(NO_CROP, |r| {
         side(r.left) << 48 | side(r.top) << 32 | side(r.right) << 16 | side(r.bottom)
     })
+}
+
+/// A picture's time, microseconds, as [`Shared::released_peaks`] keys it.
+fn released_key(pts_us: i64) -> u32 {
+    pts_us as u32
 }
 
 fn unpack(packed: u64) -> Option<Rect> {
@@ -683,6 +708,11 @@ impl Pacer {
                     self.cadence.shown(pts, at, slot);
                 }
                 let peak = self.peak_of(pts).map_or(0, f32::to_bits);
+                let slot = shared.next_released.fetch_add(1, Ordering::Relaxed) % RELEASED_PEAKS;
+                shared.released_peaks[slot].store(
+                    u64::from(released_key(pts)) << 32 | u64::from(peak),
+                    Ordering::Release,
+                );
                 let _ = codec.release_output_buffer(buffer, true);
                 shared.scene_peak.store(peak, Ordering::Relaxed);
             }

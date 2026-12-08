@@ -521,15 +521,22 @@ impl Tone {
         }
     }
 
-    /// The movie's pictures are as `info` says.
-    fn follow(&mut self, info: &VideoInfo) {
-        self.transfer = Transfer::of(&info.color);
-        self.static_peak = if self.transfer == Transfer::Hlg {
+    /// The movie's pictures are as `info` says; for `same_movie`, a new segment's of the movie
+    /// playing, the scene's peak goes on from where it was rather than from the static peak, so
+    /// a converted segment's first pictures, before their HDR10+ comes, are not darker.
+    fn follow(&mut self, info: &VideoInfo, same_movie: bool) {
+        let transfer = Transfer::of(&info.color);
+        let static_peak = if transfer == Transfer::Hlg {
             hdr::HLG_PEAK
         } else {
             hdr::static_peak(info)
         };
-        self.peak = Peak::new(self.static_peak);
+        let keep = same_movie && transfer == self.transfer && static_peak == self.static_peak;
+        self.transfer = transfer;
+        self.static_peak = static_peak;
+        if !keep {
+            self.peak = Peak::new(static_peak);
+        }
         log::info!(
             "movie light: {:?}, peak {} cd/m²{}",
             self.transfer,
@@ -678,7 +685,7 @@ impl Cinema {
             return;
         };
         self.last_clock = None;
-        if self.open_movie(started.session, format, &started.video_info, 0) {
+        if self.open_movie(started.session, format, &started.video_info, 0, false) {
             self.texels = (format.width, format.height);
         }
     }
@@ -694,7 +701,7 @@ impl Cinema {
         self.picture = None;
         self.movie = None;
         let format = &video.format;
-        if self.open_movie(video.session, format, &video.info, video.segment) {
+        if self.open_movie(video.session, format, &video.info, video.segment, true) {
             self.next_texels = Some((format.width, format.height));
         }
     }
@@ -705,6 +712,7 @@ impl Cinema {
         format: &MediaVideoFormat,
         info: &VideoInfo,
         segment: u32,
+        same_movie: bool,
     ) -> bool {
         let now = Instant::now();
         match Movie::new(format, info, segment, self.last_clock, now) {
@@ -717,7 +725,7 @@ impl Cinema {
                 );
                 self.movie = Some((session, movie));
                 self.movie_start = Some((now, Started::default()));
-                self.tone.follow(info);
+                self.tone.follow(info, same_movie);
                 true
             }
             Err(e) => {
@@ -929,6 +937,7 @@ impl Cinema {
             movie.took_for(now, self.period_ns);
         }
         let image = image.filter(|_| !debug::freeze());
+        let image_ns = image.as_ref().and_then(|image| image.timestamp().ok());
         let crop = self.movie.as_ref().and_then(|(_, movie)| movie.crop());
         if image.is_some()
             && let Some(texels) = self.next_texels.take()
@@ -943,7 +952,10 @@ impl Cinema {
             Some(Ok(bound)) => {
                 self.bound(&bound, crop);
                 self.picture = Some((bound.picture, bound.within));
-                let scene = self.movie.as_ref().and_then(|(_, m)| m.scene_peak());
+                let scene = self
+                    .movie
+                    .as_ref()
+                    .and_then(|(_, m)| m.scene_peak(image_ns));
                 let white = media.quality().white_nits();
                 self.tone.next(&renderer.gl, scene, white);
                 true

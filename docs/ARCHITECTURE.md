@@ -733,7 +733,9 @@ playback has its own.
   smaller of MaxCLL and the mastering display's most (4000 cd/m² for a film mastered to 4000 with
   a MaxCLL of 9877), else either, else 1000; under HDR10+ it is each scene's brightest maxscl
   ([`hdr10plus.rs`](../apps/quest/src/hdr10plus.rs)), never under the display's white, taken at
-  once when it more than doubles or halves and eased to over 8 pictures otherwise. The headset
+  once when it more than doubles or halves and eased to over 8 pictures otherwise; it is the
+  peak of the picture the render thread acquired, found by the image's time among the last 8
+  released, and goes on across a change of rung rather than starting again from the static peak. The headset
   offers HDR only once that shader has built and `debug.openloop.hdr=1` says the way it reads a
   10-bit picture (the driver's Y'CbCr conversion for the external texture) has been seen to be
   right on a headset; until then the Mac tone-maps.
