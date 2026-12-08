@@ -82,7 +82,15 @@ fn serve(headset: &Arc<Headset>, playing: Arc<AtomicU32>, events: &Receiver<Even
             "media: {} converts with {}",
             tools.ffmpeg.display(),
             match &tools.encoder {
-                Some(Encoder::Vaapi(node)) => format!("VA-API on {}", node.display()),
+                Some(Encoder::Vaapi { node, main10 }) => format!(
+                    "VA-API on {}, {}",
+                    node.display(),
+                    if *main10 {
+                        "keeping HDR as HEVC Main 10"
+                    } else {
+                        "to H.264 alone"
+                    }
+                ),
                 Some(Encoder::VideoToolbox) => "VideoToolbox".to_owned(),
                 None => "the CPU".to_owned(),
             }

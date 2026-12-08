@@ -226,7 +226,11 @@ above, systemd for openloopd's user service, and for the Quest app the same Andr
 `~/Android/Sdk` or at `ANDROID_HOME`, `cmake` and `ninja` for its Khronos loader, and a JDK with
 `java` and `keytool` on your `PATH` (`scripts/quest-apk.sh` makes the debug keystore with
 `keytool` when there is none). openloopd on Linux also wants `ffmpeg` (with `ffprobe`) for the
-media library and for library app icons that are not PNG; without it only PNG icons show. The steps
+media library and for library app icons that are not PNG; without it only PNG icons show. Sending
+a movie at a lower quality needs a GPU whose VA-API driver encodes H.264 (on Intel,
+`intel-media-driver`), keeping its HDR one that also encodes HEVC Main 10, and tone-mapping it for
+a headset that cannot show HDR an Intel GPU (`tonemap_vaapi`); openloopd's log says what it found
+(`converts with`). The steps
 in [Build and run](#build-and-run) are for macOS; Linux has its own, in [On Linux](#on-linux).
 
 On the headset:

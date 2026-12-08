@@ -18,15 +18,19 @@ const STDERR_TAIL: usize = 2048;
 pub struct Tools {
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
-    /// The GPU's H.264 encoder, for movies the headset cannot decode as they are; `None`
-    /// encodes on the CPU.
+    /// The GPU's encoder, for movies the headset cannot decode as they are and for a rung or a
+    /// tone-mapped picture; `None` encodes on the CPU.
     pub encoder: Option<Encoder>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Encoder {
-    /// VA-API on this render node.
-    Vaapi(PathBuf),
+    /// VA-API on this render node; `main10` when it encodes HEVC Main 10 as well as H.264, so a
+    /// conversion can keep HDR.
+    Vaapi {
+        node: PathBuf,
+        main10: bool,
+    },
     VideoToolbox,
 }
 
@@ -68,7 +72,8 @@ impl Tools {
         command
     }
 
-    /// A GPU encoder that works, found by encoding two frames with each.
+    /// A GPU encoder that works, found by encoding two frames with each; for VA-API, two more
+    /// as HEVC Main 10 say whether a conversion can keep HDR.
     fn working_encoder(&self) -> Option<Encoder> {
         let mut candidates = Vec::new();
         if cfg!(target_os = "macos") {
@@ -82,25 +87,43 @@ impl Tools {
                 })
                 .collect();
             nodes.sort();
-            candidates.extend(nodes.into_iter().map(Encoder::Vaapi));
+            candidates.extend(nodes.into_iter().map(|node| Encoder::Vaapi {
+                node,
+                main10: false,
+            }));
         }
-        candidates.into_iter().find(|encoder| {
-            let mut command = self.ffmpeg();
-            encoder.device_args(&mut command);
-            command
-                .args([
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "testsrc2=size=256x144:rate=25",
-                    "-frames:v",
-                    "2",
-                ])
-                .args(encoder.encode_args("", 256))
-                .args(["-f", "null", "-"])
-                .stdin(Stdio::null());
-            run(command, None, 0, Duration::from_secs(10)).is_ok()
+        let found = candidates
+            .into_iter()
+            .find(|encoder| self.encodes(encoder, &encoder.encode_args("", 256)))?;
+        let main10 = ["-vf", "format=p010,hwupload", "-c:v", "hevc_vaapi"]
+            .into_iter()
+            .chain(["-profile:v", "main10"])
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let main10 = matches!(found, Encoder::Vaapi { .. }) && self.encodes(&found, &main10);
+        Some(match found {
+            Encoder::Vaapi { node, .. } => Encoder::Vaapi { node, main10 },
+            other => other,
         })
+    }
+
+    /// Whether `encoder` encodes two frames of a test picture with `args`.
+    fn encodes(&self, encoder: &Encoder, args: &[String]) -> bool {
+        let mut command = self.ffmpeg();
+        encoder.device_args(&mut command);
+        command
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=256x144:rate=25",
+                "-frames:v",
+                "2",
+            ])
+            .args(args)
+            .args(["-f", "null", "-"])
+            .stdin(Stdio::null());
+        run(command, None, 0, Duration::from_secs(10)).is_ok()
     }
 }
 
@@ -110,9 +133,25 @@ fn executable(path: &Path) -> bool {
 }
 
 impl Encoder {
+    /// What the log calls it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Encoder::Vaapi { .. } => "VA-API",
+            Encoder::VideoToolbox => "VideoToolbox",
+        }
+    }
+
+    /// It encodes HEVC Main 10, so a conversion can keep HDR.
+    pub fn keeps_hdr(&self) -> bool {
+        match self {
+            Encoder::Vaapi { main10, .. } => *main10,
+            Encoder::VideoToolbox => true,
+        }
+    }
+
     /// What goes before the input.
     pub fn device_args(&self, command: &mut Command) {
-        if let Encoder::Vaapi(node) = self {
+        if let Encoder::Vaapi { node, .. } = self {
             command.arg("-vaapi_device").arg(node);
         }
     }
@@ -128,7 +167,7 @@ impl Encoder {
             }
         };
         let mut args: Vec<String> = match self {
-            Encoder::Vaapi(_) => vec![
+            Encoder::Vaapi { .. } => vec![
                 "-vf".into(),
                 join("format=nv12,hwupload"),
                 "-c:v".into(),
@@ -142,7 +181,7 @@ impl Encoder {
             ],
         };
         if *self == Encoder::VideoToolbox {
-            args.extend(videotoolbox_rate(width).map(str::to_owned));
+            args.extend(gpu_rate(width).map(str::to_owned));
             // Encoded as it is watched: no holding pictures back to look ahead.
             args.extend(["-realtime", "1"].map(str::to_owned));
         }
@@ -150,10 +189,11 @@ impl Encoder {
     }
 }
 
-/// The rate VideoToolbox encodes a movie `width` across at. Left to itself it holds an average
-/// with no ceiling and smears detail in busy scenes; a 4K picture has four times the pixels of
-/// HD, so it gets twice the rate, and a peak and buffer let a hard scene take more for a moment.
-pub fn videotoolbox_rate(width: u32) -> [&'static str; 6] {
+/// The rate the GPU encodes a movie `width` across at when no rung sets one. VideoToolbox left
+/// to itself holds an average with no ceiling and smears detail in busy scenes; a 4K picture has
+/// four times the pixels of HD, so it gets twice the rate, and a peak and buffer let a hard scene
+/// take more for a moment.
+pub fn gpu_rate(width: u32) -> [&'static str; 6] {
     if width > 1920 {
         ["-b:v", "40M", "-maxrate", "60M", "-bufsize", "80M"]
     } else {

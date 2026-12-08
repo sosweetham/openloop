@@ -727,9 +727,13 @@ playback has its own.
 - **HDR.** HEVC Main 10 in PQ (HDR10, HDR10+) or HLG goes as it is when the headset says it
   tone-maps it (`DeviceProfile::hdr`), with a Dolby Vision RPU stripped; otherwise the Mac
   tone-maps it. A rung converted keeping HDR is tagged with the film's transfer, and its HDR10+
-  goes along: VideoToolbox drops the SEI, so `ffmpeg` also copies the film's prefix SEI out as a
-  second video track and the Mac puts each T.35 one back before the slices of the converted
-  picture of the same time. The headset ([`hdr.rs`](../apps/quest/src/hdr.rs)) draws each new picture
+  goes along: the GPU's encoders drop the SEI, so `ffmpeg` also copies the film's prefix SEI out
+  as a second video track and the Mac puts each T.35 one back before the slices of the converted
+  picture of the same time. On Linux VA-API converts in place of VideoToolbox, the frames kept on
+  the GPU from its decoder or uploaded to it when it cannot decode them. HDR is kept there only
+  when the GPU encodes HEVC Main 10 (tried at start; the log's `converts with` line says), and
+  `tonemap_vaapi` maps only PQ with a mastering display's light: HLG, or PQ without it, goes as
+  it is to a headset that does not tone-map. The headset ([`hdr.rs`](../apps/quest/src/hdr.rs)) draws each new picture
   through a shader that takes every tap of its tent from the external texture's R'G'B' to light
   in cd/m² (PQ's EOTF, or HLG's inverse OETF and its OOTF at γ 1.2 for a 1000 cd/m² display),
   weighs the taps, and maps the weighed light once: the BT.2390 EETF on the brightest channel, as a 1024-entry table made on the CPU and kept in an `R16F`
@@ -1141,7 +1145,8 @@ R2 is at stage S2: `openloopd` owns the headset and plays the app's sound in it.
   `openloopd` into `$XDG_STATE_HOME/openloop/` (`~/.local/state/openloop/` when `XDG_STATE_HOME`
   is unset) as the systemd user service `openloopd.service`, logging to `logs/openloopd.log` there
   (see [Runtime ↔ openloopd](#runtime--openloopd)). There it captures no app's sound, the tap being Core
-  Audio's, and with no runtime it streams no app. Its tests pass on Linux and it has run as the
+  Audio's, and with no runtime it streams no app. Its movies are converted with VA-API (see
+  [Media](#media)). Its tests pass on Linux and it has run as the
   installed service, but no headset has yet linked to it.
 
 ## Repository layout
