@@ -22,11 +22,12 @@ void main() {
 // Texture coordinates need highp: Adreno runs mediump as fp16, whose 11 bits cannot address the
 // texels of a 3000-texel-wide video (in [0.5, 1) it steps 1/2048, so the right eye repeats
 // columns). With highp and a swapchain the size of the eye, each pixel lands on a texel centre.
-// An HDR movie's taps are each taken to light by `hdr::GLSL` before they are weighed, and the
-// result dithered, as 8 bits would band its gradients.
+// An HDR movie's taps are each taken to light in cd/m² by `hdr::GLSL` before they are weighed,
+// and the weighed light tone-mapped once and dithered, as 8 bits would band its gradients.
 const FRAGMENT: &str = r#"#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
+precision highp int;
 uniform samplerExternalOES u_video;
 uniform vec2 u_offset;
 uniform vec2 u_scale;
@@ -66,30 +67,45 @@ void main() {
         }
     }
     c /= total;
+    {show}
     {dither}
     color = vec4(mix(c, u_hold.rgb, u_hold.a), 1.0);
 }
 "#;
 
 const SDR_LIGHT: &str = "vec3 light(vec3 c) { return to_linear(c); }";
-const HDR_LIGHT: &str = "vec3 light(vec3 c) { return hdr_light(c); }";
+const HDR_LIGHT: &str = "vec3 light(vec3 c) { return hdr_nits(c); }";
+const HDR_SHOW: &str = "c = hdr_show(c);";
+// Triangular noise of two uniforms from a 32-bit integer hash of the pixel (hence highp int): a
+// `sin` hash loses its precision on Adreno at the arguments a 2558-pixel-wide surface gives, and
+// its noise then forms lines.
 const HDR_DITHER: &str = r#"
-    vec2 p = gl_FragCoord.xy;
-    float n = fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453)
-        + fract(sin(dot(p, vec2(39.3468, 11.1351))) * 24634.6345) - 1.0;
+    uvec2 q = uvec2(gl_FragCoord.xy);
+    uint h = q.x * 0x8da6b343u ^ q.y * 0xd8163841u;
+    h ^= h >> 16;
+    h *= 0x7feb352du;
+    h ^= h >> 15;
+    h *= 0x846ca68bu;
+    h ^= h >> 16;
+    float n = float(h & 0xffffu) / 65536.0 + float(h >> 16) / 65536.0 - 1.0;
     vec3 s = mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
     c = to_linear(clamp(s + n / 255.0, 0.0, 1.0));
 "#;
 
 /// The picture shader, for SDR or HDR movies.
 fn fragment(hdr: bool) -> String {
-    let (light, dither) = if hdr {
-        (format!("{}\n{HDR_LIGHT}", crate::hdr::GLSL), HDR_DITHER)
+    let (light, show, dither) = if hdr {
+        (
+            format!("{}\n{HDR_LIGHT}", crate::hdr::GLSL),
+            HDR_SHOW,
+            HDR_DITHER,
+        )
     } else {
-        (SDR_LIGHT.to_owned(), "")
+        (SDR_LIGHT.to_owned(), "", "")
     };
     FRAGMENT
         .replace("{light}", &light)
+        .replace("{show}", show)
         .replace("{dither}", dither)
 }
 

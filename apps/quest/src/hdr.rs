@@ -171,7 +171,9 @@ pub fn half(value: f32) -> u16 {
 }
 
 /// GLSL for a picture's shader: `hdr_light(c)` takes a sample of the movie, R'G'B' in BT.2020,
-/// to BT.709 light as a share of the display's white. It needs `u_hdr` (a [`Transfer`]),
+/// to BT.709 light as a share of the display's white, in two halves: `hdr_nits(c)` its light in
+/// cd/m², which may be weighed with other samples', and `hdr_show(nits)` the tone map and the
+/// gamut. It needs `u_hdr` (a [`Transfer`]),
 /// `u_white` (cd/m²) and `u_lut`, the table, `LUT_SIZE` texels across.
 pub const GLSL: &str = r#"
 uniform int u_hdr;
@@ -201,17 +203,13 @@ vec3 hlg_to_nits(vec3 e) {
     float ys = dot(scene, vec3(0.2627, 0.6780, 0.0593));
     return 1000.0 * pow(max(ys, 1e-6), 0.2) * scene;
 }
-vec3 hdr_light(vec3 c) {
-    vec3 nits;
-    float signal;
-    if (u_hdr == 1) {
-        nits = pq_to_nits(c);
-        signal = max(max(c.r, c.g), c.b);
-    } else {
-        nits = hlg_to_nits(clamp(c, 0.0, 1.0));
-        signal = nits_to_pq(max(max(nits.r, nits.g), nits.b));
-    }
-    float brightest = max(max(nits.r, nits.g), nits.b) / u_white;
+vec3 hdr_nits(vec3 c) {
+    return u_hdr == 1 ? pq_to_nits(c) : hlg_to_nits(clamp(c, 0.0, 1.0));
+}
+vec3 hdr_show(vec3 nits) {
+    float most_nits = max(max(nits.r, nits.g), nits.b);
+    float signal = nits_to_pq(most_nits);
+    float brightest = most_nits / u_white;
     float shown = texture(u_lut, vec2(signal * (1023.0 / 1024.0) + 0.5 / 1024.0, 0.5)).r;
     vec3 rgb = BT2020_TO_BT709 * (nits / u_white * (shown / max(brightest, 1e-6)));
     // Out of BT.709: towards its own luminance, as far as brings the most negative channel to 0.
@@ -223,6 +221,9 @@ vec3 hdr_light(vec3 c) {
     rgb = max(rgb, 0.0);
     float most = max(max(rgb.r, rgb.g), rgb.b);
     return most > 1.0 ? rgb / most : rgb;
+}
+vec3 hdr_light(vec3 c) {
+    return hdr_show(hdr_nits(c));
 }
 "#;
 

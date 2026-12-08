@@ -412,6 +412,9 @@ pub fn footprint(width: u32, height: u32, view: View, curves: bool) -> (u32, u32
 /// The most taps [`spread`] puts across one pixel on either axis: a tent a texel apart at most for
 /// a pixel up to six texels wide, as an 8K picture is on the smallest screen.
 pub const MAX_TAPS: u32 = 12;
+/// A picture this little larger than its pixels takes one tap a pixel: a tent of two taps would
+/// soften it, and cost an HDR picture twice its light, for a texel in twenty.
+const NEAR_ONE: f32 = 1.05;
 
 /// How a picture is sampled into each pixel of its surface: `taps` across and down, `step` apart
 /// in texture coordinates, each weighted by a tent that falls to nothing `reach` from the pixel's
@@ -432,7 +435,7 @@ pub struct Spread {
 pub fn spread(picture: [f32; 4], texels: (u32, u32), target: (u32, u32)) -> Spread {
     let axis = |texels: u32, target: u32, share: f32| {
         let r = texels.max(1) as f32 / target.max(1) as f32;
-        if r <= 1.0 {
+        if r <= NEAR_ONE {
             return (0.0, 1, 0.0);
         }
         let taps = ((2.0 * r).ceil() as u32 - 1).clamp(1, MAX_TAPS);
@@ -617,6 +620,12 @@ mod tests {
         assert_eq!((one.step, one.reach), ([0.0; 2], [0.0; 2]));
         // Drawn larger, a pixel still takes one tap.
         assert_eq!(spread(whole, (1280, 720), (1769, 995)).taps, [1, 1]);
+        assert_eq!(
+            spread(whole, (2560, 1072), (2558, 1071)).taps,
+            [1, 1],
+            "1440p on its 2558-pixel screen"
+        );
+        assert_eq!(spread(whole, (2560, 1072), (2400, 1005)).taps, [2, 2]);
         // 4K into 2560: a pixel is 1.5 texels; two taps a texel apart, the tent reaching 1.5.
         let s = spread(whole, (3840, 2160), (2560, 1440));
         assert_eq!(s.taps, [2, 2]);

@@ -607,7 +607,8 @@ playback has its own.
   never bleeds in. A movie's swapchain is drawn at the display pixels its screen covers (25 a
   degree in the middle of the display, and a quarter more; never more than the picture's own,
   at most 2560 on a side), each pixel a tent of bilinear taps at most a texel apart reaching to
-  the next pixels' centres, and has no mipmaps and no compositor supersampling: the compositor
+  the next pixels' centres (one tap where the picture is at most 5% larger than its pixels, as
+  1440p is on its 2558-pixel surface), and has no mipmaps and no compositor supersampling: the compositor
   samples it near one to one, and a chain at that size only blends in a blurred level. A
   sampling simulation of a halftone film frame and a zone plate under head motion put that
   ahead of the picture's own size with mipmaps (less shimmer, closer to an ideal filter).
@@ -720,11 +721,12 @@ playback has its own.
   goes along: VideoToolbox drops the SEI, so `ffmpeg` also copies the film's prefix SEI out as a
   second video track and the Mac puts each T.35 one back before the slices of the converted
   picture of the same time. The headset ([`hdr.rs`](../apps/quest/src/hdr.rs)) draws each new picture
-  through a shader that takes every tap of its tent from the external texture's R'G'B' to light:
-  PQ's EOTF, or HLG's inverse OETF and its OOTF at γ 1.2 for a 1000 cd/m² display; the BT.2390
-  EETF on the brightest channel, as a 1024-entry table made on the CPU and kept in an `R16F`
+  through a shader that takes every tap of its tent from the external texture's R'G'B' to light
+  in cd/m² (PQ's EOTF, or HLG's inverse OETF and its OOTF at γ 1.2 for a 1000 cd/m² display),
+  weighs the taps, and maps the weighed light once: the BT.2390 EETF on the brightest channel, as a 1024-entry table made on the CPU and kept in an `R16F`
   texture, from the movie's peak to the display's white; BT.2020 to BT.709, out-of-gamut colours
-  taken towards their own luminance; then dithered into the sRGB swapchain. The peak is the
+  taken towards their own luminance; then dithered into the sRGB swapchain with triangular noise
+  from an integer hash of the pixel. The peak is the
   smaller of MaxCLL and the mastering display's most (4000 cd/m² for a film mastered to 4000 with
   a MaxCLL of 9877), else either, else 1000; under HDR10+ it is each scene's brightest maxscl
   ([`hdr10plus.rs`](../apps/quest/src/hdr10plus.rs)), never under the display's white, taken at
