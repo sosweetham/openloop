@@ -6,8 +6,8 @@ use std::thread;
 use std::time::Duration;
 
 use openloop_protocol::{
-    AudioFormat, AudioHeader, ClientStats, ControllerState, DeviceProfile, MediaFrameHeader,
-    Message, PROTOCOL_VERSION, ServerHello, Tracking, VideoHeader, View,
+    AudioFormat, AudioHeader, ClientStats, ControllerState, DeviceProfile, HostSystem,
+    MediaFrameHeader, Message, PROTOCOL_VERSION, ServerHello, Tracking, VideoHeader, View,
 };
 
 use crate::link::{Link, Route, Traffic, Transport};
@@ -447,6 +447,15 @@ impl Headset {
             }
             return;
         }
+        if let Message::ClientHello(hello) = &message
+            && hello.version == PROTOCOL_VERSION
+        {
+            // Before the hello is answered, so the headset names this computer before it shows
+            // anything the computer sends; only the clock pings, from the link's start, can lead.
+            let _ = link.send(&Message::Host {
+                system: HostSystem::this(),
+            });
+        }
         let now = now_ns();
         let mut state = self.state();
         let change = match message {
@@ -534,7 +543,8 @@ impl Headset {
             | Message::MediaImageCue(_)
             | Message::MediaVideo(_)
             | Message::SetMediaQuality { .. }
-            | Message::MediaHealth(_) => return,
+            | Message::MediaHealth(_)
+            | Message::Host { .. } => return,
         };
         self.notify(&state, change);
     }
@@ -702,6 +712,27 @@ mod tests {
             sent.contains(&Message::StreamEnded),
             "the answer goes back on the requesting link"
         );
+    }
+
+    #[test]
+    fn a_greeted_link_is_told_what_system_the_computer_runs_before_its_hello_is_answered() {
+        let host = Message::Host {
+            system: HostSystem::this(),
+        };
+        let (_, sent) = served(vec![hello(PROTOCOL_VERSION)]);
+        // The clock pings run on their own thread from the link's start.
+        let answers: Vec<&Message> = sent
+            .iter()
+            .filter(|m| !matches!(m, Message::ClockPing { .. }))
+            .collect();
+        assert_eq!(answers.first(), Some(&&host));
+        assert_ne!(
+            HostSystem::this(),
+            HostSystem::from_code(0),
+            "a computer openloopd runs on has a code of its own"
+        );
+        let (_, sent) = served(vec![hello(PROTOCOL_VERSION + 1)]);
+        assert!(!sent.contains(&host), "not a link refused");
     }
 
     #[test]

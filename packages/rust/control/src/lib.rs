@@ -84,6 +84,11 @@ pub struct Settings {
     pub wifi: bool,
     /// The UDP port Wi-Fi listens on.
     pub wifi_port: u16,
+    /// The GPU that converts movies on Linux: a render node (`/dev/dri/renderD129`) or its
+    /// maker (`intel`, `amd`, `nvidia`). `None`, or one that cannot convert, leaves the choice
+    /// to openloopd: the first GPU that keeps HDR, else the first that encodes H.264. macOS
+    /// converts with VideoToolbox whatever this says.
+    pub gpu: Option<String>,
 }
 
 impl Default for Settings {
@@ -98,6 +103,7 @@ impl Default for Settings {
             telemetry_cache_mb: DEFAULT_TELEMETRY_CACHE_MB,
             wifi: true,
             wifi_port: DEFAULT_WIFI_PORT,
+            gpu: None,
         }
     }
 }

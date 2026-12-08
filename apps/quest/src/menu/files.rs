@@ -5,7 +5,7 @@ use openloop_protocol::{MediaEntry, MediaKind};
 
 use super::{
     BUTTON, CONTENT_TOP, CONTENT_W, DISABLED, DISABLED_INK, FRONT, HOVER, LAYOUT, MARGIN, MUTED,
-    Pager, Status, TILE_FILL, TILE_HOVER, Target, WHITE, chevron, contains,
+    Pager, Status, TILE_FILL, TILE_HOVER, Target, WHITE, capitalised, chevron, contains,
 };
 use crate::media::{Media, Thumb};
 use crate::pictures::Picture;
@@ -103,16 +103,20 @@ pub(super) fn draw(c: &mut Canvas, media: &Media, status: &Status, hover: Option
     draw_header(c, media, hover);
     let centre = LAYOUT.0 / 2.0;
     let Some(listing) = media.listing() else {
+        let computer = status.computer();
         let (title, detail) = if status.connected {
-            ("Opening your home folder…", "The Mac is listing it")
+            (
+                "Opening your home folder…".to_owned(),
+                format!("{} is listing it", capitalised(computer)),
+            )
         } else {
             (
-                "Waiting for the Mac",
-                "Its files appear here once it connects",
+                format!("Waiting for {computer}"),
+                "Its files appear here once it connects".to_owned(),
             )
         };
-        c.text_centred(centre, 320.0, 34.0, CONTENT_W, title, WHITE);
-        c.text_centred(centre, 364.0, 24.0, CONTENT_W, detail, MUTED);
+        c.text_centred(centre, 320.0, 34.0, CONTENT_W, &title, WHITE);
+        c.text_centred(centre, 364.0, 24.0, CONTENT_W, &detail, MUTED);
         return;
     };
     if listing.entries.is_empty() {

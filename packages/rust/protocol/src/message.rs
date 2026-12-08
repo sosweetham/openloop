@@ -718,6 +718,32 @@ pub struct StreamQuality {
 }
 
 coded! {
+    /// The system of the computer a headset links to: an [`HostSystem::Other`] is one the
+    /// headset has no name for, which it calls "the computer".
+    HostSystem {
+        MacOs = 1,
+        Linux = 2,
+        Windows = 3,
+    }
+}
+
+impl HostSystem {
+    /// The system this build is for, as it tells a headset: macOS, Linux or Windows, else the
+    /// unknown code 0.
+    pub fn this() -> HostSystem {
+        if cfg!(target_os = "macos") {
+            HostSystem::MacOs
+        } else if cfg!(target_os = "linux") {
+            HostSystem::Linux
+        } else if cfg!(target_os = "windows") {
+            HostSystem::Windows
+        } else {
+            HostSystem::from_code(0)
+        }
+    }
+}
+
+coded! {
     /// Why a movie's pictures are sent as they are.
     #[derive(Default)]
     QualityReason {
@@ -990,4 +1016,10 @@ pub enum Message {
     },
     /// Client → Mac.
     MediaHealth(MediaHealth),
+    /// Computer → client, on every link as soon as the client is greeted: the system it runs,
+    /// so the headset can name it to the wearer ("the Mac", "the Linux PC"). Until a link has
+    /// sent it, as from an openloopd that does not, the headset says "the computer".
+    Host {
+        system: HostSystem,
+    },
 }
