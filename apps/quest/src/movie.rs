@@ -646,8 +646,10 @@ impl Pacer {
                             counts.decode_us_max.fetch_max(us as u32, Ordering::Relaxed);
                         }
                         count(&counts.decoded, 1);
+                        // Run-up, before the clock's position, has no time to be late for.
                         if clock
                             .as_ref()
+                            .filter(|c| pts >= c.position_us)
                             .and_then(|c| shown_at(c, pts))
                             .is_some_and(|at| at.0 < now)
                         {
@@ -693,7 +695,11 @@ impl Pacer {
                 (pace(&times, clock.as_ref(), due_by), None, false)
             };
             self.tally.passed += skip as u64;
-            count(&counts.passed, skip as u64);
+            let run_up = times[..skip]
+                .iter()
+                .filter(|&&pts| clock.as_ref().is_none_or(|c| pts < c.position_us))
+                .count();
+            count(&counts.passed, (skip - run_up) as u64);
             for (buffer, _) in ready.drain(..skip) {
                 let _ = codec.release_output_buffer(buffer, false);
             }
