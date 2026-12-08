@@ -621,9 +621,14 @@ playback has its own.
   and picture bound, with the buffer's description and the crop it found; `openloopd` logs each
   playback's video and whether it goes as it is or converted, and for each segment how long
   after `ffmpeg` started its tracks, first picture and clock came, so a report of artefacts or
-  a slow start starts from where it arose. A converted segment starts exactly at its position,
-  so its clock gives the headset 250 ms, not a copy's 400 ms and run-up; VideoToolbox encodes
-  with `-realtime 1`. Subtitles are a second layer on the screen's own plane or cylinder, along
+  a slow start starts from where it arose. A segment's clock starts once the first picture at
+  or after its position is read (sound alone starts a song's, or a movie's whose pictures end
+  3 s before its sound), and the Mac reads on until the newest picture leads the clock by
+  0.7 s: a converting `ffmpeg` writes the sound up to 1.3 s before the pictures of its time, so
+  reading by the newest block of any kind left every converted picture late. Sound and subtitles
+  read with the pictures wait on the Mac, at most 3 s ahead. A converted segment starts exactly
+  at its position, so its clock gives the headset 250 ms from its first picture, not a copy's
+  400 ms and run-up; VideoToolbox encodes with `-realtime 1`. Subtitles are a second layer on the screen's own plane or cylinder, along
   the bottom of the picture.
   The theatre fades in and out over the same 1.2 s as the visualizers, while a photo or a movie
   shows and neither the stream, passthrough nor a song's visualizer does: a cinema hall laid out

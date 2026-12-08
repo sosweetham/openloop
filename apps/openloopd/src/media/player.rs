@@ -46,6 +46,10 @@ const AUDIO_LEAD_US: i64 = 150_000;
 const VIDEO_LEAD_US: i64 = 500_000;
 /// Read this far past the pictures' lead.
 const READ_SLACK_US: i64 = 200_000;
+/// A converting `ffmpeg` writes sound up to about a second and a quarter before the pictures of
+/// its time (its video chain is deep; the sound's is not), so reading follows the pictures and
+/// sound and subtitles wait in the pacer: at most this far ahead of the clock.
+const MOST_READ_AHEAD_US: i64 = 3_000_000;
 /// From the first block at a segment's position to when it is seen: the first pictures' trip.
 const PREROLL_US: i64 = 400_000;
 /// Pictures before a segment's position, from its keyframe, are decoded but not shown: a share
@@ -1565,8 +1569,9 @@ struct Pacer<'a> {
     cues: VecDeque<Cue>,
     pictures: VecDeque<Picture>,
     pgs: pgs::Decoder,
-    /// Media time of the newest block read.
+    /// Media time of the newest block read, and of the newest picture.
     newest_us: i64,
+    newest_video_us: i64,
     /// Where the last thing read ends.
     end_us: i64,
     first_video_us: Option<i64>,
@@ -1670,6 +1675,7 @@ impl<'a> Pacer<'a> {
             pictures: VecDeque::new(),
             pgs: pgs::Decoder::default(),
             newest_us: i64::MIN,
+            newest_video_us: i64::MIN,
             end_us: start_us,
             first_video_us: None,
             audio_next_us: None,
@@ -1804,11 +1810,7 @@ impl<'a> Pacer<'a> {
         announced: &mut Option<MediaStarted>,
     ) -> Option<Then> {
         while !self.eof {
-            let wanted = match self.media_now(now_ns()) {
-                None => true,
-                Some(now_us) => self.newest_us < now_us + VIDEO_LEAD_US + READ_SLACK_US,
-            };
-            if !wanted {
+            if !self.read_on(now_ns()) {
                 break;
             }
             let Some(read) = run.try_next() else {
@@ -1848,12 +1850,26 @@ impl<'a> Pacer<'a> {
         None
     }
 
-    /// The first picture or sound at or after the segment's position has been read.
+    fn has_pictures(&self) -> bool {
+        self.tracks.as_ref().is_some_and(|t| t.video.is_some())
+    }
+
+    fn read_on(&self, now: i64) -> bool {
+        read_on(
+            self.media_now(now),
+            self.has_pictures(),
+            self.newest_video_us,
+            self.newest_us,
+        )
+    }
+
     fn reached_start(&self) -> bool {
-        self.video
-            .back()
-            .is_some_and(|v| v.media_us >= self.start_us)
-            || !self.audio.is_empty()
+        reached_start(
+            self.start_us,
+            self.has_pictures(),
+            self.newest_video_us,
+            self.newest_us,
+        )
     }
 
     fn set_clock(&mut self) {
@@ -2049,6 +2065,7 @@ impl<'a> Pacer<'a> {
                     data,
                 });
             }
+            self.newest_video_us = self.newest_video_us.max(media_us);
             self.first_video_us.get_or_insert(media_us);
             self.picture_after.get_or_insert(self.spawned.elapsed());
             self.end_us = self.end_us.max(media_us + FRAME_US);
@@ -2162,7 +2179,12 @@ impl<'a> Pacer<'a> {
         if let (Clock::Running { .. }, Some(now_us)) = (self.clock, self.media_now(now))
             && !self.eof
         {
-            let lead = self.newest_us - now_us;
+            let newest = if self.has_pictures() {
+                self.newest_video_us
+            } else {
+                self.newest_us
+            };
+            let lead = newest - now_us;
             self.lead_min_us = Some(self.lead_min_us.map_or(lead, |l| l.min(lead)));
         }
         if let Clock::Running { .. } = self.clock {
@@ -2486,7 +2508,7 @@ impl<'a> Pacer<'a> {
         let Some(now_us) = self.media_now(now) else {
             return POLL;
         };
-        if !self.eof && self.newest_us < now_us + VIDEO_LEAD_US + READ_SLACK_US {
+        if !self.eof && self.read_on(now) {
             return POLL;
         }
         let mut next_us = i64::MAX;
@@ -2521,6 +2543,33 @@ impl<'a> Pacer<'a> {
     }
 }
 
+/// Whether the pacer reads on, with the clock at `now_us`: until the newest picture leads it by
+/// the pictures' lead and slack, the sound and subtitles read with them being held at most
+/// [`MOST_READ_AHEAD_US`] ahead; with no pictures, until the newest block does.
+fn read_on(now_us: Option<i64>, pictures: bool, newest_video_us: i64, newest_us: i64) -> bool {
+    let Some(now_us) = now_us else {
+        return true;
+    };
+    let wanted = now_us + VIDEO_LEAD_US + READ_SLACK_US;
+    if pictures {
+        newest_video_us < wanted && newest_us < now_us + MOST_READ_AHEAD_US
+    } else {
+        newest_us < wanted
+    }
+}
+
+/// Whether a segment from `start_us` may start its clock: a movie's once a picture at or after
+/// its position has been read (the sound of a converted segment comes first, and a clock set by
+/// it leaves the pictures late), or once sound has run [`MOST_READ_AHEAD_US`] past the position
+/// with none (pictures that end before the sound); anything else once any block has.
+fn reached_start(start_us: i64, pictures: bool, newest_video_us: i64, newest_us: i64) -> bool {
+    if pictures {
+        newest_video_us >= start_us || newest_us >= start_us + MOST_READ_AHEAD_US
+    } else {
+        newest_us > i64::MIN
+    }
+}
+
 /// Which of a segment's pictures go to the headset as keyframes.
 #[derive(Clone, Copy, Debug, Default)]
 struct Keys {
@@ -2551,6 +2600,113 @@ impl Keys {
 mod tests {
     use super::*;
     use openloop_protocol::StreamQuality;
+
+    /// Paces a converted segment from `start_us` as `ffmpeg` writes it, its sound `sound_first_us`
+    /// before the pictures of its time and as fast as it is read; each picture's lead over its
+    /// show time when it is sent. `by_pictures` false reads and starts as if every block were a
+    /// picture's.
+    fn converted_leads(sound_first_us: i64, by_pictures: bool) -> Vec<(i64, i64)> {
+        let start_us = 88_933_000;
+        let frame_us = 41_708;
+        let mut blocks = Vec::new();
+        for i in 0..24 * 20 {
+            let at = start_us + i * frame_us;
+            blocks.push((false, at + sound_first_us));
+            blocks.push((true, at));
+        }
+        let (mut newest_video_us, mut newest_us) = (i64::MIN, i64::MIN);
+        let mut anchor: Option<i64> = None;
+        let mut read: Vec<(i64, i64)> = Vec::new();
+        let mut next = 0;
+        let mut now = 0;
+        while next < blocks.len() {
+            while next < blocks.len()
+                && read_on(
+                    anchor.map(|a| start_us + now - a),
+                    by_pictures,
+                    newest_video_us,
+                    newest_us,
+                )
+            {
+                let (picture, media_us) = blocks[next];
+                next += 1;
+                newest_us = newest_us.max(media_us);
+                if picture {
+                    newest_video_us = newest_video_us.max(media_us);
+                    read.push((media_us, now));
+                }
+                if anchor.is_none()
+                    && reached_start(start_us, by_pictures, newest_video_us, newest_us)
+                {
+                    anchor = Some(now + CONVERTED_PREROLL_US);
+                }
+            }
+            now += 5_000;
+        }
+        let anchor = anchor.expect("started");
+        read.into_iter()
+            .map(|(media_us, read_at)| {
+                let shown_at = anchor + media_us - start_us;
+                let sent_at = read_at.max(shown_at - VIDEO_LEAD_US);
+                (media_us - start_us, shown_at - sent_at)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_converted_segments_pictures_lead_their_time_though_its_sound_comes_first() {
+        // As measured of VideoToolbox's HEVC Main 10 at 1440p: sound 0.8 to 1.3 s first.
+        for sound_first_us in [0, 800_000, 1_300_000] {
+            let leads = converted_leads(sound_first_us, true);
+            assert_eq!(
+                leads[0].1, CONVERTED_PREROLL_US,
+                "the clock waits for a picture"
+            );
+            for &(at_us, lead_us) in &leads {
+                assert!(lead_us > 0, "{sound_first_us}: late at {at_us}: {lead_us}");
+                if at_us >= CONVERTED_PREROLL_US {
+                    assert!(
+                        lead_us >= VIDEO_LEAD_US - 5_000,
+                        "{sound_first_us}: at {at_us} led by only {lead_us}"
+                    );
+                }
+            }
+        }
+        let by_any = converted_leads(1_000_000, false);
+        assert!(
+            by_any
+                .iter()
+                .filter(|&&(at_us, _)| at_us >= 2_000_000)
+                .all(|&(_, lead_us)| lead_us < 0),
+            "reading by the sound leaves the pictures late"
+        );
+    }
+
+    #[test]
+    fn sound_waits_in_the_pacer_at_most_so_far_ahead() {
+        let now = Some(10_000_000);
+        assert!(read_on(now, true, 10_600_000, 11_900_000));
+        assert!(
+            !read_on(now, true, 10_700_000, 11_000_000),
+            "pictures far enough"
+        );
+        assert!(
+            !read_on(now, true, 10_000_000, 10_000_000 + MOST_READ_AHEAD_US),
+            "stalled pictures do not let the sound grow without end"
+        );
+        assert!(read_on(None, true, i64::MAX, i64::MAX), "no clock yet");
+        assert!(
+            !read_on(now, false, i64::MIN, 10_700_000),
+            "a song reads by its sound"
+        );
+        assert!(!reached_start(5_000_000, true, 4_990_000, 6_000_000));
+        assert!(reached_start(5_000_000, true, 5_000_000, 5_000_000));
+        assert!(
+            reached_start(5_000_000, true, 4_000_000, 8_000_000),
+            "no more pictures"
+        );
+        assert!(reached_start(5_000_000, false, i64::MIN, 5_000_000));
+    }
 
     #[test]
     fn a_file_with_no_random_access_falls_back_to_its_own_keyframes() {

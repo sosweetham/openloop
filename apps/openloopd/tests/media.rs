@@ -1175,6 +1175,30 @@ fn hdr_goes_as_it_is_and_the_quality_follows_the_wearer_and_the_headset() {
         (1_000_000..4_000_000).contains(&at),
         "it goes on from where it was: {at}"
     );
+    // Its pictures come ahead of their time, though the converting `ffmpeg` writes its sound
+    // first.
+    let report = waited(&headset, "the converted pictures stopped", |r| {
+        r.media
+            .frames
+            .iter()
+            .filter(|f| f.segment == 2)
+            .any(|f| f.pts_us >= at + 3_000_000)
+    });
+    let clock = report.media.clocks.iter().find(|c| c.segment == 2).unwrap();
+    let leads: Vec<(i64, i64)> = report
+        .media
+        .frames
+        .iter()
+        .filter(|f| f.segment == 2 && f.pts_us >= clock.position_us)
+        .map(|f| {
+            let shown_ns = clock.presented_at_ns + (f.pts_us - clock.position_us) * 1000;
+            (f.pts_us, (shown_ns - f.at_client_ns) / 1000)
+        })
+        .collect();
+    assert!(
+        leads.iter().all(|&(_, lead_us)| lead_us > 100_000),
+        "pictures came late for their time: {leads:?}"
+    );
 
     // Back to Auto; a headset that lets a tenth of its pictures go is sent less.
     assert!(headset.send(&Message::SetMediaQuality {
