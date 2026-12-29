@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use glam::{Quat, Vec3};
-use openloop_protocol::{ClientTime, ControllerState, MediaControl, Pose, button};
+use openloop_protocol::{ClientTime, ControllerState, HostSystem, MediaControl, Pose, button};
 
 use crate::library::{App, Library, Notice, Request};
 use crate::media::{Intent, Media, SKIP_US};
@@ -221,9 +221,16 @@ pub struct Status {
     pub view: View,
     /// The screen can curve: the runtime has cylinder layers.
     pub curves: bool,
+    /// The system the linked computer said it runs; `None` until it says, and while unlinked.
+    pub host: Option<HostSystem>,
 }
 
 impl Status {
+    /// The linked computer as the wearer is told of it, by the system it runs.
+    pub fn computer(&self) -> &'static str {
+        computer(self.host)
+    }
+
     /// Linked to the Mac with nothing streaming: the library is what the wearer needs.
     pub fn idle(&self) -> bool {
         self.connected && self.video.is_none()
@@ -772,20 +779,21 @@ impl Menu {
         c.rounded_rect(0.0, 0.0, w, h, 28.0, BACKGROUND);
         c.text(MARGIN, 84.0, 46.0, "OpenLoop", WHITE);
         let route = status.route.map_or(String::new(), |r| format!(" · {r}"));
+        let computer = status.computer();
         let status_line = match status {
             Status {
                 connected: false,
                 unpaired: true,
                 ..
-            } => "Waiting for the Mac · not paired for Wi-Fi".to_owned(),
+            } => format!("Waiting for {computer} · not paired for Wi-Fi"),
             Status {
                 connected: false, ..
-            } => "Waiting for the Mac".to_owned(),
+            } => format!("Waiting for {computer}"),
             Status {
                 video: Some((vw, vh)),
                 ..
-            } => format!("Streaming from the Mac · {vw}×{vh}{route}"),
-            Status { video: None, .. } => format!("Connected to the Mac{route}"),
+            } => format!("Streaming from {computer} · {vw}×{vh}{route}"),
+            Status { video: None, .. } => format!("Connected to {computer}{route}"),
         };
         c.text_fit(MARGIN, 122.0, 24.0, 540.0, &status_line, MUTED);
         for (page, label) in PAGES {
@@ -819,7 +827,7 @@ impl Menu {
             Page::Library => {
                 let pending = self.pending.map(|p| p.request);
                 draw_library(c, library, &status, self.shelf, self.hover, pending);
-                self.hover.and_then(|t| hint(library, t))
+                self.hover.and_then(|t| hint(library, &status, t))
             }
             Page::Files => {
                 files::draw(c, media, &status, self.hover);
@@ -834,9 +842,9 @@ impl Menu {
                 self.hover.and_then(|t| tracks::hint(media, t))
             }
             Page::Quality => {
-                quality::draw(c, media, self.hover);
+                quality::draw(c, media, &status, self.hover);
                 match self.hover {
-                    Some(Target::Quality(choice)) => Some(quality::hint(choice)),
+                    Some(Target::Quality(choice)) => Some(quality::hint(choice, &status)),
                     _ => None,
                 }
             }
@@ -852,9 +860,10 @@ impl Menu {
             .filter(|_| matches!(self.page, Page::Files | Page::Tracks));
         match (&notice, hint, media_note) {
             (Some(notice), _, _) if self.page == Page::Library => {
+                let computer = capitalised(status.computer());
                 let name = library
                     .app(notice.id)
-                    .map_or("The Mac", |a| a.name.as_str());
+                    .map_or(computer.as_str(), |a| a.name.as_str());
                 let line = format!("{name}: {}", notice.text);
                 c.text_fit(MARGIN, FOOTER_BASELINE, 22.0, room, &line, NOTICE);
             }
@@ -1153,16 +1162,36 @@ fn target_at(
     }
 }
 
+/// What the wearer is told a computer running `host` is: one the protocol names gets its own
+/// name, any other, or one not yet heard from, is "the computer".
+pub fn computer(host: Option<HostSystem>) -> &'static str {
+    match host {
+        Some(HostSystem::MacOs) => "the Mac",
+        Some(HostSystem::Linux) => "the Linux PC",
+        Some(HostSystem::Windows) => "the Windows PC",
+        Some(HostSystem::Other(_)) | None => "the computer",
+    }
+}
+
+/// `text` with a capital first letter, to start a sentence.
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
 /// What choosing `target` would do, for the footer.
-fn hint(library: &Library, target: Target) -> Option<String> {
+fn hint(library: &Library, status: &Status, target: Target) -> Option<String> {
     let app = |i: usize| library.apps.get(i);
+    let computer = status.computer();
     match target {
         Target::Tile(i) => app(i).map(|a| match (a.running, a.in_front) {
             (_, true) => format!("{} is on show  ·  pull to close the menu", a.name),
             (true, false) => format!("Show {}", a.name),
-            (false, false) => format!("Start {} on the Mac", a.name),
+            (false, false) => format!("Start {} on {computer}", a.name),
         }),
-        Target::Stop(i) => app(i).map(|a| format!("Stop {} on the Mac", a.name)),
+        Target::Stop(i) => app(i).map(|a| format!("Stop {} on {computer}", a.name)),
         _ => None,
     }
 }
@@ -1204,21 +1233,25 @@ fn draw_library(
 ) {
     let centre = LAYOUT.0 / 2.0;
     if library.apps.is_empty() {
+        let computer = status.computer();
         let (title, detail) = if status.connected {
-            ("No apps in the library", "Add apps in OpenLoop on the Mac")
+            (
+                "No apps in the library".to_owned(),
+                format!("Add apps in OpenLoop on {computer}"),
+            )
         } else if status.unpaired {
             (
-                "Pair this headset with the Mac",
-                "Link it up over USB once, or run openloopd wifi pair on the Mac",
+                format!("Pair this headset with {computer}"),
+                format!("Link it up over USB once, or run openloopd wifi pair on {computer}"),
             )
         } else {
             (
-                "Waiting for the Mac",
-                "Its apps appear here once it connects",
+                format!("Waiting for {computer}"),
+                "Its apps appear here once it connects".to_owned(),
             )
         };
-        c.text_centred(centre, 300.0, 34.0, CONTENT_W, title, WHITE);
-        c.text_centred(centre, 344.0, 24.0, CONTENT_W, detail, MUTED);
+        c.text_centred(centre, 300.0, 34.0, CONTENT_W, &title, WHITE);
+        c.text_centred(centre, 344.0, 24.0, CONTENT_W, &detail, MUTED);
         return;
     }
     for (slot, (index, app)) in on_page(library, shelf).enumerate() {
@@ -1381,7 +1414,31 @@ mod tests {
             visualizer: 0,
             view: View::default(),
             curves: true,
+            host: None,
         }
+    }
+
+    #[test]
+    fn the_computer_is_named_by_the_system_it_said_it_runs() {
+        let mut linked = status(true, None);
+        assert_eq!(linked.computer(), "the computer", "until it says");
+        for (system, name) in [
+            (HostSystem::MacOs, "the Mac"),
+            (HostSystem::Linux, "the Linux PC"),
+            (HostSystem::Windows, "the Windows PC"),
+            (HostSystem::from_code(9), "the computer"),
+        ] {
+            linked.host = Some(system);
+            assert_eq!(linked.computer(), name, "{system:?}");
+        }
+        assert_eq!(capitalised("the Linux PC"), "The Linux PC");
+        assert_eq!(capitalised(""), "");
+        linked.host = Some(HostSystem::Linux);
+        assert_eq!(
+            quality::hint(quality::Choice::Resolution(0), &linked),
+            "The Linux PC sends the movie as it is, and less when the link or the headset falls \
+             behind"
+        );
     }
 
     fn centre((x, y, w, h): Rect) -> (f32, f32) {

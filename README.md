@@ -98,8 +98,9 @@ Pre-release. Build from source. Planned work is tracked in the repository's
   interaction profiles.
 - **An in-headset menu.** Holding the left controller's menu button opens OpenLoop's menu (a
   short press still reaches the app). It recentres the view and switches passthrough and the
-  headset's sharpening, and its status line says whether the headset is connected and which
-  way (`· adb` or `· USB networking`). While it is open the app loses input focus, so apps can
+  headset's sharpening, and its status line says whether the headset is connected, to what
+  ("Connected to the Mac", or "the Linux PC" with openloopd on Linux), and which way (`· adb` or
+  `· USB networking`). While it is open the app loses input focus, so apps can
   pause.
 - **Stock Godot.** A Godot 4.7 project with OpenXR enabled runs with no OpenLoop-specific code;
   [`examples/godot/hello`](examples/godot/hello) is the acceptance test.
@@ -226,7 +227,13 @@ above, systemd for openloopd's user service, and for the Quest app the same Andr
 `~/Android/Sdk` or at `ANDROID_HOME`, `cmake` and `ninja` for its Khronos loader, and a JDK with
 `java` and `keytool` on your `PATH` (`scripts/quest-apk.sh` makes the debug keystore with
 `keytool` when there is none). openloopd on Linux also wants `ffmpeg` (with `ffprobe`) for the
-media library and for library app icons that are not PNG; without it only PNG icons show. The steps
+media library and for library app icons that are not PNG; without it only PNG icons show. It
+converts movies on a GPU whose VA-API driver encodes H.264 (on Intel, `intel-media-driver`): at a
+lower quality, keeping HDR where the GPU also encodes HEVC Main 10, and tone-mapped for a headset
+that cannot show HDR where the driver also tone-maps (`tonemap_vaapi`, as Intel's does).
+openloopd's log says what it found (`converts with`). With no such GPU, a movie the headset
+decodes goes as it is at any quality, and one it cannot is converted on the CPU with libx264, no
+wider than 1920. The steps
 in [Build and run](#build-and-run) are for macOS; Linux has its own, in [On Linux](#on-linux).
 
 On the headset:
@@ -408,8 +415,10 @@ Install the Android SDK packages as in [step 1](#1-install-the-tools), with the 
 ## Settings
 
 openloopd keeps its own settings in `~/Library/Application Support/OpenLoop/settings.json`, which
-the [desktop app](#desktop-app) writes; `OPENLOOP_SETTINGS` moves the file. A missing file, or a
-missing field, means the default:
+the [desktop app](#desktop-app) writes; `OPENLOOP_SETTINGS` moves the file. On Linux the file is
+`~/.local/state/openloop/settings.json` (under `$XDG_STATE_HOME` when that is an absolute path),
+written by hand. A
+missing file, or a missing field, means the default:
 
 | Field | Default | Effect |
 | --- | --- | --- |
@@ -421,6 +430,7 @@ missing field, means the default:
 | `ncm_interface` | none | Listen for USB networking on this interface instead of the Quest's own; never a shared network such as Wi-Fi |
 | `wifi` | `true` | Serve paired headsets over Wi-Fi; on any `usb_port` but 47800 it is off unless `--wifi-port` is given |
 | `wifi_port` | `47801` | The UDP port headsets reach openloopd on over Wi-Fi (any free one if it is taken) |
+| `gpu` | none | On Linux, the GPU that converts movies: a render node (`/dev/dri/renderD129`) or its maker (`intel`, `amd` or `nvidia`). With none, or one that cannot convert, openloopd tries the GPUs in order and takes the first that keeps HDR (encodes HEVC Main 10), else the first that encodes H.264; its log says what each GPU it tried did. macOS converts with VideoToolbox |
 | `telemetry_cache_mb` | `200` | The most the telemetry cache (`~/Library/Caches/OpenLoop/telemetry`) keeps on disk, in MB; the oldest goes first, and `0` keeps only the last 10 minutes in memory. Applies at once, without a restart |
 
 openloopd reads the file when it starts. The variables below that `scripts/openloopd.sh` turns

@@ -34,7 +34,7 @@ use super::probe::{self, Probe, VideoStream};
 use super::quality::{self, Auto, Sample};
 use super::sidecar::{self, Loaded, Sidecar};
 use super::srt::{self, Cue};
-use super::tools::{self, Encoder, Tools, videotoolbox_rate};
+use super::tools::{self, Encoder, Tools, gpu_rate};
 use super::tracks::{self, TrackInfo};
 use super::vobsub;
 use crate::log;
@@ -412,6 +412,14 @@ struct Plan {
     hdr10plus: bool,
     /// HLG, which a conversion keeping HDR keeps.
     hlg: bool,
+    /// The pictures are HDR, which VA-API tone-maps on its own filter where VideoToolbox's
+    /// scaler does it in passing.
+    hdr: bool,
+    /// The GPU's encoder can tone-map the pictures into SDR BT.709 ([`tone_maps`]).
+    tone_maps: bool,
+    /// The GPU's encoder the plan was made for, which converts for [`Video::ToneMapped`] and
+    /// [`Video::Hdr`].
+    encoder: Option<Encoder>,
     quality: QualityPlan,
 }
 
@@ -460,18 +468,29 @@ struct SubtitlePlan {
 enum Video {
     Copy,
     Hardware(Encoder),
-    /// Decoded, tone-mapped to SDR BT.709 when HDR, scaled and encoded as H.264, all by
-    /// VideoToolbox; if that fails, copied when the headset decodes it (shown washed out when
-    /// HDR), else [`Video::Software`].
+    /// Decoded, tone-mapped to SDR BT.709 when HDR, scaled and encoded as H.264, all on the GPU
+    /// (VideoToolbox or VA-API); if that fails, copied when the headset decodes it (shown washed
+    /// out when HDR), else [`Video::Software`].
     ToneMapped {
         copyable: bool,
     },
-    /// Decoded, scaled and encoded as HEVC Main 10 by VideoToolbox, keeping HDR10 for the
-    /// headset to tone-map; if that fails, [`Video::ToneMapped`].
+    /// Decoded, scaled and encoded as HEVC Main 10 on the GPU, keeping HDR10 for the headset to
+    /// tone-map; if that fails, what [`Plan::video`] chooses next: [`Video::ToneMapped`] where the
+    /// GPU tone-maps the pictures, else a copy where the headset decodes them, else
+    /// [`Video::Hardware`].
     Hdr {
         copyable: bool,
     },
     Software,
+}
+
+/// Whether `encoder` can convert `v` into SDR BT.709: VideoToolbox tone-maps whatever HDR it is
+/// given, VA-API only PQ with a mastering display's light to map from.
+fn tone_maps(encoder: &Encoder, v: &VideoStream) -> bool {
+    match encoder {
+        Encoder::VideoToolbox => true,
+        Encoder::Vaapi { .. } => !v.hdr() || (v.pq() && v.mastering.is_some()),
+    }
 }
 
 /// Movies converted on the CPU are made no wider than this, which it can encode in time.
@@ -546,13 +565,19 @@ impl Plan {
                 .video
                 .as_ref()
                 .is_some_and(|v| v.transfer == "arib-std-b67"),
+            hdr: probe.video.as_ref().is_some_and(VideoStream::hdr),
+            tone_maps: encoder
+                .zip(probe.video.as_ref())
+                .is_some_and(|(encoder, v)| tone_maps(encoder, v)),
+            encoder: encoder.cloned(),
             quality,
         }
     }
 
     /// The file's own pictures go when the rung is theirs, the headset decodes and shows them,
     /// they are no Dolby Vision profile 5 (whose base layer is IPT, no HDR10) and fit the rate
-    /// cap; else VideoToolbox converts them, keeping HDR where the headset tone-maps it.
+    /// cap; else the GPU converts them, keeping HDR where the headset tone-maps it and the GPU
+    /// encodes HEVC Main 10.
     fn video(
         v: &VideoStream,
         caps: &Caps,
@@ -567,8 +592,8 @@ impl Plan {
             return Video::Copy;
         }
         match encoder {
-            Some(Encoder::VideoToolbox) if caps.keeps_hdr(v) => Video::Hdr { copyable },
-            Some(Encoder::VideoToolbox) if v.hdr() || !original || !within_cap => {
+            Some(encoder) if encoder.keeps_hdr() && caps.keeps_hdr(v) => Video::Hdr { copyable },
+            Some(encoder) if tone_maps(encoder, v) && (v.hdr() || !original || !within_cap) => {
                 Video::ToneMapped { copyable }
             }
             _ if copyable => Video::Copy,
@@ -586,11 +611,11 @@ impl Plan {
         self.width.min(rung)
     }
 
-    /// The rate a VideoToolbox conversion is made at: the rung's, at most the cap, or for the
-    /// file's own size what [`videotoolbox_rate`] gives it.
+    /// The rate a GPU conversion is made at: the rung's, at most the cap, or for the file's own
+    /// size what [`gpu_rate`] gives it.
     fn rate_args(&self, width: u32, hevc: bool) -> Vec<String> {
         let Some(kbps) = self.rung_kbps(hevc) else {
-            return videotoolbox_rate(width).map(str::to_owned).to_vec();
+            return gpu_rate(width).map(str::to_owned).to_vec();
         };
         [
             "-b:v".to_owned(),
@@ -687,6 +712,7 @@ impl Plan {
             light
         );
         let width = self.target_width(HARDWARE_WIDTH);
+        let gpu = self.encoder.as_ref().map_or("the GPU", Encoder::name);
         let how = match &self.video {
             Some((_, Video::Copy)) => {
                 let mut how = "sent as it is".to_owned();
@@ -698,16 +724,17 @@ impl Plan {
                 }
                 how
             }
-            Some((_, Video::Hardware(encoder))) => format!("converted to H.264 with {encoder:?}"),
+            Some((_, Video::Hardware(encoder))) => {
+                format!("converted to H.264 with {}", encoder.name())
+            }
             Some((_, Video::ToneMapped { .. })) if video.hdr() => {
-                format!("tone-mapped to SDR H.264 {width} wide with VideoToolbox")
+                format!("tone-mapped to SDR H.264 {width} wide with {gpu}")
             }
             Some((_, Video::ToneMapped { .. })) => {
-                format!("converted to H.264 {width} wide with VideoToolbox")
+                format!("converted to H.264 {width} wide with {gpu}")
             }
             Some((_, Video::Hdr { .. })) => format!(
-                "converted to HEVC Main 10 HDR {width} wide with VideoToolbox, tone-mapped on the \
-                 headset"
+                "converted to HEVC Main 10 HDR {width} wide with {gpu}, tone-mapped on the headset"
             ),
             Some((_, Video::Software)) => "converted to H.264 with libx264".to_owned(),
             None => "not sent".to_owned(),
@@ -760,7 +787,14 @@ impl Plan {
                 let Video::Hdr { copyable } = *how else {
                     unreachable!()
                 };
-                *how = Video::ToneMapped { copyable };
+                // As `video` chooses without keeping HDR: VA-API maps no HLG, nor PQ without a
+                // mastering display's light, so those go as they are to the headset showing them.
+                *how = match &self.encoder {
+                    _ if self.tone_maps => Video::ToneMapped { copyable },
+                    _ if copyable => Video::Copy,
+                    Some(encoder) => Video::Hardware(encoder.clone()),
+                    None => Video::Software,
+                };
             }
             Some((_, how @ Video::ToneMapped { copyable: true })) => *how = Video::Copy,
             Some((_, how @ Video::ToneMapped { copyable: false })) => *how = Video::Software,
@@ -777,7 +811,7 @@ impl Plan {
     }
 
     /// A conversion that keeps HDR, with the file's HDR10+ SEI copied alongside it on a second
-    /// video track for [`Pacer::block`] to put back into its units: VideoToolbox drops them.
+    /// video track for [`Pacer::block`] to put back into its units: the GPU's encoders drop them.
     fn carries_hdr10plus(&self) -> bool {
         self.hdr10plus && matches!(self.video, Some((_, Video::Hdr { .. })))
     }
@@ -857,38 +891,38 @@ impl Plan {
                 output.extend(["-g".to_owned(), "48".to_owned()]);
             }
             Some((_, how @ (Video::ToneMapped { .. } | Video::Hdr { .. }))) => {
-                input.extend(
-                    [
-                        "-hwaccel",
-                        "videotoolbox",
-                        "-hwaccel_output_format",
-                        "videotoolbox_vld",
-                    ]
-                    .map(String::from),
-                );
                 // The frames stay on the GPU: deinterlaced and converted there, then encoded.
                 let hdr = matches!(how, Video::Hdr { .. });
                 let width = self.target_width(HARDWARE_WIDTH);
-                let mut filters = Vec::new();
-                if self.interlaced {
-                    filters.push("yadif_videotoolbox=mode=send_frame".to_owned());
-                }
                 let size = if self.width > width {
                     format!("w={width}:h=-2")
                 } else {
                     String::new()
                 };
-                if hdr {
-                    if !size.is_empty() {
-                        filters.push(format!("scale_vt={size}"));
+                let vaapi = match &self.encoder {
+                    Some(encoder @ Encoder::Vaapi { .. }) => {
+                        let mut device = Command::new("");
+                        encoder.device_args(&mut device);
+                        input.extend(device.get_args().map(|a| a.to_string_lossy().into_owned()));
+                        true
                     }
+                    _ => false,
+                };
+                let (hwaccel, frames, filters, encoder) = if vaapi {
+                    let encoder = if hdr { "hevc_vaapi" } else { "h264_vaapi" };
+                    ("vaapi", "vaapi", self.vaapi_filters(hdr, &size), encoder)
                 } else {
-                    let sep = if size.is_empty() { "" } else { ":" };
-                    filters.push(format!(
-                        "scale_vt={size}{sep}color_matrix=bt709:color_primaries=bt709:\
-                         color_transfer=bt709"
-                    ));
-                }
+                    let encoder = if hdr {
+                        "hevc_videotoolbox"
+                    } else {
+                        "h264_videotoolbox"
+                    };
+                    let filters = self.videotoolbox_filters(hdr, &size);
+                    ("videotoolbox", "videotoolbox_vld", filters, encoder)
+                };
+                input.extend(
+                    ["-hwaccel", hwaccel, "-hwaccel_output_format", frames].map(String::from),
+                );
                 // With the HDR10+ SEI's copy as a second video stream, the filters and the
                 // encoder are the first one's alone.
                 let carry = self.carries_hdr10plus();
@@ -901,13 +935,18 @@ impl Plan {
                     out(&[filter, &filters.join(",")]);
                 }
                 if hdr {
-                    out(&[codec, "hevc_videotoolbox", "-profile:v", "main10"]);
+                    out(&[codec, encoder, "-profile:v", "main10"]);
                 } else {
-                    out(&["-c:v", "h264_videotoolbox"]);
+                    out(&["-c:v", encoder]);
                 }
                 output.extend(self.rate_args(width, hdr));
-                output.extend(["-realtime", "1", "-g", "48"].map(str::to_owned));
-                if hdr {
+                if !vaapi {
+                    output.extend(["-realtime", "1"].map(str::to_owned));
+                }
+                output.extend(["-g", "48"].map(str::to_owned));
+                // VA-API's frames are tagged by its filters: an encoder's own colour options
+                // would ask the filters for a conversion they do not offer.
+                if hdr && !vaapi {
                     let transfer = if self.hlg {
                         "arib-std-b67"
                     } else {
@@ -1026,6 +1065,70 @@ impl Plan {
     }
 
     /// The CPU filters before an encoder: deinterlacing, and narrowing to `widest`.
+    /// VideoToolbox's filters for a conversion `size` across (empty for the file's own): its
+    /// scaler tone-maps to BT.709 in passing.
+    fn videotoolbox_filters(&self, hdr: bool, size: &str) -> Vec<String> {
+        let mut filters = Vec::new();
+        if self.interlaced {
+            filters.push("yadif_videotoolbox=mode=send_frame".to_owned());
+        }
+        if hdr {
+            if !size.is_empty() {
+                filters.push(format!("scale_vt={size}"));
+            }
+        } else {
+            let sep = if size.is_empty() { "" } else { ":" };
+            filters.push(format!(
+                "scale_vt={size}{sep}color_matrix=bt709:color_primaries=bt709:\
+                 color_transfer=bt709"
+            ));
+        }
+        filters
+    }
+
+    /// VA-API's filters for a conversion `size` across (empty for the file's own). Frames the
+    /// GPU decoded are already on it; those it cannot decode come from the CPU and are uploaded.
+    /// HDR kept is tagged with the film's transfer; HDR10 is tone-mapped to BT.709 by
+    /// `tonemap_vaapi`, from its mastering display's light; SDR is scaled into BT.709.
+    fn vaapi_filters(&self, hdr: bool, size: &str) -> Vec<String> {
+        let ten_bit = hdr || self.hdr;
+        let mut filters = vec![
+            if ten_bit {
+                "format=p010|vaapi"
+            } else {
+                "format=nv12|vaapi"
+            }
+            .to_owned(),
+            "hwupload".to_owned(),
+        ];
+        if self.interlaced {
+            filters.push("deinterlace_vaapi".to_owned());
+        }
+        let sep = if size.is_empty() { "" } else { ":" };
+        if hdr {
+            if !size.is_empty() {
+                filters.push(format!("scale_vaapi={size}"));
+            }
+            let transfer = if self.hlg {
+                "arib-std-b67"
+            } else {
+                "smpte2084"
+            };
+            filters.push(format!(
+                "setparams=color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc"
+            ));
+        } else if self.hdr {
+            filters.push("tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709".to_owned());
+            filters.push(format!("scale_vaapi={size}{sep}out_range=limited"));
+        } else {
+            filters.push(format!(
+                "scale_vaapi={size}{sep}format=nv12:out_color_matrix=bt709:\
+                 out_color_primaries=bt709:out_color_transfer=bt709:out_range=limited"
+            ));
+        }
+        filters
+    }
+
     fn filters(&self, widest: u32) -> String {
         let mut filters = Vec::new();
         if self.interlaced {
@@ -2871,7 +2974,15 @@ mod tests {
         Tools {
             ffmpeg: "ffmpeg".into(),
             ffprobe: "ffprobe".into(),
-            encoder: Some(Encoder::Vaapi("/dev/dri/renderD128".into())),
+            encoder: Some(vaapi(true)),
+        }
+    }
+
+    /// VA-API on the first render node, encoding HEVC Main 10 when `main10`.
+    fn vaapi(main10: bool) -> Encoder {
+        Encoder::Vaapi {
+            node: "/dev/dri/renderD128".into(),
+            main10,
         }
     }
 
@@ -2897,7 +3008,7 @@ mod tests {
     #[test]
     fn what_the_headset_cannot_decode_is_converted_on_the_gpu_then_the_cpu() {
         let probe = movie("hevc", "Main", "yuv420p", 7680);
-        let encoder = Encoder::Vaapi("/dev/dri/renderD128".into());
+        let encoder = vaapi(false);
         let plan = plan_of(&probe, false, None, Some(&encoder));
         assert_eq!(plan.video, Some((0, Video::Hardware(encoder))));
         let gpu = args(&plan.command(&tools(), 0)).join(" ");
@@ -3618,6 +3729,185 @@ mod tests {
         );
         assert_eq!(plan.quality.reason, QualityReason::Undecodable);
         assert!(args_of(&plan.command(&tools(), 0)).contains("scale_vt=w=3840:h=-2"));
+    }
+
+    #[test]
+    fn vaapi_keeps_hdr_as_hevc_main_10_or_tone_maps_hdr10_to_h264() {
+        let probe = spider_verse();
+        let video = probe.video.as_ref().unwrap();
+        let linux = tools();
+        let plan = plan_at(
+            &probe,
+            &quest_3(hdr::PQ),
+            linux.encoder.as_ref(),
+            at(Resolution::P1080, 0),
+        );
+        assert_eq!(plan.video, Some((0, Video::Hdr { copyable: true })));
+        let args = args_of(&plan.command(&linux, 0));
+        assert!(
+            args.contains(
+                "-vaapi_device /dev/dri/renderD128 -hwaccel vaapi -hwaccel_output_format vaapi \
+                 -copyts"
+            ),
+            "{args}"
+        );
+        assert!(
+            args.contains(
+                "-filter:v:0 format=p010|vaapi,hwupload,scale_vaapi=w=1920:h=-2,\
+                 setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc \
+                 -c:v:0 hevc_vaapi -profile:v main10 -b:v 12000k -maxrate 18000k \
+                 -bufsize 24000k -g 48 -c:v:1 copy -bsf:v:1 filter_units=pass_types=39"
+            ),
+            "{args}"
+        );
+        assert!(
+            !args.contains("-realtime") && !args.contains("-colorspace"),
+            "VA-API's filters tag the frames: {args}"
+        );
+        assert!(plan.describe(video).ends_with(
+            "converted to HEVC Main 10 HDR 1920 wide with VA-API, tone-mapped on the headset"
+        ));
+
+        let sdr = plan_at(
+            &probe,
+            &quest_3(0),
+            linux.encoder.as_ref(),
+            at(Resolution::P720, 0),
+        );
+        assert_eq!(sdr.video, Some((0, Video::ToneMapped { copyable: true })));
+        let args = args_of(&sdr.command(&linux, 0));
+        assert!(
+            args.contains(
+                "-vf format=p010|vaapi,hwupload,tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709,\
+                 scale_vaapi=w=1280:h=-2:out_range=limited -c:v h264_vaapi -b:v 8000k"
+            ),
+            "{args}"
+        );
+        assert!(
+            sdr.describe(video)
+                .ends_with("tone-mapped to SDR H.264 1280 wide with VA-API")
+        );
+        let info = sdr.video_info(video);
+        assert_eq!((info.color.transfer, info.color.bit_depth), (1, 8));
+
+        let own_size = plan_at(
+            &probe,
+            &quest_3(0),
+            linux.encoder.as_ref(),
+            at(Resolution::Original, 0),
+        );
+        assert!(
+            args_of(&own_size.command(&linux, 0))
+                .contains("tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709,scale_vaapi=out_range=limited -c:v h264_vaapi -b:v 40M"),
+            "the file's own size at the GPU's own rate"
+        );
+    }
+
+    #[test]
+    fn vaapi_keeps_hdr_only_with_hevc_main_10_and_tone_maps_only_hdr10() {
+        let probe = spider_verse();
+        let plan = plan_at(
+            &probe,
+            &quest_3(hdr::PQ),
+            Some(&vaapi(false)),
+            at(Resolution::P1080, 0),
+        );
+        assert_eq!(
+            plan.video,
+            Some((0, Video::ToneMapped { copyable: true })),
+            "a GPU that encodes no HEVC Main 10 sends SDR"
+        );
+
+        let mut hlg = spider_verse();
+        let video = hlg.video.as_mut().unwrap();
+        video.transfer = "arib-std-b67".into();
+        video.color.transfer = 18;
+        video.mastering = None;
+        (video.hdr10plus, video.dovi_profile) = (false, None);
+        let plan = plan_at(
+            &hlg,
+            &quest_3(hdr::HLG),
+            Some(&vaapi(true)),
+            at(Resolution::P1080, 0),
+        );
+        assert_eq!(plan.video, Some((0, Video::Hdr { copyable: true })));
+        assert!(args_of(&plan.command(&tools(), 0)).contains(
+            "setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc -c:v \
+                 hevc_vaapi"
+        ));
+        assert_eq!(
+            plan.fallback().unwrap().video,
+            Some((0, Video::Copy)),
+            "HLG kept on the GPU in vain goes as it is: VA-API cannot tone-map it"
+        );
+        // Broadcast HLG, interlaced, which the headset does not decode.
+        let mut interlaced = hlg.clone();
+        interlaced.video.as_mut().unwrap().interlaced = true;
+        let plan = plan_at(
+            &interlaced,
+            &quest_3(hdr::HLG),
+            Some(&vaapi(true)),
+            at(Resolution::P1080, 0),
+        );
+        assert_eq!(plan.video, Some((0, Video::Hdr { copyable: false })));
+        assert_eq!(
+            plan.fallback().unwrap().video,
+            Some((0, Video::Hardware(vaapi(true)))),
+            "nor tone-mapped when it cannot be copied"
+        );
+        let hdr10 = plan_at(
+            &probe,
+            &quest_3(hdr::PQ),
+            Some(&vaapi(true)),
+            at(Resolution::P1080, 0),
+        );
+        assert_eq!(hdr10.video, Some((0, Video::Hdr { copyable: true })));
+        assert_eq!(
+            hdr10.fallback().unwrap().video,
+            Some((0, Video::ToneMapped { copyable: true })),
+            "HDR10 kept in vain is tone-mapped on the GPU"
+        );
+        let plan = plan_at(
+            &hlg,
+            &quest_3(0),
+            Some(&vaapi(true)),
+            at(Resolution::P1080, 0),
+        );
+        assert_eq!(
+            plan.video,
+            Some((0, Video::Copy)),
+            "tonemap_vaapi maps from a mastering display's light, which HLG has none of"
+        );
+    }
+
+    #[test]
+    fn vaapi_scales_sdr_into_bt709_and_deinterlaces_on_the_gpu() {
+        let mut probe = movie("h264", "High", "yuv420p", 1920);
+        probe.video.as_mut().unwrap().interlaced = true;
+        let plan = plan_at(
+            &probe,
+            &caps(true, Some((48_000, 2))),
+            Some(&vaapi(true)),
+            at(Resolution::P720, 0),
+        );
+        assert_eq!(
+            plan.video,
+            Some((0, Video::ToneMapped { copyable: false })),
+            "the headset decodes no interlaced H.264"
+        );
+        let args = args_of(&plan.command(&tools(), 0));
+        assert!(
+            args.contains(
+                "-vf format=nv12|vaapi,hwupload,deinterlace_vaapi,scale_vaapi=w=1280:h=-2:\
+                 format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:\
+                 out_color_transfer=bt709:out_range=limited -c:v h264_vaapi -b:v 8000k"
+            ),
+            "{args}"
+        );
+        assert_eq!(
+            plan.describe(probe.video.as_ref().unwrap()),
+            "h264 High yuv420p 1920x1080 interlaced, converted to H.264 1280 wide with VA-API"
+        );
     }
 
     #[test]

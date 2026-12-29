@@ -4,7 +4,8 @@
 use openloop_protocol::{QualityReason, Resolution, StreamQuality, VideoCodec};
 
 use super::{
-    BUTTON, CONTENT_TOP, CONTENT_W, HOVER, LAYOUT, MARGIN, MUTED, ON, Target, WHITE, contains,
+    BUTTON, CONTENT_TOP, CONTENT_W, HOVER, LAYOUT, MARGIN, MUTED, ON, Status, Target, WHITE,
+    capitalised, contains,
 };
 use crate::hdr::Transfer;
 use crate::media::{BRIGHTNESS, CAPS_KBPS, Intent, Media, Playback, RESOLUTIONS};
@@ -112,12 +113,12 @@ fn pill_label(choice: Choice) -> String {
     }
 }
 
-pub(super) fn hint(choice: Choice) -> String {
+pub(super) fn hint(choice: Choice, status: &Status) -> String {
     match choice {
-        Choice::Resolution(0) => {
-            "The Mac sends the movie as it is, and less when the link or the headset falls behind"
-                .to_owned()
-        }
+        Choice::Resolution(0) => format!(
+            "{} sends the movie as it is, and less when the link or the headset falls behind",
+            capitalised(status.computer())
+        ),
         Choice::Resolution(1) => "The movie's own pictures, whatever the link".to_owned(),
         Choice::Resolution(i) => format!("At most {} pictures", RESOLUTIONS[i].1),
         Choice::Cap(0) => "No cap on the stream's rate".to_owned(),
@@ -153,8 +154,8 @@ pub(super) fn label(media: &Media) -> String {
     }
 }
 
-/// What the playing movie is sent as, and why.
-fn sent(playback: &Playback) -> String {
+/// What the playing movie is sent as, and why; `computer` sends it.
+fn sent(playback: &Playback, computer: &str) -> String {
     let info = &playback.video_info;
     let mut line = match &playback.video {
         Some(video) => {
@@ -186,7 +187,7 @@ fn sent(playback: &Playback) -> String {
         QualityReason::Undecodable => " · the headset cannot decode the original",
         QualityReason::LinkSlow => " · the link is slow",
         QualityReason::HeadsetBehind => " · the headset fell behind",
-        QualityReason::MacBehind => " · the Mac fell behind",
+        QualityReason::MacBehind => &format!(" · {computer} fell behind"),
         QualityReason::Recovered => " · back up",
         QualityReason::Other(_) => "",
     };
@@ -209,7 +210,7 @@ fn fared(playback: &Playback) -> String {
     )
 }
 
-pub(super) fn draw(c: &mut Canvas, media: &Media, hover: Option<Target>) {
+pub(super) fn draw(c: &mut Canvas, media: &Media, status: &Status, hover: Option<Target>) {
     for (row, label) in ROWS.iter().enumerate() {
         let y = row_y(row) + PILL_H / 2.0 + 8.0;
         c.text_fit(MARGIN, y, 22.0, LABEL_W - 16.0, label, MUTED);
@@ -229,7 +230,8 @@ pub(super) fn draw(c: &mut Canvas, media: &Media, hover: Option<Target>) {
     }
     if let Some(playback) = media.playback().filter(|p| p.is_movie()) {
         let room = CONTENT_W - 170.0;
-        c.text_fit(MARGIN, STATUS_BASELINE, 20.0, room, &sent(playback), WHITE);
+        let sent = sent(playback, status.computer());
+        c.text_fit(MARGIN, STATUS_BASELINE, 20.0, room, &sent, WHITE);
         c.text_fit(
             MARGIN,
             STATUS_BASELINE + 30.0,

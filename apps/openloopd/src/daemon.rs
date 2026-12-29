@@ -203,9 +203,13 @@ impl Hub {
             return;
         }
         log!(
-            "headset linked over adb; USB networking is not up. Approve it in the headset, Allow \
-             the accessory on the Mac while it is unlocked, and replug if the Mac was locked when \
-             the cable went in."
+            "headset linked over adb; USB networking is not up. Approve it in the headset, {}",
+            if cfg!(target_os = "macos") {
+                "Allow the accessory on the Mac while it is unlocked, and replug if the Mac was \
+                 locked when the cable went in."
+            } else {
+                "and replug the cable if it stays down."
+            }
         );
     }
 

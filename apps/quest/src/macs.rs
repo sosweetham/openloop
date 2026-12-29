@@ -24,7 +24,7 @@ impl Mac {
     /// What the wearer is shown it as.
     pub fn label(&self) -> &str {
         if self.name.is_empty() {
-            "the Mac"
+            "the computer"
         } else {
             &self.name
         }
@@ -250,6 +250,6 @@ mod tests {
         assert_eq!(macs.next(&[], now), None);
         let advertising = [mac(1, "laptop", &["10.0.0.1:47801"])];
         assert_eq!(macs.next(&advertising, now).unwrap().name, "laptop");
-        assert_eq!(mac(1, "", &[]).label(), "the Mac");
+        assert_eq!(mac(1, "", &[]).label(), "the computer");
     }
 }

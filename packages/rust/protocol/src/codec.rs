@@ -53,6 +53,7 @@ mod kind {
     pub const MEDIA_VIDEO: u8 = 37;
     pub const SET_MEDIA_QUALITY: u8 = 38;
     pub const MEDIA_HEALTH: u8 = 39;
+    pub const HOST: u8 = 40;
 }
 
 /// The most pictures one [`MediaImageCue`] has.
@@ -301,6 +302,9 @@ pub fn decode(bytes: &[u8]) -> Result<Option<Message>, DecodeError> {
             quality: r.stream_quality()?,
         },
         kind::MEDIA_HEALTH => Message::MediaHealth(r.media_health()?),
+        kind::HOST => Message::Host {
+            system: HostSystem::from_code(r.u8()?),
+        },
         _ => return Ok(None),
     }))
 }
@@ -795,6 +799,10 @@ impl Writer<'_> {
                 self.f32(h.display_period_ms);
                 self.u32(h.frames_missed);
                 self.u8(h.thermal_status);
+            }
+            Message::Host { system } => {
+                self.u8(kind::HOST);
+                self.u8(system.code());
             }
         }
     }
@@ -1814,6 +1822,9 @@ mod tests {
                 frames_missed: 1,
                 thermal_status: 2,
             }),
+            Message::Host {
+                system: HostSystem::Linux,
+            },
         ]
     }
 
@@ -1919,7 +1930,36 @@ mod tests {
     #[test]
     fn every_kind_keeps_its_number() {
         let kinds: Vec<u8> = samples().iter().map(|m| encoded(m)[0]).collect();
-        assert_eq!(kinds, (1..=39).collect::<Vec<u8>>());
+        assert_eq!(kinds, (1..=40).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn a_host_says_its_system_in_one_byte_and_an_unknown_one_comes_through() {
+        let systems = [
+            (HostSystem::MacOs, 1),
+            (HostSystem::Linux, 2),
+            (HostSystem::Windows, 3),
+            (HostSystem::from_code(9), 9),
+        ];
+        for (system, code) in systems {
+            let message = Message::Host { system };
+            assert_eq!(encoded(&message), [kind::HOST, code]);
+            assert_eq!(decode(&[kind::HOST, code]), Ok(Some(message)));
+        }
+        assert!(matches!(
+            decode(&[kind::HOST, 9]),
+            Ok(Some(Message::Host {
+                system: HostSystem::Other(_)
+            }))
+        ));
+        assert_eq!(
+            decode(&[kind::HOST, 2, 7, 7]),
+            Ok(Some(Message::Host {
+                system: HostSystem::Linux
+            })),
+            "fields a later computer appends are ignored"
+        );
+        assert_eq!(decode(&[kind::HOST]), Err(DecodeError::Truncated));
     }
 
     #[test]

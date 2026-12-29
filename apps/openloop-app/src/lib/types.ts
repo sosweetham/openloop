@@ -16,6 +16,8 @@ export interface Settings {
   /** Serve paired headsets over Wi-Fi, on UDP `wifi_port`. */
   wifi: boolean;
   wifi_port: number;
+  /** On Linux, the GPU that converts movies: a render node or its maker; null lets openloopd pick. */
+  gpu?: string | null;
 }
 
 export interface Headset {

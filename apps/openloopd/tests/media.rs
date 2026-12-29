@@ -247,6 +247,20 @@ fn headset_port(dir: &Path) -> u16 {
     port.unwrap()
 }
 
+/// What openloopd's log says it converts movies with.
+fn converter(dir: &Path) -> String {
+    let mut converter = None;
+    wait_until("the media service never said what it converts with", || {
+        let log = fs::read_to_string(dir.join("openloopd.log")).unwrap_or_default();
+        converter = log
+            .lines()
+            .find_map(|line| line.split(" converts with ").nth(1))
+            .map(str::to_owned);
+        converter.is_some()
+    });
+    converter.unwrap()
+}
+
 fn waited(headset: &FakeHeadset, what: &str, done: impl FnMut(&Report) -> bool) -> Report {
     assert!(
         headset.wait_for(Duration::from_secs(20), done),
@@ -337,6 +351,13 @@ fn the_wearers_media_is_browsed_pictured_and_played_and_never_changed() {
     let headset = FakeHeadset::connect(Config::new(headset_port(&dir))).unwrap();
 
     let places = browse(&headset, 1, "");
+    // The headset is told what this computer runs, to name it to the wearer.
+    let system = if cfg!(target_os = "macos") {
+        "MacOs"
+    } else {
+        "Linux"
+    };
+    assert_eq!(headset.report().host_system.as_deref(), Some(system));
     let names: Vec<(&str, u8)> = places
         .entries
         .iter()
@@ -1120,6 +1141,11 @@ fn hdr_goes_as_it_is_and_the_quality_follows_the_wearer_and_the_headset() {
     let movie = movie.to_string_lossy().into_owned();
     let _instance = start(&dir, &home);
     let port = headset_port(&dir);
+    let converter = converter(&dir);
+    if converter != "VideoToolbox" && !converter.ends_with("keeping HDR as HEVC Main 10") {
+        eprintln!("skipped: openloopd converts with {converter}, which cannot keep HDR");
+        return;
+    }
 
     // A headset that tone-maps PQ is sent the file's own pictures and what it needs to.
     let headset = FakeHeadset::connect(Config::new(port)).unwrap();
@@ -1239,7 +1265,7 @@ fn hdr_goes_as_it_is_and_the_quality_follows_the_wearer_and_the_headset() {
     assert!(report.passed, "{:#?}", report.errors);
     drop(headset);
 
-    // A headset that does not tone-map is sent SDR, converted on the Mac.
+    // A headset that does not tone-map is sent SDR, tone-mapped on the GPU.
     let mut config = Config::new(port);
     config.profile.hdr = 0;
     let sdr = FakeHeadset::connect(config).unwrap();
